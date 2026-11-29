@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dark Assistant — Native Dark Selector</title>
+  <link rel="stylesheet" href="assistant.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <img src="icons/icon-32.png" alt="" class="logo" />
+        <div class="brand-text">
+          <div class="title">Dark Assistant</div>
+          <div class="active-context" id="activeContext">Inspecting active tab…</div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button type="button" class="icon-btn" id="undoBtn" disabled title="Undo last assistant change">Undo</button>
+        <button type="button" class="icon-btn" id="settingsBtn" aria-expanded="false" title="Voice & optional AI settings">AI / Voice</button>
+      </div>
+    </header>
+
+    <div class="mic-banner" id="micBanner" hidden>
+      <span id="micBannerText">Microphone access is required for voice commands.</span>
+      <button type="button" class="banner-btn" id="grantMicBtn">Grant Mic</button>
+    </div>
+
+    <section class="settings-drawer" id="settingsDrawer" hidden>
+      <div class="drawer-title">Voice &amp; Optional AI Provider (Stored Locally Only)</div>
+
+      <label class="drawer-check">
+        <input type="checkbox" id="speakRepliesToggle" />
+        <span>Speak assistant confirmations aloud (TTS)</span>
+      </label>
+
+      <label class="drawer-field">
+        <span>Reasoning Mode</span>
+        <select id="providerSelect">
+          <option value="local">Built-in Instant NLU (Offline, No API Key)</option>
+          <option value="gemini">Gemini API (BYOK — Fallback for complex requests)</option>
+          <option value="openai">OpenAI-Compatible / Local Ollama</option>
+        </select>
+      </label>
+
+      <div id="aiFields" hidden>
+        <label class="drawer-field" id="endpointField" hidden>
+          <span>Endpoint URL</span>
+          <input type="url" id="endpointInput" placeholder="http://localhost:11434/v1/chat/completions" spellcheck="false" />
+        </label>
+        <label class="drawer-field">
+          <span>Model</span>
+          <input type="text" id="modelInput" placeholder="gemini-2.5-flash" spellcheck="false" />
+        </label>
+        <label class="drawer-field">
+          <span>API Key (optional for local Ollama)</span>
+          <input type="password" id="apiKeyInput" placeholder="Paste API key (kept strictly in local storage)" autocomplete="off" />
+        </label>
+      </div>
+
+      <div class="drawer-footer">
+        <span class="privacy-note">Only safe structural hints (never page text/inputs) are used in AI mode.</span>
+        <button type="button" class="save-btn" id="saveSettingsBtn">Save</button>
+      </div>
+    </section>
+
+    <main class="messages" id="messages" aria-live="polite"></main>
+
+    <div class="chips-bar" id="quickChips">
+      <button type="button" class="prompt-chip" data-prompt="Why is this page still white?">Diagnose page</button>
+      <button type="button" class="prompt-chip" data-prompt="Make it slightly darker">Darker</button>
+      <button type="button" class="prompt-chip" data-prompt="Boost contrast">More contrast</button>
+      <button type="button" class="prompt-chip" data-prompt="Keep canvas light">Fix maps/canvas</button>
+      <button type="button" class="prompt-chip" data-prompt="Force dark on this site">Force dark</button>
+      <button type="button" class="prompt-chip" data-prompt="Reset visual filters">Reset look</button>
+    </div>
+
+    <form class="composer" id="composerForm">
+      <button type="button" class="mic-btn" id="micBtn" title="Speak a command (Web Speech API)" aria-label="Toggle voice input">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+          <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+          <line x1="12" x2="12" y1="19" y2="22"/>
+        </svg>
+      </button>
+      <input
+        type="text"
+        id="chatInput"
+        placeholder="Say or type e.g. 'make it 10% darker and keep maps light'"
+        autocomplete="off"
+        aria-label="Natural language command"
+      />
+      <button type="submit" class="send-btn" id="sendBtn">Send</button>
+    </form>
+  </div>
+
+  <script src="shared.js"></script>
+  <script src="assistant-nlu.js"></script>
+  <script src="assistant.js"></script>
+</body>
+</html>

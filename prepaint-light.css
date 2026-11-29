@@ -1,0 +1,11 @@
+/* Native Dark Selector — zero-flash pre-paint Light opt-out CSS.
+ * Registered dynamically via chrome.scripting.registerContentScripts at document_start.
+ * Automatically yields to content.js live state once data-nds-live="1" is set on <html>.
+ */
+:root:not([data-nds-live]),
+:root:not([data-nds-live]) body,
+:root:not([data-nds-live]) *,
+:root:not([data-nds-live]) *::before,
+:root:not([data-nds-live]) *::after {
+  color-scheme: only light !important;
+}

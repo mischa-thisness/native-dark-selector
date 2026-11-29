@@ -2,13 +2,16 @@
   "manifest_version": 3,
   "name": "Native Dark Selector",
   "short_name": "NativeDark",
-  "version": "1.0.0",
-  "description": "Zero-overhead per-site and global selector for Chrome's built-in native Auto Dark Mode (chrome://flags/#enable-force-dark).",
+  "version": "1.2.0",
+  "description": "Zero-overhead per-site, path/port, scheduled & voice-assisted selector for Chrome's native Auto Dark Mode (#enable-force-dark).",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvKYCOxSTAq/P6hOOREcN+YUJryQmBnqYEqwF6bPMseqgCrA1bLxGpDoN0P2auTffV998BezYhHtATh6MQO5xHMNGSCL+AQz9Vu4jVde04pUZxNQWhXmSsK53tplJ6M7tlq/p62uQpQxQh/W2OvHhA0hRuIuNzjxdkX9p8FwsKVQAYE/he3LWJEBOAgXjmfsYt3WxLp2A2jc7T9CHeqoGWlmqQyWkNFzyHGOcPv9enZAS+6G2Ql2/cOk+OSKdFYIkSkgN3fDadklkXv5yCufeAlPbYaHngbTzODIlZeYD/7GwihV0XvKJAYTWej82b8GJ+yH1koQYsvAKdIzgHJNhWQIDAQAB",
   "permissions": [
     "storage",
     "tabs",
-    "scripting"
+    "scripting",
+    "contextMenus",
+    "alarms",
+    "sidePanel"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -20,7 +23,7 @@
     "128": "icons/icon-128.png"
   },
   "action": {
-    "default_title": "Native Dark Selector (Alt+Shift+N)",
+    "default_title": "Native Dark Selector",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon-16.png",
@@ -28,6 +31,9 @@
       "48": "icons/icon-48.png",
       "128": "icons/icon-128.png"
     }
+  },
+  "side_panel": {
+    "default_path": "assistant.html"
   },
   "background": {
     "service_worker": "background.js"
@@ -38,7 +44,8 @@
       "js": ["shared.js", "content.js"],
       "run_at": "document_start",
       "all_frames": true,
-      "match_about_blank": true
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
     }
   ],
   "commands": {
@@ -55,6 +62,12 @@
         "mac": "Alt+Shift+M"
       },
       "description": "Pause or resume Chrome native dark mode globally"
+    },
+    "force-site": {
+      "description": "Force Chrome native dark mode on the current site (bypass site opt-out)"
+    },
+    "open-assistant": {
+      "description": "Open Voice & Natural Language Dark Assistant side panel"
     }
   }
 }

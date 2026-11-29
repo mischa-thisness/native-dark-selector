@@ -16,42 +16,142 @@
           <div class="subtitle">Chrome Blink Auto Dark Engine</div>
         </div>
       </div>
-      <label class="switch" title="Master Switch (Alt+Shift+M)">
-        <input type="checkbox" id="masterToggle" />
-        <span class="slider"></span>
-      </label>
+      <div class="topbar-right">
+        <button type="button" class="assistant-btn" id="openAssistantBtn" title="Open Voice & Natural Language Dark Assistant side panel">
+          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+            <line x1="12" x2="12" y1="19" y2="22"/>
+          </svg>
+          <span>Chat</span>
+        </button>
+        <label class="switch" id="masterSwitchLabel" title="Master Switch">
+          <input type="checkbox" id="masterToggle" aria-label="Toggle Native Dark Selector globally" />
+          <span class="slider"></span>
+        </label>
+      </div>
     </header>
+
+    <div class="banner" id="diagBanner" hidden role="status" aria-live="polite">
+      <span class="banner-text" id="diagBannerText"></span>
+      <button type="button" class="banner-action" id="diagBannerAction"></button>
+    </div>
 
     <section class="card site-card" id="siteCard">
       <div class="site-head">
         <div class="site-meta">
-          <div class="site-label">Current Site</div>
-          <div class="site-host" id="currentHost">—</div>
+          <div class="site-label-row">
+            <span class="site-label">Current Site</span>
+            <span class="mini-chip" id="nativeDarkChip" hidden title="This page declares native CSS/meta dark mode">Native Dark Site</span>
+          </div>
+          <div class="site-host-row">
+            <span class="site-host" id="currentHost">—</span>
+            <button type="button" class="scope-btn" id="scopeToggleBtn" hidden title="Cycle rule scope (host / port / path / root domain)"></button>
+          </div>
         </div>
         <span class="status-pill" id="statusPill">Native Dark</span>
       </div>
 
       <div class="seg-group" id="siteRuleGroup" role="radiogroup" aria-label="Per-site native dark mode">
-        <button type="button" class="seg-btn" data-rule="auto" title="Follow global mode">Auto</button>
-        <button type="button" class="seg-btn" data-rule="dark" title="Use Chrome's native dark mode">Dark</button>
-        <button type="button" class="seg-btn" data-rule="force" title="Override sites that block Auto Dark Mode">Force</button>
-        <button type="button" class="seg-btn" data-rule="light" title="Opt out of Chrome's native dark mode">Light</button>
+        <button type="button" class="seg-btn" role="radio" aria-checked="false" data-rule="auto" title="Follow global mode">Auto</button>
+        <button type="button" class="seg-btn" role="radio" aria-checked="false" data-rule="dark" title="Use Chrome's native dark mode">Dark</button>
+        <button type="button" class="seg-btn" role="radio" aria-checked="false" data-rule="force" title="Override sites that block Auto Dark Mode">Force</button>
+        <button type="button" class="seg-btn" role="radio" aria-checked="false" data-rule="light" title="Opt out of Chrome's native dark mode">Light</button>
       </div>
 
       <div class="site-note" id="siteNote"></div>
+
+      <details class="tune-drawer" id="tuneDrawer">
+        <summary class="tune-summary">
+          <span>Element Fixes &amp; Darkness Tuning</span>
+          <span class="tune-badge" id="tuneBadge" hidden></span>
+        </summary>
+
+        <div class="tune-body">
+          <div class="tune-sub">Keep Broken Elements Light (Pure CSS)</div>
+          <div class="optout-chips">
+            <button type="button" class="opt-chip" data-selector="canvas" title="Fix inverted maps, charts, whiteboards">canvas</button>
+            <button type="button" class="opt-chip" data-selector="svg" title="Fix inverted SVG icons & diagrams">svg</button>
+            <button type="button" class="opt-chip" data-selector="img, picture, video" title="Keep images and video original">img / video</button>
+          </div>
+          <div class="selector-row">
+            <input type="text" id="customSelectorInput" placeholder="Custom CSS selector (e.g. .map-box)" autocomplete="off" spellcheck="false" aria-label="Custom CSS selector to keep light" />
+            <button type="button" class="mini-btn" id="addSelectorBtn">Add</button>
+          </div>
+          <div class="active-selectors" id="activeSelectors"></div>
+
+          <div class="tune-sub-row">
+            <span class="tune-sub">Per-Site Filter (0 Overhead at Default)</span>
+            <button type="button" class="link-btn" id="resetFilterBtn">Reset</button>
+          </div>
+          <div class="sliders">
+            <label class="slider-row">
+              <span>Brightness</span>
+              <input type="range" id="brightnessRange" min="50" max="130" step="2" value="100" />
+              <span class="slider-val" id="brightnessVal">100%</span>
+            </label>
+            <label class="slider-row">
+              <span>Contrast</span>
+              <input type="range" id="contrastRange" min="70" max="140" step="2" value="100" />
+              <span class="slider-val" id="contrastVal">100%</span>
+            </label>
+            <label class="slider-row">
+              <span>Warmth</span>
+              <input type="range" id="sepiaRange" min="0" max="60" step="2" value="0" />
+              <span class="slider-val" id="sepiaVal">0%</span>
+            </label>
+          </div>
+        </div>
+      </details>
     </section>
 
     <section class="card">
       <div class="section-label">Global Default Mode</div>
       <div class="mode-grid">
-        <button type="button" class="mode-btn" data-mode="blocklist">
+        <button type="button" class="mode-btn" data-mode="blocklist" aria-pressed="false">
           <span class="mode-title">Dark Everywhere</span>
           <span class="mode-desc">Native dark on all sites except Light list</span>
         </button>
-        <button type="button" class="mode-btn" data-mode="allowlist">
+        <button type="button" class="mode-btn" data-mode="allowlist" aria-pressed="false">
           <span class="mode-title">Selected Only</span>
           <span class="mode-desc">Native dark only on Dark / Force list</span>
         </button>
+      </div>
+
+      <div class="prefs-grid">
+        <label class="pref-toggle" title="Automatically pause native dark mode when Windows or macOS is in Light Mode">
+          <input type="checkbox" id="followSystemToggle" />
+          <span class="pref-box"></span>
+          <span>Follow OS Theme</span>
+        </label>
+        <label class="pref-toggle" title="Show ON / LT / F / OFF / SCH status text on toolbar icon">
+          <input type="checkbox" id="showBadgeToggle" />
+          <span class="pref-box"></span>
+          <span>Toolbar Badge</span>
+        </label>
+        <label class="pref-toggle" title="Opt-in: inject color-scheme sheet into open Shadow DOM web components">
+          <input type="checkbox" id="pierceShadowToggle" />
+          <span class="pref-box"></span>
+          <span>Shadow DOM Fix</span>
+        </label>
+        <label class="pref-toggle" title="Register dynamic C++ pre-paint CSS for explicit Light/Force domains">
+          <input type="checkbox" id="prepaintToggle" />
+          <span class="pref-box"></span>
+          <span>Zero-Flash CSS</span>
+        </label>
+      </div>
+
+      <div class="schedule-row">
+        <label class="pref-toggle" title="Activate native dark mode only during scheduled hours">
+          <input type="checkbox" id="scheduleToggle" />
+          <span class="pref-box"></span>
+          <span>Schedule</span>
+        </label>
+        <div class="schedule-times">
+          <input type="time" id="schedStart" value="19:00" aria-label="Schedule start time" />
+          <span class="sched-dash">–</span>
+          <input type="time" id="schedEnd" value="07:00" aria-label="Schedule end time" />
+        </div>
       </div>
     </section>
 
@@ -61,12 +161,22 @@
         <div class="rules-actions">
           <button type="button" class="link-btn" id="exportBtn">Export</button>
           <button type="button" class="link-btn" id="importBtn">Import</button>
-          <input type="file" id="importFile" accept="application/json" hidden />
+          <button type="button" class="link-btn danger-link" id="clearRulesBtn" hidden>Clear</button>
+          <input type="file" id="importFile" accept="application/json,.json" hidden />
+        </div>
+      </div>
+
+      <div class="import-bar" id="importConfirmBar" hidden>
+        <span class="import-bar-text" id="importConfirmText"></span>
+        <div class="import-bar-btns">
+          <button type="button" class="mini-action primary" id="importMergeBtn">Merge</button>
+          <button type="button" class="mini-action" id="importReplaceBtn">Replace</button>
+          <button type="button" class="mini-action muted" id="importCancelBtn">Cancel</button>
         </div>
       </div>
 
       <div class="add-row">
-        <input type="text" id="manualHost" placeholder="Add domain (e.g. docs.google.com)" autocomplete="off" spellcheck="false" />
+        <input type="text" id="manualHost" placeholder="Domain, host:port, or host/path" autocomplete="off" spellcheck="false" aria-label="Domain, port, or path rule to add" />
         <select id="manualRule" aria-label="Rule type">
           <option value="light">Light</option>
           <option value="dark">Dark</option>
@@ -75,16 +185,31 @@
         <button type="button" class="add-btn" id="addRuleBtn">Add</button>
       </div>
 
+      <div class="filter-row" id="filterRow" hidden>
+        <input type="search" id="rulesSearch" placeholder="Filter rules..." autocomplete="off" spellcheck="false" aria-label="Filter site rules" />
+        <div class="filter-pills" role="group" aria-label="Filter by rule type">
+          <button type="button" class="filter-pill active" data-filter="all">All</button>
+          <button type="button" class="filter-pill" data-filter="light">LT</button>
+          <button type="button" class="filter-pill" data-filter="dark">DK</button>
+          <button type="button" class="filter-pill" data-filter="force">F</button>
+        </div>
+      </div>
+
       <ul class="rules-list" id="rulesList"></ul>
+
+      <div class="rules-footer">
+        <span class="toast-msg" id="toastMsg" role="status" aria-live="polite"></span>
+        <span class="quota-text" id="quotaText"></span>
+      </div>
     </section>
 
     <footer class="footer">
       <div class="footer-links">
-        <button type="button" class="chip-btn" id="openFlagBtn" title="Ensure #enable-force-dark is Enabled">chrome://flags/#enable-force-dark</button>
-        <button type="button" class="chip-btn" id="openShortcutsBtn" title="Configure Alt+Shift+N / Alt+Shift+M">Shortcuts</button>
+        <button type="button" class="chip-btn" id="openFlagBtn" title="Ensure #enable-force-dark is Enabled">Auto Dark Flag</button>
+        <button type="button" class="chip-btn" id="openShortcutsBtn" title="Configure keyboard shortcuts">Shortcuts</button>
       </div>
       <div class="footer-tip">
-        Uses Chrome's built-in <code>WebContentsForceDark</code> filter (syncs across Windows &amp; m-book). Disable Dark Reader while active to avoid double-inversion.
+        Uses Chrome's built-in <code>WebContentsForceDark</code> filter (synced across Windows &amp; macOS via Chrome Sync). Disable Dark Reader while active to avoid double-inversion.
       </div>
     </footer>
   </div>

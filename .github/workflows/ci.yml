@@ -1,0 +1,104 @@
+name: CI & Cross-OS Package Verification
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Node test suite
+        shell: bash
+        run: node --test tests/*.test.mjs
+
+      - name: Package with build.sh (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: ./scripts/build.sh --skip-tests
+
+      - name: Package with build.ps1 (Windows pwsh)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/build.ps1 -SkipTests
+
+      - name: Verify ZIP entries & POSIX paths across OSes
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const crypto = require("crypto");
+            const { execFileSync } = require("child_process");
+            const manifest = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+            const zipName = `native-dark-selector-v${manifest.version}-chrome.zip`;
+            const zipPath = path.join("dist", zipName);
+            const sumsPath = path.join("dist", "SHA256SUMS.txt");
+            const expected = crypto.createHash("sha256").update(fs.readFileSync(zipPath)).digest("hex");
+            const actual = fs.readFileSync(sumsPath, "utf8").trim();
+            if (actual !== `${expected}  ${zipName}`) {
+              throw new Error(`SHA256SUMS mismatch: ${actual} !== ${expected}  ${zipName}`);
+            }
+            const names = process.platform === "win32"
+              ? JSON.parse(execFileSync("pwsh", ["-NoProfile", "-Command", `Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[System.IO.Compression.ZipFile]::OpenRead("${zipPath}"); try { $z.Entries | ForEach-Object { $_.FullName } | ConvertTo-Json -Compress } finally { $z.Dispose() }`], { encoding: "utf8" }))
+              : JSON.parse(execFileSync("python3", ["-c", "import json,sys,zipfile;print(json.dumps(zipfile.ZipFile(sys.argv[1]).namelist()))", zipPath], { encoding: "utf8" }));
+            for (const n of names) {
+              if (n.includes("\\")) throw new Error(`Backslash entry in ZIP: ${n}`);
+            }
+            for (const req of ["manifest.json", "assistant.html", "assistant-nlu.js", "prepaint-light.css", "prepaint-force.css", "icons/icon-128.png"]) {
+              if (!names.includes(req)) throw new Error(`Missing required ZIP entry: ${req}`);
+            }
+            console.log(`Verified ${names.length} POSIX entries in ${zipName}`);
+          '
+
+      - name: Upload dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ runner.os }}
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test-and-package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built package
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-Linux
+          path: dist
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" dist/*.zip dist/SHA256SUMS.txt \
+            --title "Native Dark Selector ${TAG} (Chrome MV3)" \
+            --generate-notes
