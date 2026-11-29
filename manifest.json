@@ -1,0 +1,60 @@
+{
+  "manifest_version": 3,
+  "name": "Native Dark Selector",
+  "short_name": "NativeDark",
+  "version": "1.0.0",
+  "description": "Zero-overhead per-site and global selector for Chrome's built-in native Auto Dark Mode (chrome://flags/#enable-force-dark).",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvKYCOxSTAq/P6hOOREcN+YUJryQmBnqYEqwF6bPMseqgCrA1bLxGpDoN0P2auTffV998BezYhHtATh6MQO5xHMNGSCL+AQz9Vu4jVde04pUZxNQWhXmSsK53tplJ6M7tlq/p62uQpQxQh/W2OvHhA0hRuIuNzjxdkX9p8FwsKVQAYE/he3LWJEBOAgXjmfsYt3WxLp2A2jc7T9CHeqoGWlmqQyWkNFzyHGOcPv9enZAS+6G2Ql2/cOk+OSKdFYIkSkgN3fDadklkXv5yCufeAlPbYaHngbTzODIlZeYD/7GwihV0XvKJAYTWej82b8GJ+yH1koQYsvAKdIzgHJNhWQIDAQAB",
+  "permissions": [
+    "storage",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "Native Dark Selector (Alt+Shift+N)",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["shared.js", "content.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true
+    }
+  ],
+  "commands": {
+    "toggle-site": {
+      "suggested_key": {
+        "default": "Alt+Shift+N",
+        "mac": "Alt+Shift+N"
+      },
+      "description": "Toggle Chrome native dark mode for the current site"
+    },
+    "toggle-global": {
+      "suggested_key": {
+        "default": "Alt+Shift+M",
+        "mac": "Alt+Shift+M"
+      },
+      "description": "Pause or resume Chrome native dark mode globally"
+    }
+  }
+}

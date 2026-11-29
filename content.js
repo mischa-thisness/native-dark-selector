@@ -1,0 +1,268 @@
+/* Native Dark Selector — document_start content script (all_frames: true).
+ * Controls Chrome's native Blink WebContentsForceDark engine via CSS color-scheme
+ * and meta[name="color-scheme"] with zero page reload and zero JS DOM repaint overhead.
+ */
+(function () {
+  "use strict";
+
+  const NDS = globalThis.NDS;
+  if (!NDS) return;
+
+  const STYLE_ID = "__nds_color_scheme_style__";
+  const META_ATTR = "data-nds-injected";
+  const SAVED_META_ATTR = "data-nds-orig-content";
+
+  let currentAction = null;
+  let forceObserver = null;
+  let smartChecked = false;
+  let topHostname = null;
+
+  const OPTOUT_CSS = ":root, html, body, *, *::before, *::after { color-scheme: only light !important; }";
+  const FORCE_DARK_CSS = ":root, html, body, *, *::before, *::after { color-scheme: normal !important; }";
+
+  function getHostForResolution() {
+    if (topHostname) return topHostname;
+    try {
+      if (window.top && window.top !== window && window.top.location && window.top.location.hostname) {
+        return NDS.normalizeHost(window.top.location.href);
+      }
+    } catch (_) {
+      // Cross-origin iframe; topHostname will arrive asynchronously from background.js
+    }
+    return NDS.normalizeHost(location.href);
+  }
+
+  function removeInjectedStyle() {
+    const el = document.getElementById(STYLE_ID);
+    if (el) el.remove();
+  }
+
+  function setInjectedStyle(cssText) {
+    let el = document.getElementById(STYLE_ID);
+    const rootEl = document.documentElement;
+    if (!el) {
+      el = document.createElement("style");
+      el.id = STYLE_ID;
+      el.setAttribute("data-nds", "1");
+      if (rootEl) rootEl.appendChild(el);
+    } else if (rootEl && el.parentNode === rootEl && rootEl.lastElementChild !== el) {
+      // Keep at the end of <html> so our !important rule wins source order against site stylesheets
+      rootEl.appendChild(el);
+    }
+    if (el.textContent !== cssText) {
+      el.textContent = cssText;
+    }
+  }
+
+  // Re-pin our stylesheet at the end of <html> once parsing finishes so late <style> tags never override it
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => {
+      const el = document.getElementById(STYLE_ID);
+      if (el && document.documentElement && document.documentElement.lastElementChild !== el) {
+        document.documentElement.appendChild(el);
+      }
+    }, { once: true });
+  }
+
+  function removeInjectedMeta() {
+    document.querySelectorAll(`meta[${META_ATTR}="1"]`).forEach((m) => m.remove());
+  }
+
+  function ensureOptOutMeta() {
+    let meta = document.querySelector(`meta[${META_ATTR}="1"]`);
+    if (!meta) {
+      meta = document.createElement("meta");
+      meta.name = "color-scheme";
+      meta.content = "only light";
+      meta.setAttribute(META_ATTR, "1");
+      const target = document.head || document.documentElement;
+      if (target) target.appendChild(meta);
+    }
+  }
+
+  function restoreSuppressedSiteMetas() {
+    document.querySelectorAll(`meta[${SAVED_META_ATTR}]`).forEach((m) => {
+      const orig = m.getAttribute(SAVED_META_ATTR);
+      m.removeAttribute(SAVED_META_ATTR);
+      if (orig !== null) {
+        m.setAttribute("content", orig);
+      }
+    });
+  }
+
+  function suppressOptOutSiteMetas() {
+    document.querySelectorAll('meta[name="color-scheme" i]').forEach((m) => {
+      if (m.getAttribute(META_ATTR) === "1") return;
+      const content = (m.getAttribute("content") || "").trim();
+      if (!m.hasAttribute(SAVED_META_ATTR)) {
+        m.setAttribute(SAVED_META_ATTR, content);
+      }
+      if (content !== "light") {
+        // Setting content="light" (without "only" or "dark") lets Blink WebContentsForceDark invert it
+        m.setAttribute("content", "light");
+      }
+    });
+  }
+
+  function stopForceObserver() {
+    if (forceObserver) {
+      forceObserver.disconnect();
+      forceObserver = null;
+    }
+  }
+
+  function startForceObserver() {
+    stopForceObserver();
+    if (!document.documentElement) return;
+    forceObserver = new MutationObserver(() => {
+      if (currentAction === "force-dark") {
+        suppressOptOutSiteMetas();
+      }
+    });
+    forceObserver.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["content"]
+    });
+  }
+
+  function pageDeclaresNativeDarkScheme() {
+    // Check non-extension <meta name="color-scheme">
+    const metas = document.querySelectorAll('meta[name="color-scheme" i]');
+    for (const m of metas) {
+      if (m.getAttribute(META_ATTR) === "1") continue;
+      const val = (m.getAttribute("content") || "").toLowerCase();
+      if (/\bdark\b/.test(val)) return true;
+    }
+
+    // Temporarily inspect computed :root color-scheme without our override
+    const styleEl = document.getElementById(STYLE_ID);
+    const prevDisabled = styleEl ? styleEl.disabled : false;
+    if (styleEl) styleEl.disabled = true;
+    let isNativeDark = false;
+    try {
+      if (document.documentElement) {
+        const cs = getComputedStyle(document.documentElement).colorScheme || "";
+        if (/\bdark\b/i.test(cs)) {
+          isNativeDark = true;
+        }
+      }
+    } catch (_) {
+      // Ignore early layout errors
+    } finally {
+      if (styleEl) styleEl.disabled = prevDisabled;
+    }
+    return isNativeDark;
+  }
+
+  function applyAction(action) {
+    currentAction = action;
+    smartChecked = false;
+    stopForceObserver();
+
+    if (action === "native-dark") {
+      removeInjectedStyle();
+      removeInjectedMeta();
+      restoreSuppressedSiteMetas();
+      return;
+    }
+
+    if (action === "force-dark") {
+      removeInjectedMeta();
+      suppressOptOutSiteMetas();
+      setInjectedStyle(FORCE_DARK_CSS);
+      startForceObserver();
+      return;
+    }
+
+    if (action === "opt-out") {
+      restoreSuppressedSiteMetas();
+      setInjectedStyle(OPTOUT_CSS);
+      ensureOptOutMeta();
+      return;
+    }
+
+    if (action === "smart-opt-out") {
+      restoreSuppressedSiteMetas();
+      if (document.readyState !== "loading" && pageDeclaresNativeDarkScheme()) {
+        removeInjectedStyle();
+        removeInjectedMeta();
+        smartChecked = true;
+      } else {
+        setInjectedStyle(OPTOUT_CSS);
+        ensureOptOutMeta();
+        if (document.readyState === "loading") {
+          document.addEventListener("DOMContentLoaded", onSmartDomReady, { once: true });
+        }
+      }
+    }
+  }
+
+  function onSmartDomReady() {
+    if (currentAction !== "smart-opt-out" || smartChecked) return;
+    smartChecked = true;
+    if (pageDeclaresNativeDarkScheme()) {
+      // Site natively supports dark mode (color-scheme: dark / light dark).
+      // Blink's WebContentsForceDark already leaves it alone, so remove our light override
+      // to preserve the site's native dark scrollbars and form controls.
+      removeInjectedStyle();
+      removeInjectedMeta();
+    }
+  }
+
+  function applyFromConfig(rawCfg) {
+    const host = getHostForResolution();
+    if (!host) return;
+    const { action } = NDS.resolveEffectiveAction(rawCfg, host);
+    applyAction(action);
+  }
+
+  // 1. Initial load from chrome.storage.sync (fast path at document_start)
+  chrome.storage.sync.get(NDS.STORAGE_KEY, (res) => {
+    if (chrome.runtime.lastError) return;
+    const cfg = NDS.sanitizeConfig(res && res[NDS.STORAGE_KEY]);
+    applyFromConfig(cfg);
+  });
+
+  // 2. If inside a cross-origin iframe, ask background for top-frame hostname so site rules cascade cleanly
+  if (window.top !== window) {
+    try {
+      chrome.runtime.sendMessage({ type: "GET_TOP_HOST" }, (resp) => {
+        if (chrome.runtime.lastError || !resp || !resp.hostname) return;
+        topHostname = resp.hostname;
+        if (resp.config) {
+          applyFromConfig(resp.config);
+        }
+      });
+    } catch (_) {
+      // Ignore if context invalidated
+    }
+  }
+
+  // 3. Live sync whenever settings change in popup, keyboard shortcut, or peer machine Chrome Sync
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== "sync" || !changes[NDS.STORAGE_KEY]) return;
+    const cfg = NDS.sanitizeConfig(changes[NDS.STORAGE_KEY].newValue);
+    applyFromConfig(cfg);
+  });
+
+  // 4. Direct message channel from popup / service worker for instant zero-latency updates & inspection
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "APPLY_CONFIG") {
+      if (msg.topHostname) topHostname = msg.topHostname;
+      applyFromConfig(msg.config);
+      sendResponse({ ok: true, action: currentAction });
+      return;
+    }
+    if (msg.type === "INSPECT_PAGE") {
+      sendResponse({
+        ok: true,
+        action: currentAction,
+        nativeDarkDeclared: pageDeclaresNativeDarkScheme(),
+        hostname: getHostForResolution()
+      });
+    }
+  });
+})();

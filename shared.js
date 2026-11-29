@@ -1,0 +1,203 @@
+/* Native Dark Selector — shared pure state & domain-matching helpers.
+ * Loaded in content scripts (window), popup (window), service worker (importScripts), and Node tests.
+ */
+(function (root) {
+  "use strict";
+
+  const STORAGE_KEY = "nds_config_v1";
+
+  const DEFAULT_CONFIG = Object.freeze({
+    enabled: true,
+    mode: "blocklist", // "blocklist" (Dark Everywhere, opt-out exceptions) | "allowlist" (Selected Sites Only)
+    rules: {}          // { [hostname]: "light" | "dark" | "force" }
+  });
+
+  const PROTECTED_HOSTS = new Set([
+    "chromewebstore.google.com",
+    "chrome.google.com"
+  ]);
+
+  function normalizeHost(input) {
+    if (!input || typeof input !== "string") return null;
+    const trimmed = input.trim();
+    if (!trimmed) return null;
+
+    if (/^(chrome|chrome-extension|edge|brave|about|devtools|view-source|data|javascript):/i.test(trimmed)) {
+      return null;
+    }
+
+    try {
+      const url = trimmed.includes("://") ? new URL(trimmed) : new URL("https://" + trimmed);
+      if (url.protocol === "file:") {
+        return "local-file";
+      }
+      if (url.protocol !== "http:" && url.protocol !== "https:") {
+        return null;
+      }
+      let host = url.hostname.toLowerCase().replace(/\.$/, "");
+      if (!host) return null;
+      return host;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function isProtectedUrl(urlStr) {
+    if (!urlStr || typeof urlStr !== "string") return true;
+    if (/^(chrome|chrome-extension|edge|brave|about|devtools|view-source):/i.test(urlStr)) {
+      return true;
+    }
+    try {
+      const u = new URL(urlStr);
+      if (u.protocol === "file:") return false;
+      if (u.protocol !== "http:" && u.protocol !== "https:") return true;
+      const host = u.hostname.toLowerCase();
+      if (host === "chromewebstore.google.com") return true;
+      if (host === "chrome.google.com" && u.pathname.startsWith("/webstore")) return true;
+      return false;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function sanitizeConfig(raw) {
+    const cfg = {
+      enabled: raw && typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_CONFIG.enabled,
+      mode: raw && (raw.mode === "blocklist" || raw.mode === "allowlist") ? raw.mode : DEFAULT_CONFIG.mode,
+      rules: {}
+    };
+    if (raw && raw.rules && typeof raw.rules === "object" && !Array.isArray(raw.rules)) {
+      for (const [k, v] of Object.entries(raw.rules)) {
+        const host = normalizeHost(k);
+        if (host && (v === "light" || v === "dark" || v === "force")) {
+          cfg.rules[host] = v;
+        }
+      }
+    }
+    return cfg;
+  }
+
+  function findMatchingRule(hostname, rules) {
+    if (!hostname || !rules) return { rule: null, matchedHost: null };
+    const host = hostname.toLowerCase();
+
+    // 1. Exact host match
+    if (rules[host]) {
+      return { rule: rules[host], matchedHost: host };
+    }
+
+    // 2. Toggle leading www. alias for exact match
+    const noWww = host.startsWith("www.") ? host.slice(4) : null;
+    if (noWww && rules[noWww]) {
+      return { rule: rules[noWww], matchedHost: noWww };
+    }
+    const withWww = !host.startsWith("www.") ? "www." + host : null;
+    if (withWww && rules[withWww]) {
+      return { rule: rules[withWww], matchedHost: withWww };
+    }
+
+    // 3. Walk parent domains (e.g., docs.sub.example.com -> sub.example.com -> example.com)
+    const parts = (noWww || host).split(".");
+    for (let i = 1; i < parts.length - 1; i++) {
+      const parent = parts.slice(i).join(".");
+      if (rules[parent]) {
+        return { rule: rules[parent], matchedHost: parent };
+      }
+    }
+
+    return { rule: null, matchedHost: null };
+  }
+
+  /**
+   * Resolves what action should apply to a page under Chrome's WebContentsForceDark flag.
+   * Actions:
+   *  - "native-dark"   : Do nothing; let Blink's WebContentsForceDark darken light pages natively.
+   *  - "force-dark"    : Strip site color-scheme opt-outs and enforce color-scheme: normal !important.
+   *  - "opt-out"       : Unconditionally enforce color-scheme: only light !important (+ meta).
+   *  - "smart-opt-out" : Opt out of WebContentsForceDark unless the site already declares native dark color-scheme.
+   */
+  function resolveEffectiveAction(config, hostname) {
+    const cfg = sanitizeConfig(config);
+    if (!hostname) {
+      return { action: "native-dark", rule: null, matchedHost: null, effectiveDark: false };
+    }
+
+    const { rule, matchedHost } = findMatchingRule(hostname, cfg.rules);
+
+    if (!cfg.enabled) {
+      return { action: "smart-opt-out", rule, matchedHost, effectiveDark: false };
+    }
+
+    if (rule === "light") {
+      return { action: "opt-out", rule, matchedHost, effectiveDark: false };
+    }
+    if (rule === "force") {
+      return { action: "force-dark", rule, matchedHost, effectiveDark: true };
+    }
+    if (rule === "dark") {
+      return { action: "native-dark", rule, matchedHost, effectiveDark: true };
+    }
+
+    // Auto (inherits global mode)
+    if (cfg.mode === "allowlist") {
+      return { action: "smart-opt-out", rule: null, matchedHost: null, effectiveDark: false };
+    }
+    return { action: "native-dark", rule: null, matchedHost: null, effectiveDark: true };
+  }
+
+  /**
+   * Computes the next rule when the user clicks Quick Toggle or presses Alt+Shift+N.
+   */
+  function computeToggledRule(config, hostname) {
+    const cfg = sanitizeConfig(config);
+    const resolved = resolveEffectiveAction(cfg, hostname);
+    const nextRules = { ...cfg.rules };
+
+    if (!cfg.enabled) {
+      // If globally paused, toggling a site enables global & sets site appropriately
+      return { ...cfg, enabled: true };
+    }
+
+    if (cfg.mode === "blocklist") {
+      // Default is dark. If currently dark -> opt out ("light"). If currently light -> remove rule (back to auto dark).
+      if (resolved.effectiveDark) {
+        nextRules[hostname] = "light";
+      } else {
+        delete nextRules[hostname];
+        if (resolved.matchedHost && resolved.matchedHost !== hostname) {
+          // A parent domain opted it out; override this specific subdomain to dark
+          nextRules[hostname] = "dark";
+        }
+      }
+    } else {
+      // Allowlist: default is light. If currently light -> enable ("dark"). If currently dark -> remove rule (back to auto light).
+      if (!resolved.effectiveDark) {
+        nextRules[hostname] = "dark";
+      } else {
+        delete nextRules[hostname];
+        if (resolved.matchedHost && resolved.matchedHost !== hostname) {
+          nextRules[hostname] = "light";
+        }
+      }
+    }
+
+    return { ...cfg, rules: nextRules };
+  }
+
+  const api = {
+    STORAGE_KEY,
+    DEFAULT_CONFIG,
+    PROTECTED_HOSTS,
+    normalizeHost,
+    isProtectedUrl,
+    sanitizeConfig,
+    findMatchingRule,
+    resolveEffectiveAction,
+    computeToggledRule
+  };
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = api;
+  }
+  root.NDS = api;
+})(typeof globalThis !== "undefined" ? globalThis : self);
