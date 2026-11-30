@@ -1,3 +1,9 @@
+<!-- sovereign-studio:hero:start -->
+<p align="center">
+  <img src="docs/assets/hero-banner.png" alt="Native Dark Selector — CHROME BLINK AUTO DARK" width="100%" />
+</p>
+<!-- sovereign-studio:hero:end -->
+
 # Native Dark Selector (v1.1.0)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/native-dark-selector?style=flat-square)](https://github.com/mischa-thisness/native-dark-selector/releases)
@@ -12,6 +18,16 @@ Zero-overhead per-site and global selector for Google Chrome's built-in **Auto D
 [Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Repository Layout](#repository-layout) · [Quick Start](#quick-start) · [Shortcuts](#shortcuts) · [Configuration](#configuration-confignative-dark-selectorconfigjson) · [Security Model](#security-model) · [Documentation](#documentation)
 
 Licensed under the [MIT License](LICENSE).
+
+---
+
+<!-- sovereign-studio:showcase:start -->
+## Visual Showcase
+
+<p align="center">
+  <img src="docs/assets/showcase-desktop.png" alt="Native Dark Selector Visual Showcase" width="100%" />
+</p>
+<!-- sovereign-studio:showcase:end -->
 
 ---
 
@@ -133,6 +149,16 @@ curl -N http://127.0.0.1:18435/api/v1/events
 ```
 
 See [mcp/README.md](mcp/README.md) for complete setup instructions, remote Bearer auth, and self-test commands (`python3 mcp/native_dark_mcp.py --self-test`).
+
+---
+
+<!-- sovereign-studio:arch:start -->
+## Architecture & Signal Flow
+
+<p align="center">
+  <img src="docs/assets/architecture.png" alt="Native Dark Selector Architecture & Signal Flow" width="100%" />
+</p>
+<!-- sovereign-studio:arch:end -->
 
 ---
 
