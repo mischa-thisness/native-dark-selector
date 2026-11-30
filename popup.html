@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="color-scheme" content="dark" />
+  <title>Native Dark Selector</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <img src="icons/icon-32.png" alt="" class="logo" />
+        <div>
+          <div class="title">Native Dark Selector</div>
+          <div class="subtitle">Chrome Blink Auto Dark Engine</div>
+        </div>
+      </div>
+      <label class="switch" title="Master Switch (Alt+Shift+M)">
+        <input type="checkbox" id="masterToggle" />
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <section class="card site-card" id="siteCard">
+      <div class="site-head">
+        <div class="site-meta">
+          <div class="site-label">Current Site</div>
+          <div class="site-host" id="currentHost">—</div>
+        </div>
+        <span class="status-pill" id="statusPill">Native Dark</span>
+      </div>
+
+      <div class="seg-group" id="siteRuleGroup" role="radiogroup" aria-label="Per-site native dark mode">
+        <button type="button" class="seg-btn" data-rule="auto" title="Follow global mode">Auto</button>
+        <button type="button" class="seg-btn" data-rule="dark" title="Use Chrome's native dark mode">Dark</button>
+        <button type="button" class="seg-btn" data-rule="force" title="Override sites that block Auto Dark Mode">Force</button>
+        <button type="button" class="seg-btn" data-rule="light" title="Opt out of Chrome's native dark mode">Light</button>
+      </div>
+
+      <div class="site-note" id="siteNote"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-label">Global Default Mode</div>
+      <div class="mode-grid">
+        <button type="button" class="mode-btn" data-mode="blocklist">
+          <span class="mode-title">Dark Everywhere</span>
+          <span class="mode-desc">Native dark on all sites except Light list</span>
+        </button>
+        <button type="button" class="mode-btn" data-mode="allowlist">
+          <span class="mode-title">Selected Only</span>
+          <span class="mode-desc">Native dark only on Dark / Force list</span>
+        </button>
+      </div>
+    </section>
+
+    <section class="card rules-card">
+      <div class="rules-header">
+        <span class="section-label" id="rulesTitle">Site Rules (0)</span>
+        <div class="rules-actions">
+          <button type="button" class="link-btn" id="exportBtn">Export</button>
+          <button type="button" class="link-btn" id="importBtn">Import</button>
+          <input type="file" id="importFile" accept="application/json" hidden />
+        </div>
+      </div>
+
+      <div class="add-row">
+        <input type="text" id="manualHost" placeholder="Add domain (e.g. docs.google.com)" autocomplete="off" spellcheck="false" />
+        <select id="manualRule" aria-label="Rule type">
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+          <option value="force">Force</option>
+        </select>
+        <button type="button" class="add-btn" id="addRuleBtn">Add</button>
+      </div>
+
+      <ul class="rules-list" id="rulesList"></ul>
+    </section>
+
+    <footer class="footer">
+      <div class="footer-links">
+        <button type="button" class="chip-btn" id="openFlagBtn" title="Ensure #enable-force-dark is Enabled">chrome://flags/#enable-force-dark</button>
+        <button type="button" class="chip-btn" id="openShortcutsBtn" title="Configure Alt+Shift+N / Alt+Shift+M">Shortcuts</button>
+        <button type="button" class="chip-btn chip-mcp" id="bridgeStatusBtn" title="Optional local AI/MCP Native Messaging Bridge (click to reconnect)">MCP</button>
+      </div>
+      <div class="footer-tip">
+        Uses Chrome's built-in <code>WebContentsForceDark</code> filter (syncs across devices via Chrome Sync). Disable Dark Reader while active to avoid double-inversion.
+      </div>
+    </footer>
+  </div>
+
+  <script src="shared.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

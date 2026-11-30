@@ -1,0 +1,625 @@
+/* Native Dark Selector — Manifest V3 Service Worker.
+ * Manages chrome.storage.sync state, instant live updates across all open tabs
+ * (including already-open tabs via fallback scripting injection),
+ * toolbar icon/badge updates, Alt+Shift+N / Alt+Shift+M keyboard shortcuts,
+ * and optional bidirectional Chrome Native Messaging bridge for local AI/MCP control.
+ */
+importScripts("shared.js");
+
+const NDS = globalThis.NDS;
+const NATIVE_HOST_NAME = "com.native_dark_selector.host";
+const DEFAULT_BRIDGE_URL = "http://127.0.0.1:18435/mcp";
+
+let nativePort = null;
+let bridgeStatus = "disconnected"; // "connected" | "not_installed" | "disconnected"
+let bridgeServerUrl = DEFAULT_BRIDGE_URL;
+let reconnectTimer = null;
+let reconnectAttempt = 0;
+let suppressNextStorageSync = false;
+
+async function loadConfig() {
+  const res = await chrome.storage.sync.get(NDS.STORAGE_KEY);
+  return NDS.sanitizeConfig(res && res[NDS.STORAGE_KEY]);
+}
+
+async function saveConfig(cfg, opts) {
+  const clean = NDS.sanitizeConfig(cfg);
+  if (opts && opts.fromNative) {
+    suppressNextStorageSync = true;
+  }
+  await chrome.storage.sync.set({ [NDS.STORAGE_KEY]: clean });
+  return clean;
+}
+
+async function getActiveTabSnapshot(cfg) {
+  try {
+    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const tab = tabs && tabs[0];
+    if (!tab) return null;
+    const url = tab.url || "";
+    const isProtected = NDS.isProtectedUrl(url);
+    const host = isProtected ? null : NDS.normalizeHost(url);
+    const resolved = host ? NDS.resolveEffectiveAction(cfg, host) : null;
+    return {
+      id: typeof tab.id === "number" ? tab.id : null,
+      url,
+      title: tab.title || "",
+      hostname: host,
+      protected: isProtected,
+      exact_rule: host && cfg.rules[host] ? cfg.rules[host] : "auto",
+      matched_rule: resolved ? resolved.rule : null,
+      matched_host: resolved ? resolved.matchedHost : null,
+      effective_action: isProtected ? "protected" : (resolved ? resolved.action : "native-dark"),
+      effective_dark: isProtected ? false : Boolean(resolved && resolved.effectiveDark)
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+async function reloadMatchingTabs(hosts) {
+  const targetHosts = Array.isArray(hosts)
+    ? hosts.map((h) => NDS.normalizeHost(h)).filter(Boolean)
+    : [];
+  const tabs = await chrome.tabs.query({});
+  let count = 0;
+  await Promise.all(
+    tabs.map(async (tab) => {
+      if (!tab || typeof tab.id !== "number") return;
+      const url = tab.url || "";
+      if (NDS.isProtectedUrl(url)) return;
+      const tabHost = NDS.normalizeHost(url);
+      if (!tabHost) return;
+
+      let matches = targetHosts.length === 0;
+      if (!matches) {
+        const cleanTab = tabHost.startsWith("www.") ? tabHost.slice(4) : tabHost;
+        for (const th of targetHosts) {
+          const cleanTarget = th.startsWith("www.") ? th.slice(4) : th;
+          if (
+            tabHost === th ||
+            cleanTab === cleanTarget ||
+            cleanTab.endsWith("." + cleanTarget)
+          ) {
+            matches = true;
+            break;
+          }
+        }
+      }
+      if (matches) {
+        try {
+          await chrome.tabs.reload(tab.id);
+          count += 1;
+        } catch (_) {}
+      }
+    })
+  );
+  return count;
+}
+
+async function updateTabBadge(tab, cfg) {
+  if (!tab || typeof tab.id !== "number") return;
+  const tabId = tab.id;
+  const url = tab.url || "";
+
+  if (NDS.isProtectedUrl(url)) {
+    try {
+      await chrome.action.setBadgeText({ tabId, text: "" });
+      await chrome.action.setIcon({
+        tabId,
+        path: {
+          16: "icons/icon-off-16.png",
+          32: "icons/icon-off-32.png",
+          48: "icons/icon-off-48.png",
+          128: "icons/icon-off-128.png"
+        }
+      });
+      await chrome.action.setTitle({ tabId, title: "Native Dark Selector — Protected Chrome page" });
+    } catch (_) {}
+    return;
+  }
+
+  const host = NDS.normalizeHost(url);
+  const resolved = NDS.resolveEffectiveAction(cfg, host);
+
+  let badgeText = "";
+  let badgeBg = "#2563eb";
+  let activeIcon = true;
+  let title = "Native Dark Selector";
+
+  if (!cfg.enabled) {
+    badgeText = "OFF";
+    badgeBg = "#525866";
+    activeIcon = false;
+    title = "Native Dark Selector — Paused globally (Alt+Shift+M to resume)";
+  } else if (resolved.action === "force-dark") {
+    badgeText = "F";
+    badgeBg = "#7c3aed";
+    activeIcon = true;
+    title = `Native Dark Selector — Forced Native Dark on ${host}`;
+  } else if (resolved.action === "native-dark") {
+    badgeText = "ON";
+    badgeBg = "#2563eb";
+    activeIcon = true;
+    title = `Native Dark Selector — Native Dark active on ${host}`;
+  } else {
+    badgeText = "LT";
+    badgeBg = "#d97706";
+    activeIcon = false;
+    title = `Native Dark Selector — Original Light on ${host}`;
+  }
+
+  try {
+    await chrome.action.setIcon({
+      tabId,
+      path: activeIcon
+        ? {
+            16: "icons/icon-16.png",
+            32: "icons/icon-32.png",
+            48: "icons/icon-48.png",
+            128: "icons/icon-128.png"
+          }
+        : {
+            16: "icons/icon-off-16.png",
+            32: "icons/icon-off-32.png",
+            48: "icons/icon-off-48.png",
+            128: "icons/icon-off-128.png"
+          }
+    });
+    await chrome.action.setBadgeText({ tabId, text: badgeText });
+    await chrome.action.setBadgeBackgroundColor({ tabId, color: badgeBg });
+    await chrome.action.setBadgeTextColor({ tabId, color: "#ffffff" });
+    await chrome.action.setTitle({ tabId, title });
+  } catch (_) {
+    // Tab may have closed mid-update
+  }
+}
+
+async function applyToTab(tab, cfg) {
+  await updateTabBadge(tab, cfg);
+  if (!tab || typeof tab.id !== "number" || NDS.isProtectedUrl(tab.url || "")) return;
+  const host = NDS.normalizeHost(tab.url || "");
+  if (!host) return;
+
+  try {
+    await chrome.tabs.sendMessage(tab.id, {
+      type: "APPLY_CONFIG",
+      config: cfg,
+      topHostname: host
+    });
+  } catch (_) {
+    // Tab was already open before extension load; inject content script live so no reload is needed
+    if (/^https?:\/\//i.test(tab.url || "")) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id, allFrames: true },
+          files: ["shared.js", "content.js"]
+        });
+      } catch (_) {
+        // Ignore discarded or restricted tabs
+      }
+    }
+  }
+}
+
+async function broadcastAndRefreshAllTabs(cfg) {
+  const tabs = await chrome.tabs.query({});
+  await Promise.all(tabs.map((tab) => applyToTab(tab, cfg)));
+}
+
+/* ---------------------------------------------------------------------------
+ * Optional Chrome Native Messaging Bridge (AI/MCP live control)
+ * Safely disabled if the native host is not installed; never breaks unpacked load.
+ * ------------------------------------------------------------------------- */
+
+function postToNative(payload) {
+  if (!nativePort) return false;
+  try {
+    nativePort.postMessage(payload);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function pushStateSync(cfg, reason) {
+  if (!nativePort || bridgeStatus !== "connected") return;
+  const activeTab = await getActiveTabSnapshot(cfg);
+  postToNative({
+    type: "state_sync",
+    reason: reason || "storage_change",
+    config: cfg,
+    activeTab,
+    extensionVersion: chrome.runtime.getManifest().version,
+    updatedAt: new Date().toISOString()
+  });
+}
+
+async function pushActiveTabUpdate(cfg) {
+  if (!nativePort || bridgeStatus !== "connected") return;
+  const activeTab = await getActiveTabSnapshot(cfg);
+  postToNative({
+    type: "active_tab_update",
+    activeTab,
+    updatedAt: new Date().toISOString()
+  });
+}
+
+async function executeNativeCommand(command, payload) {
+  const args = payload && typeof payload === "object" ? payload : {};
+  const cfg = await loadConfig();
+
+  if (command === "get_status") {
+    const activeTab = await getActiveTabSnapshot(cfg);
+    return {
+      ok: true,
+      config: cfg,
+      activeTab,
+      extensionVersion: chrome.runtime.getManifest().version
+    };
+  }
+
+  if (command === "get_active_tab") {
+    const activeTab = await getActiveTabSnapshot(cfg);
+    return { ok: true, activeTab };
+  }
+
+  if (command === "set_site_mode") {
+    const host = NDS.normalizeHost(args.host || args.site);
+    const rule = String(args.rule || "").toLowerCase();
+    if (!host) {
+      return { ok: false, error: "invalid_site", message: "Invalid or protected site/hostname." };
+    }
+    if (!["auto", "dark", "force", "light"].includes(rule)) {
+      return { ok: false, error: "invalid_rule", message: "Rule must be one of: auto, dark, force, light." };
+    }
+    const nextRules = { ...cfg.rules };
+    if (rule === "auto") {
+      delete nextRules[host];
+    } else {
+      nextRules[host] = rule;
+    }
+    const next = await saveConfig({ ...cfg, rules: nextRules }, { fromNative: true });
+    await broadcastAndRefreshAllTabs(next);
+    const reloadedTabs = args.reload_tabs ? await reloadMatchingTabs([host]) : 0;
+    const activeTab = await getActiveTabSnapshot(next);
+    return {
+      ok: true,
+      host,
+      rule,
+      resolved: NDS.resolveEffectiveAction(next, host),
+      config: next,
+      activeTab,
+      reloadedTabs
+    };
+  }
+
+  if (command === "remove_site_rule") {
+    const host = NDS.normalizeHost(args.host || args.site);
+    if (!host) {
+      return { ok: false, error: "invalid_site", message: "Invalid or protected site/hostname." };
+    }
+    const existed = Object.prototype.hasOwnProperty.call(cfg.rules, host);
+    const nextRules = { ...cfg.rules };
+    delete nextRules[host];
+    const next = await saveConfig({ ...cfg, rules: nextRules }, { fromNative: true });
+    await broadcastAndRefreshAllTabs(next);
+    const reloadedTabs = args.reload_tabs ? await reloadMatchingTabs([host]) : 0;
+    const activeTab = await getActiveTabSnapshot(next);
+    return {
+      ok: true,
+      host,
+      existed,
+      resolved: NDS.resolveEffectiveAction(next, host),
+      config: next,
+      activeTab,
+      reloadedTabs
+    };
+  }
+
+  if (command === "set_global_mode") {
+    const rawMode = String(args.mode || "").toLowerCase();
+    const mode =
+      rawMode === "dark_everywhere" ? "blocklist" :
+      rawMode === "selected_only" ? "allowlist" :
+      rawMode;
+    if (mode !== "blocklist" && mode !== "allowlist") {
+      return { ok: false, error: "invalid_mode", message: "Mode must be blocklist or allowlist." };
+    }
+    const next = await saveConfig({ ...cfg, mode }, { fromNative: true });
+    await broadcastAndRefreshAllTabs(next);
+    const activeTab = await getActiveTabSnapshot(next);
+    return { ok: true, mode, config: next, activeTab };
+  }
+
+  if (command === "set_paused") {
+    let nextEnabled = cfg.enabled;
+    if (typeof args.paused === "boolean") {
+      nextEnabled = !args.paused;
+    } else {
+      const action = String(args.action || "toggle").toLowerCase();
+      if (action === "pause") nextEnabled = false;
+      else if (action === "resume") nextEnabled = true;
+      else nextEnabled = !cfg.enabled;
+    }
+    const next = await saveConfig({ ...cfg, enabled: nextEnabled }, { fromNative: true });
+    await broadcastAndRefreshAllTabs(next);
+    const activeTab = await getActiveTabSnapshot(next);
+    return { ok: true, enabled: next.enabled, paused: !next.enabled, config: next, activeTab };
+  }
+
+  if (command === "bulk_set_rules") {
+    const strategy = String(args.strategy || "merge").toLowerCase() === "replace" ? "replace" : "merge";
+    let nextEnabled = cfg.enabled;
+    let nextMode = cfg.mode;
+    let nextRules = strategy === "replace" ? {} : { ...cfg.rules };
+
+    if (args.snapshot && typeof args.snapshot === "object") {
+      const snap = NDS.sanitizeConfig(args.snapshot);
+      if (typeof args.snapshot.enabled === "boolean") nextEnabled = snap.enabled;
+      if (args.snapshot.mode === "blocklist" || args.snapshot.mode === "allowlist") nextMode = snap.mode;
+      nextRules = strategy === "replace" ? { ...snap.rules } : { ...nextRules, ...snap.rules };
+    }
+
+    const touchedHosts = [];
+    if (args.rules && typeof args.rules === "object" && !Array.isArray(args.rules)) {
+      for (const [k, v] of Object.entries(args.rules)) {
+        const host = NDS.normalizeHost(k);
+        const val = String(v || "").toLowerCase();
+        if (!host) continue;
+        if (val === "auto") {
+          delete nextRules[host];
+          touchedHosts.push(host);
+        } else if (val === "light" || val === "dark" || val === "force") {
+          nextRules[host] = val;
+          touchedHosts.push(host);
+        }
+      }
+    }
+
+    if (Array.isArray(args.remove)) {
+      for (const item of args.remove) {
+        const host = NDS.normalizeHost(item);
+        if (host) {
+          delete nextRules[host];
+          touchedHosts.push(host);
+        }
+      }
+    }
+
+    const next = await saveConfig({ enabled: nextEnabled, mode: nextMode, rules: nextRules }, { fromNative: true });
+    await broadcastAndRefreshAllTabs(next);
+    const reloadedTabs = args.reload_tabs
+      ? await reloadMatchingTabs(strategy === "replace" ? [] : touchedHosts)
+      : 0;
+    const activeTab = await getActiveTabSnapshot(next);
+    return { ok: true, config: next, activeTab, reloadedTabs };
+  }
+
+  if (command === "reset_rules") {
+    const next = await saveConfig({ enabled: true, mode: "blocklist", rules: {} }, { fromNative: true });
+    await broadcastAndRefreshAllTabs(next);
+    const activeTab = await getActiveTabSnapshot(next);
+    return { ok: true, config: next, activeTab };
+  }
+
+  if (command === "apply_config") {
+    const next = await saveConfig(args.config || args, { fromNative: true });
+    await broadcastAndRefreshAllTabs(next);
+    const reloadedTabs = args.reload_tabs ? await reloadMatchingTabs([]) : 0;
+    const activeTab = await getActiveTabSnapshot(next);
+    return { ok: true, config: next, activeTab, reloadedTabs };
+  }
+
+  if (command === "reload_matching_tabs") {
+    const reloadedTabs = await reloadMatchingTabs(args.hosts || []);
+    return { ok: true, reloadedTabs };
+  }
+
+  return { ok: false, error: "unknown_command", command };
+}
+
+function scheduleBridgeReconnect() {
+  if (reconnectTimer) return;
+  const delays = [2000, 5000, 15000, 30000];
+  const delay = delays[Math.min(reconnectAttempt, delays.length - 1)];
+  reconnectAttempt += 1;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectNativeBridge(false);
+  }, delay);
+}
+
+function connectNativeBridge(forceRetry) {
+  if (nativePort) return true;
+  if (bridgeStatus === "not_installed" && !forceRetry) return false;
+  if (!chrome.runtime || typeof chrome.runtime.connectNative !== "function") {
+    bridgeStatus = "not_installed";
+    return false;
+  }
+
+  try {
+    const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
+    nativePort = port;
+    bridgeStatus = "connected";
+    reconnectAttempt = 0;
+
+    port.onMessage.addListener(async (msg) => {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "hello_ack") {
+        bridgeStatus = "connected";
+        if (typeof msg.serverUrl === "string" && msg.serverUrl) {
+          bridgeServerUrl = msg.serverUrl;
+        }
+        return;
+      }
+      if (msg.type === "ping") {
+        postToNative({ type: "pong", ts: new Date().toISOString() });
+        return;
+      }
+      if (msg.type === "command") {
+        try {
+          const result = await executeNativeCommand(msg.command, msg.payload);
+          postToNative({
+            type: "command_result",
+            reqId: msg.reqId,
+            ok: Boolean(result && result.ok !== false),
+            result
+          });
+        } catch (err) {
+          postToNative({
+            type: "command_result",
+            reqId: msg.reqId,
+            ok: false,
+            result: { ok: false, error: "execution_error", message: String(err && err.message ? err.message : err) }
+          });
+        }
+      }
+    });
+
+    port.onDisconnect.addListener(() => {
+      const err = chrome.runtime.lastError;
+      const errMsg = err && err.message ? String(err.message).toLowerCase() : "";
+      if (nativePort === port) {
+        nativePort = null;
+      }
+      if (
+        errMsg.includes("not found") ||
+        errMsg.includes("forbidden") ||
+        errMsg.includes("access to the specified native messaging host is forbidden") ||
+        errMsg.includes("not registered")
+      ) {
+        bridgeStatus = "not_installed";
+        return;
+      }
+      bridgeStatus = "disconnected";
+      scheduleBridgeReconnect();
+    });
+
+    // Send initial hello snapshot so the native host reconciles state immediately
+    loadConfig().then(async (cfg) => {
+      const activeTab = await getActiveTabSnapshot(cfg);
+      postToNative({
+        type: "hello",
+        extensionVersion: chrome.runtime.getManifest().version,
+        config: cfg,
+        activeTab,
+        updatedAt: new Date().toISOString()
+      });
+    });
+
+    return true;
+  } catch (_) {
+    nativePort = null;
+    bridgeStatus = "not_installed";
+    return false;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * Chrome Extension Lifecycle & Event Listeners
+ * ------------------------------------------------------------------------- */
+
+chrome.runtime.onInstalled.addListener(async () => {
+  const cfg = await loadConfig();
+  await saveConfig(cfg);
+  await broadcastAndRefreshAllTabs(cfg);
+  connectNativeBridge(true);
+});
+
+chrome.runtime.onStartup.addListener(async () => {
+  const cfg = await loadConfig();
+  await broadcastAndRefreshAllTabs(cfg);
+  connectNativeBridge(true);
+});
+
+chrome.storage.onChanged.addListener(async (changes, areaName) => {
+  if (areaName !== "sync" || !changes[NDS.STORAGE_KEY]) return;
+  const cfg = NDS.sanitizeConfig(changes[NDS.STORAGE_KEY].newValue);
+  await broadcastAndRefreshAllTabs(cfg);
+  if (suppressNextStorageSync) {
+    suppressNextStorageSync = false;
+    return;
+  }
+  await pushStateSync(cfg, "storage_sync_changed");
+});
+
+chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+  try {
+    const [tab, cfg] = await Promise.all([chrome.tabs.get(tabId), loadConfig()]);
+    await updateTabBadge(tab, cfg);
+    await pushActiveTabUpdate(cfg);
+  } catch (_) {}
+});
+
+chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
+  if (changeInfo.status === "loading" || changeInfo.url) {
+    const cfg = await loadConfig();
+    await updateTabBadge(tab, cfg);
+    if (tab && tab.active && changeInfo.url) {
+      await pushActiveTabUpdate(cfg);
+    }
+  }
+});
+
+chrome.commands.onCommand.addListener(async (command) => {
+  const cfg = await loadConfig();
+  if (command === "toggle-global") {
+    const next = { ...cfg, enabled: !cfg.enabled };
+    await saveConfig(next);
+    return;
+  }
+
+  if (command === "toggle-site") {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (!tab || NDS.isProtectedUrl(tab.url || "")) return;
+    const host = NDS.normalizeHost(tab.url || "");
+    if (!host) return;
+    const next = NDS.computeToggledRule(cfg, host);
+    await saveConfig(next);
+  }
+});
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || typeof msg !== "object") return;
+
+  if (msg.type === "GET_TOP_HOST") {
+    loadConfig().then((cfg) => {
+      const topUrl = sender && sender.tab ? sender.tab.url : "";
+      sendResponse({
+        hostname: NDS.normalizeHost(topUrl),
+        config: cfg
+      });
+    });
+    return true;
+  }
+
+  if (msg.type === "OPEN_CHROME_URL" && typeof msg.url === "string" && msg.url.startsWith("chrome://")) {
+    chrome.tabs.create({ url: msg.url }).then(() => sendResponse({ ok: true }));
+    return true;
+  }
+
+  if (msg.type === "GET_BRIDGE_STATUS") {
+    sendResponse({
+      status: bridgeStatus,
+      serverUrl: bridgeServerUrl,
+      hostName: NATIVE_HOST_NAME
+    });
+    return;
+  }
+
+  if (msg.type === "RECONNECT_BRIDGE") {
+    connectNativeBridge(true);
+    setTimeout(() => {
+      sendResponse({
+        status: bridgeStatus,
+        serverUrl: bridgeServerUrl,
+        hostName: NATIVE_HOST_NAME
+      });
+    }, 250);
+    return true;
+  }
+});
+
+// Attempt graceful connection when the service worker wakes up
+connectNativeBridge(false);

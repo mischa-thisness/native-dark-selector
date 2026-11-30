@@ -1,0 +1,2428 @@
+#!/usr/bin/env python3
+"""
+native_dark_mcp.py — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server
+for Native Dark Selector (Chrome MV3 Extension for WebContentsForceDark).
+
+Pure Python 3.9+ stdlib (zero pip packages required). Works on Windows, macOS, and Linux:
+  1. Stdio MCP (default): Proxies JSON-RPC 2.0 to the live Chrome Native Messaging HTTP
+     bridge (http://127.0.0.1:18435/mcp) when Chrome is open, and seamlessly falls back
+     to the persistent local state store (~/.config/native-dark-selector/state.json),
+     which automatically reconciles into Chrome's chrome.storage.sync on next connect.
+  2. Streamable HTTP MCP + REST API v1 + OpenAPI 3.1 + SSE (--http):
+     Serves /mcp, /api/v1/*, /openapi.json, /.well-known/agent.json, and /api/v1/events
+     on loopback (127.0.0.1:18435 by default) with Origin CSRF blocking, Cache-Control:
+     no-store, optional constant-time Bearer token auth, and master kill switch.
+
+Usage:
+  python3 mcp/native_dark_mcp.py                        # Stdio MCP server
+  python3 mcp/native_dark_mcp.py --http --port 18435    # Streamable HTTP MCP + REST + SSE
+  python3 mcp/native_dark_mcp.py --print-config http    # Print MCP client JSON snippet
+  python3 mcp/native_dark_mcp.py --self-test            # Isolated self-test (zero mutation)
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import datetime
+import hmac
+import http.server
+import json
+import os
+import queue
+import re
+import socket
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+SERVER_NAME = "native-dark-selector"
+SERVER_TITLE = "Native Dark Selector — Chrome Native Auto Dark Mode Control"
+SERVER_VERSION = "1.1.0"
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 18435
+DEFAULT_EXTENSION_ID = "gahpeifhefgehkjjbnjhflncnoonkhkl"
+NATIVE_HOST_NAME = "com.native_dark_selector.host"
+MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
+
+SUPPORTED_PROTOCOLS = {
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+    "2026-01-26",
+}
+
+PROTECTED_SCHEMES_RE = re.compile(
+    r"^(chrome|chrome-extension|edge|brave|about|devtools|view-source|data|javascript):",
+    re.IGNORECASE,
+)
+
+SAFE_DARK_EVERYWHERE_EXCEPTIONS: Dict[str, str] = {
+    "canva.com": "light",
+    "docs.google.com": "light",
+    "excalidraw.com": "light",
+    "figma.com": "light",
+    "sheets.google.com": "light",
+    "slides.google.com": "light",
+}
+
+DEFAULT_STATE: Dict[str, Any] = {
+    "schema_version": 1,
+    "enabled": True,
+    "mode": "blocklist",
+    "rules": {},
+    "updated_at": None,
+    "updated_by": "init",
+    "last_chrome_sync": None,
+    "extension_version": None,
+    "active_tab": None,
+}
+
+DEFAULT_SERVER_CONFIG: Dict[str, Any] = {
+    "agent_mcp_enabled": True,
+    "agent_remote_token": "",
+    "require_token_on_loopback": False,
+    "http_host": DEFAULT_HOST,
+    "http_port": DEFAULT_PORT,
+    "extension_id": DEFAULT_EXTENSION_ID,
+    "native_host_name": NATIVE_HOST_NAME,
+    "auto_reload_on_bulk": False,
+}
+
+
+def utc_now_iso() -> str:
+    return (
+        datetime.datetime.now(datetime.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def default_state_dir() -> Path:
+    env_dir = os.environ.get("NDS_STATE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".config" / "native-dark-selector"
+
+
+def default_port() -> int:
+    raw = os.environ.get("NDS_MCP_PORT", "").strip()
+    if raw.isdigit():
+        val = int(raw)
+        if 1 <= val <= 65535:
+            return val
+    return DEFAULT_PORT
+
+
+# ---------------------------------------------------------------------------
+# Pure Domain Matching & Resolution Engine (1:1 parity with shared.js)
+# ---------------------------------------------------------------------------
+
+
+def normalize_host(raw: Any) -> Optional[str]:
+    if not raw or not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if not trimmed or any(ch.isspace() for ch in trimmed):
+        return None
+    if PROTECTED_SCHEMES_RE.match(trimmed):
+        return None
+
+    try:
+        candidate = trimmed if "://" in trimmed else f"https://{trimmed}"
+        parsed = urllib.parse.urlsplit(candidate)
+        scheme = (parsed.scheme or "").lower()
+        if scheme == "file":
+            return "local-file"
+        if scheme not in ("http", "https"):
+            return None
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if not host:
+            return None
+        # Basic sanity check against invalid characters
+        if not re.match(r"^[a-z0-9._:-]+$", host):
+            return None
+        return host
+    except Exception:
+        return None
+
+
+def is_protected_url(url_str: Any) -> bool:
+    if not url_str or not isinstance(url_str, str):
+        return True
+    trimmed = url_str.strip()
+    if PROTECTED_SCHEMES_RE.match(trimmed):
+        return True
+    try:
+        candidate = trimmed if "://" in trimmed else f"https://{trimmed}"
+        parsed = urllib.parse.urlsplit(candidate)
+        scheme = (parsed.scheme or "").lower()
+        if scheme == "file":
+            return False
+        if scheme not in ("http", "https"):
+            return True
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if host == "chromewebstore.google.com":
+            return True
+        if host == "chrome.google.com" and (parsed.path or "").startswith("/webstore"):
+            return True
+        return False
+    except Exception:
+        return True
+
+
+def sanitize_extension_config(raw: Any) -> Dict[str, Any]:
+    cfg: Dict[str, Any] = {
+        "enabled": bool(raw["enabled"]) if isinstance(raw, dict) and isinstance(raw.get("enabled"), bool) else True,
+        "mode": raw["mode"] if isinstance(raw, dict) and raw.get("mode") in ("blocklist", "allowlist") else "blocklist",
+        "rules": {},
+    }
+    if isinstance(raw, dict) and isinstance(raw.get("rules"), dict):
+        for k, v in raw["rules"].items():
+            host = normalize_host(k)
+            val = str(v).lower() if isinstance(v, str) else ""
+            if host and val in ("light", "dark", "force"):
+                cfg["rules"][host] = val
+    return cfg
+
+
+def find_matching_rule(hostname: Optional[str], rules: Dict[str, str]) -> Tuple[Optional[str], Optional[str], str]:
+    if not hostname or not rules:
+        return None, None, "global_default"
+    host = hostname.lower()
+
+    if host in rules:
+        return rules[host], host, "exact"
+
+    no_www = host[4:] if host.startswith("www.") else None
+    if no_www and no_www in rules:
+        return rules[no_www], no_www, "inherited_www"
+
+    with_www = f"www.{host}" if not host.startswith("www.") else None
+    if with_www and with_www in rules:
+        return rules[with_www], with_www, "inherited_www"
+
+    parts = (no_www or host).split(".")
+    for i in range(1, len(parts) - 1):
+        parent = ".".join(parts[i:])
+        if parent in rules:
+            return rules[parent], parent, "inherited_parent"
+
+    return None, None, "global_default"
+
+
+def resolve_effective_action(config: Dict[str, Any], hostname: Optional[str]) -> Dict[str, Any]:
+    cfg = sanitize_extension_config(config)
+    if not hostname:
+        return {
+            "action": "native-dark",
+            "rule": None,
+            "matched_host": None,
+            "source": "global_default",
+            "effective_dark": False,
+        }
+
+    rule, matched_host, source = find_matching_rule(hostname, cfg["rules"])
+
+    if not cfg["enabled"]:
+        return {
+            "action": "smart-opt-out",
+            "rule": rule,
+            "matched_host": matched_host,
+            "source": "paused",
+            "effective_dark": False,
+        }
+
+    if rule == "light":
+        return {
+            "action": "opt-out",
+            "rule": rule,
+            "matched_host": matched_host,
+            "source": source,
+            "effective_dark": False,
+        }
+    if rule == "force":
+        return {
+            "action": "force-dark",
+            "rule": rule,
+            "matched_host": matched_host,
+            "source": source,
+            "effective_dark": True,
+        }
+    if rule == "dark":
+        return {
+            "action": "native-dark",
+            "rule": rule,
+            "matched_host": matched_host,
+            "source": source,
+            "effective_dark": True,
+        }
+
+    if cfg["mode"] == "allowlist":
+        return {
+            "action": "smart-opt-out",
+            "rule": None,
+            "matched_host": None,
+            "source": "global_default",
+            "effective_dark": False,
+        }
+    return {
+        "action": "native-dark",
+        "rule": None,
+        "matched_host": None,
+        "source": "global_default",
+        "effective_dark": True,
+    }
+
+
+def _explain_resolution(
+    hostname: str,
+    cfg: Dict[str, Any],
+    res: Dict[str, Any],
+) -> str:
+    if not cfg["enabled"]:
+        return f"Global dark mode is paused; {hostname} uses smart-opt-out (keeps original light, preserves native dark pages)."
+    action = res["action"]
+    matched = res["matched_host"]
+    source = res["source"]
+    if action == "force-dark":
+        if source == "exact":
+            return f"Forced Native Dark via exact rule on {hostname} (strips site color-scheme opt-outs)."
+        return f"Forced Native Dark inherited from {matched} ({source})."
+    if action == "opt-out":
+        if source == "exact":
+            return f"Original Light via exact opt-out rule on {hostname} (color-scheme: only light)."
+        return f"Original Light inherited from {matched} ({source})."
+    if action == "native-dark":
+        if source == "global_default":
+            return f"Native Dark via global mode 'blocklist' (Dark Everywhere) on {hostname}."
+        if source == "exact":
+            return f"Native Dark via exact rule on {hostname}."
+        return f"Native Dark inherited from {matched} ({source})."
+    return f"Original Light (smart-opt-out) via global mode 'allowlist' (Selected Only) on {hostname}."
+
+
+# ---------------------------------------------------------------------------
+# Secret Redaction & Atomic JSON I/O
+# ---------------------------------------------------------------------------
+
+
+def redact_secrets(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if any(tok in kl for tok in ("token", "secret", "password", "apikey", "api_key")):
+                out[k] = "***REDACTED***" if v else ""
+            else:
+                out[k] = redact_secrets(v)
+        return out
+    if isinstance(obj, list):
+        return [redact_secrets(x) for x in obj]
+    return obj
+
+
+def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    text = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    tmp_path.write_text(text, encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+# ---------------------------------------------------------------------------
+# MCP Tool, Resource & Prompt Specifications
+# ---------------------------------------------------------------------------
+
+
+def _tool_spec(
+    name: str,
+    title: str,
+    description: str,
+    properties: Dict[str, Any],
+    required: Optional[List[str]] = None,
+    *,
+    read_only: bool = False,
+    destructive: bool = False,
+    idempotent: bool = True,
+) -> Dict[str, Any]:
+    schema: Dict[str, Any] = {
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": False,
+    }
+    if required:
+        schema["required"] = required
+    return {
+        "name": name,
+        "title": title,
+        "description": description,
+        "inputSchema": schema,
+        "annotations": {
+            "title": title,
+            "readOnlyHint": read_only,
+            "destructiveHint": destructive,
+            "idempotentHint": idempotent,
+            "openWorldHint": False,
+        },
+    }
+
+
+TOOLS_SPEC: List[Dict[str, Any]] = [
+    _tool_spec(
+        "nds_status",
+        "Get Native Dark Selector Status",
+        "Return current global mode (blocklist/allowlist), paused state, rule counts by type, Chrome Native Messaging bridge health, active tab telemetry (when connected), and agent safety flags.",
+        {
+            "refresh": {
+                "type": "boolean",
+                "description": "When connected to Chrome via the native host, pull a fresh active tab & storage snapshot first.",
+            }
+        },
+        read_only=True,
+        idempotent=True,
+    ),
+    _tool_spec(
+        "nds_list_rules",
+        "List Per-Site Dark Mode Rules",
+        "List and optionally filter all configured per-site overrides (light, dark, force) with resolved effective actions under the active global mode.",
+        {
+            "rule": {
+                "type": "string",
+                "enum": ["light", "dark", "force"],
+                "description": "Optional filter by rule type.",
+            },
+            "query": {
+                "type": "string",
+                "description": "Optional case-insensitive substring filter on hostname.",
+            },
+            "sort": {
+                "type": "string",
+                "enum": ["host", "rule"],
+                "description": "Sort order (default: host).",
+            },
+        },
+        read_only=True,
+        idempotent=True,
+    ),
+    _tool_spec(
+        "nds_get_site_mode",
+        "Resolve Effective Site Dark Mode",
+        "Resolve the effective dark mode behavior for any URL or hostname, showing exact rule, parent/www inheritance, protected Chrome URL checks, and human-readable explanation.",
+        {
+            "site": {
+                "type": "string",
+                "description": "Target URL or hostname (e.g. 'https://docs.google.com/document/d/1' or 'docs.google.com').",
+            }
+        },
+        required=["site"],
+        read_only=True,
+        idempotent=True,
+    ),
+    _tool_spec(
+        "nds_set_site_mode",
+        "Set Per-Site Dark Mode Rule",
+        "Set a domain/host to 'auto' (inherit global mode), 'dark' (native Blink dark), 'force' (override site opt-out), or 'light' (exempt from Auto Dark Mode). Syncs live to Chrome if bridged.",
+        {
+            "site": {
+                "type": "string",
+                "description": "Target URL or hostname (normalized automatically).",
+            },
+            "rule": {
+                "type": "string",
+                "enum": ["auto", "dark", "force", "light"],
+                "description": "Rule to apply ('auto' removes the explicit per-site override).",
+            },
+            "reload_tabs": {
+                "type": "boolean",
+                "description": "Optional: reload matching Chrome tabs after applying (default: false; CSS updates are normally zero-reload).",
+            },
+        },
+        required=["site", "rule"],
+        read_only=False,
+        idempotent=True,
+    ),
+    _tool_spec(
+        "nds_remove_site_rule",
+        "Remove Per-Site Override Rule",
+        "Remove an explicit per-site rule so the domain falls back to parent/global 'auto' resolution.",
+        {
+            "site": {
+                "type": "string",
+                "description": "Target URL or hostname to remove from per-site overrides.",
+            },
+            "reload_tabs": {
+                "type": "boolean",
+                "description": "Optional: reload matching Chrome tabs after removal.",
+            },
+        },
+        required=["site"],
+        read_only=False,
+        idempotent=True,
+    ),
+    _tool_spec(
+        "nds_set_global_mode",
+        "Set Global Dark Mode Strategy",
+        "Switch between 'blocklist' (Dark Everywhere except Light exceptions) and 'allowlist' (Selected Sites Only; preserves native dark sites via smart-opt-out).",
+        {
+            "mode": {
+                "type": "string",
+                "enum": ["blocklist", "allowlist"],
+                "description": "Global strategy: 'blocklist' (Dark Everywhere) or 'allowlist' (Selected Only).",
+            }
+        },
+        required=["mode"],
+        read_only=False,
+        idempotent=True,
+    ),
+    _tool_spec(
+        "nds_set_paused",
+        "Pause or Resume Global Dark Mode",
+        "Pause, resume, or toggle Chrome native Auto Dark Mode across all tabs immediately without losing any per-site rules.",
+        {
+            "action": {
+                "type": "string",
+                "enum": ["pause", "resume", "toggle"],
+                "description": "Action to perform (default: 'toggle' if 'paused' is omitted).",
+            },
+            "paused": {
+                "type": "boolean",
+                "description": "Explicit boolean pause state (true = paused/off, false = active/on). Takes precedence over 'action'.",
+            },
+        },
+        read_only=False,
+        idempotent=False,
+    ),
+    _tool_spec(
+        "nds_bulk_rules",
+        "Batch Upsert, Remove, or Import Site Rules",
+        "Apply multiple rule changes in one atomic operation or import an exported rules JSON snapshot using 'merge' (default) or 'replace' strategy.",
+        {
+            "strategy": {
+                "type": "string",
+                "enum": ["merge", "replace"],
+                "description": "Merge into existing rules (default) or replace the entire rule map.",
+            },
+            "rules": {
+                "type": "object",
+                "additionalProperties": {"type": "string", "enum": ["light", "dark", "force", "auto"]},
+                "description": "Map of { hostname_or_url: 'light' | 'dark' | 'force' | 'auto' }.",
+            },
+            "remove": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "List of hostnames or URLs to delete from rules.",
+            },
+            "snapshot": {
+                "type": "object",
+                "description": "Optional full JSON backup object ({ enabled, mode, rules }) compatible with the extension popup Export/Import format.",
+            },
+            "reload_tabs": {
+                "type": "boolean",
+                "description": "Optional: reload affected Chrome tabs after applying.",
+            },
+        },
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+    ),
+    _tool_spec(
+        "nds_export_rules",
+        "Export Portable Rules JSON Backup",
+        "Export all settings and per-site rules in the exact JSON format accepted by the Chrome extension popup Import button and nds_bulk_rules.",
+        {
+            "include_metadata": {
+                "type": "boolean",
+                "description": "Include export timestamp, schema version, and rule counts alongside the portable config object.",
+            }
+        },
+        read_only=True,
+        idempotent=True,
+    ),
+    _tool_spec(
+        "nds_preset",
+        "Apply 1-Call Dark Mode Preset",
+        "Apply a curated 1-call preset: 'dark_everywhere_safe' (blocklist + common canvas/office Light exceptions), 'allowlist_minimal' (selected sites only), 'pause_all', 'resume_all', or 'reset_defaults' (clears all site rules).",
+        {
+            "preset": {
+                "type": "string",
+                "enum": [
+                    "dark_everywhere_safe",
+                    "allowlist_minimal",
+                    "pause_all",
+                    "resume_all",
+                    "reset_defaults",
+                ],
+                "description": "Preset macro to execute.",
+            }
+        },
+        required=["preset"],
+        read_only=False,
+        destructive=True,
+        idempotent=True,
+    ),
+]
+
+RESOURCES_SPEC: List[Dict[str, Any]] = [
+    {
+        "uri": "nds://status",
+        "name": "Native Dark Selector Live Status",
+        "description": "Global mode, paused state, rule counts, Chrome bridge status, active tab, and safety guardrails.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "nds://rules",
+        "name": "Per-Site Dark Mode Rules",
+        "description": "Complete sorted list and map of all per-site dark/force/light rules with effective resolutions.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "nds://config",
+        "name": "Sanitized Bridge Configuration",
+        "description": "Current ~/.config/native-dark-selector/config.json with all secret tokens automatically redacted.",
+        "mimeType": "application/json",
+    },
+]
+
+PROMPTS_SPEC: List[Dict[str, Any]] = [
+    {
+        "name": "configure-dark-mode",
+        "description": "Configure Native Dark Selector global mode and starter site exceptions tailored to the user's preference.",
+        "arguments": [
+            {
+                "name": "preference",
+                "description": "Desired browsing style (e.g. 'dark everywhere except design/docs apps' or 'selected sites only').",
+                "required": False,
+            }
+        ],
+    },
+    {
+        "name": "fix-broken-site",
+        "description": "Diagnose and fix a site that looks wrong under Chrome Auto Dark Mode (inverted colors/canvas or refusing to darken).",
+        "arguments": [
+            {
+                "name": "site",
+                "description": "URL or domain name of the site to fix.",
+                "required": True,
+            },
+            {
+                "name": "symptom",
+                "description": "Optional symptom (e.g. 'inverted images', 'broken colors', 'stays blinding white').",
+                "required": False,
+            },
+        ],
+    },
+    {
+        "name": "audit-rules",
+        "description": "Audit all configured Native Dark Selector site rules, identify redundant/conflicting rules, export a backup, and suggest cleanups.",
+        "arguments": [],
+    },
+]
+
+
+# ---------------------------------------------------------------------------
+# Core Engine (State Store + Tool Executor + SSE Broadcaster + Bridge Hook)
+# ---------------------------------------------------------------------------
+
+
+class NdsEngine:
+    """Thread-safe core state engine shared by stdio MCP, HTTP/REST/SSE, and Native Host."""
+
+    def __init__(
+        self,
+        state_dir: Optional[Path] = None,
+        *,
+        runtime_mode: str = "standalone",
+        bridge_callback: Optional[Callable[[str, Dict[str, Any]], Tuple[bool, Dict[str, Any]]]] = None,
+        bridge_connected_fn: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        self.state_dir = Path(state_dir) if state_dir is not None else default_state_dir()
+        self.state_path = self.state_dir / "state.json"
+        self.config_path = self.state_dir / "config.json"
+        self.runtime_mode = runtime_mode
+        self._bridge_callback = bridge_callback
+        self._bridge_connected_fn = bridge_connected_fn
+        self._lock = threading.RLock()
+        self._sse_clients: List[queue.Queue] = []
+        self._session_id = f"nds-{uuid.uuid4().hex[:12]}"
+        self._bound_url = f"http://{DEFAULT_HOST}:{default_port()}"
+
+    def set_bound_url(self, host: str, port: int) -> None:
+        self._bound_url = f"http://{host}:{port}"
+
+    def attach_bridge(
+        self,
+        callback: Optional[Callable[[str, Dict[str, Any]], Tuple[bool, Dict[str, Any]]]],
+        connected_fn: Optional[Callable[[], bool]],
+    ) -> None:
+        with self._lock:
+            self._bridge_callback = callback
+            self._bridge_connected_fn = connected_fn
+
+    def is_bridge_connected(self) -> bool:
+        fn = self._bridge_connected_fn
+        if fn is None:
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+
+    # -- Config & State Persistence --
+
+    def load_server_config(self) -> Dict[str, Any]:
+        with self._lock:
+            cfg = copy.deepcopy(DEFAULT_SERVER_CONFIG)
+            try:
+                if self.config_path.exists():
+                    raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        cfg.update(raw)
+            except Exception:
+                pass
+
+            # Environment variable overrides
+            env_enabled = os.environ.get("NDS_MCP_ENABLED", "").strip().lower()
+            if env_enabled in ("0", "false", "no", "off"):
+                cfg["agent_mcp_enabled"] = False
+            elif env_enabled in ("1", "true", "yes", "on"):
+                cfg["agent_mcp_enabled"] = True
+
+            env_token = os.environ.get("NDS_MCP_TOKEN", "").strip()
+            if env_token:
+                cfg["agent_remote_token"] = env_token
+                cfg["require_token_on_loopback"] = True
+
+            env_host = os.environ.get("NDS_MCP_HOST", "").strip()
+            if env_host:
+                cfg["http_host"] = env_host
+
+            env_port = os.environ.get("NDS_MCP_PORT", "").strip()
+            if env_port.isdigit() and 1 <= int(env_port) <= 65535:
+                cfg["http_port"] = int(env_port)
+
+            return cfg
+
+    def save_server_config(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            merged = copy.deepcopy(DEFAULT_SERVER_CONFIG)
+            merged.update(cfg)
+            atomic_write_json(self.config_path, merged)
+            return merged
+
+    def is_agent_mcp_enabled(self) -> bool:
+        return bool(self.load_server_config().get("agent_mcp_enabled", True))
+
+    def load_state(self) -> Dict[str, Any]:
+        with self._lock:
+            st = copy.deepcopy(DEFAULT_STATE)
+            try:
+                if self.state_path.exists():
+                    raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        clean = sanitize_extension_config(raw)
+                        st.update(
+                            {
+                                "schema_version": 1,
+                                "enabled": clean["enabled"],
+                                "mode": clean["mode"],
+                                "rules": clean["rules"],
+                                "updated_at": raw.get("updated_at"),
+                                "updated_by": raw.get("updated_by", "unknown"),
+                                "last_chrome_sync": raw.get("last_chrome_sync"),
+                                "extension_version": raw.get("extension_version"),
+                                "active_tab": raw.get("active_tab"),
+                            }
+                        )
+            except Exception:
+                pass
+            return st
+
+    def save_state(self, state: Dict[str, Any], *, updated_by: str = "mcp", chrome_synced: bool = False) -> Dict[str, Any]:
+        with self._lock:
+            clean = sanitize_extension_config(state)
+            now = utc_now_iso()
+            out: Dict[str, Any] = {
+                "schema_version": 1,
+                "enabled": clean["enabled"],
+                "mode": clean["mode"],
+                "rules": clean["rules"],
+                "updated_at": state.get("updated_at") or now,
+                "updated_by": updated_by,
+                "last_chrome_sync": now if chrome_synced else state.get("last_chrome_sync"),
+                "extension_version": state.get("extension_version"),
+                "active_tab": state.get("active_tab"),
+            }
+            if updated_by != "chrome_sync":
+                out["updated_at"] = now
+            atomic_write_json(self.state_path, out)
+        self.broadcast_sse("state_changed", self.build_status_payload(refresh=False))
+        return out
+
+    def ingest_chrome_sync(
+        self,
+        chrome_cfg: Dict[str, Any],
+        *,
+        active_tab: Optional[Dict[str, Any]] = None,
+        extension_version: Optional[str] = None,
+        reason: str = "chrome_sync",
+    ) -> Dict[str, Any]:
+        with self._lock:
+            st = self.load_state()
+            clean = sanitize_extension_config(chrome_cfg)
+            now = utc_now_iso()
+            st["enabled"] = clean["enabled"]
+            st["mode"] = clean["mode"]
+            st["rules"] = clean["rules"]
+            st["updated_at"] = now
+            st["updated_by"] = reason
+            st["last_chrome_sync"] = now
+            if extension_version:
+                st["extension_version"] = extension_version
+            if active_tab is not None:
+                st["active_tab"] = active_tab
+            atomic_write_json(self.state_path, st)
+        self.broadcast_sse("state_changed", self.build_status_payload(refresh=False))
+        return st
+
+    def update_active_tab(self, active_tab: Optional[Dict[str, Any]]) -> None:
+        with self._lock:
+            st = self.load_state()
+            st["active_tab"] = active_tab
+            atomic_write_json(self.state_path, st)
+        self.broadcast_sse("active_tab_changed", {"active_tab": active_tab, "ts_utc": utc_now_iso()})
+
+    # -- SSE Event Bus --
+
+    def register_sse_client(self) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=64)
+        with self._lock:
+            self._sse_clients.append(q)
+        return q
+
+    def unregister_sse_client(self, q: queue.Queue) -> None:
+        with self._lock:
+            try:
+                self._sse_clients.remove(q)
+            except ValueError:
+                pass
+
+    def broadcast_sse(self, event: str, payload: Dict[str, Any]) -> None:
+        with self._lock:
+            clients = list(self._sse_clients)
+        for q in clients:
+            try:
+                q.put_nowait((event, payload))
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait((event, payload))
+                except Exception:
+                    pass
+
+    # -- Live Bridge Dispatch Helper --
+
+    def _dispatch_chrome(self, command: str, payload: Dict[str, Any]) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        if not self.is_bridge_connected() or self._bridge_callback is None:
+            return False, None
+        try:
+            ok, resp = self._bridge_callback(command, payload)
+            return ok, resp
+        except Exception as exc:
+            return False, {"ok": False, "error": "bridge_error", "message": str(exc)}
+
+    # -- Read Helpers --
+
+    def _rule_counts(self, rules: Dict[str, str]) -> Dict[str, int]:
+        counts = {"total": len(rules), "light": 0, "dark": 0, "force": 0}
+        for v in rules.values():
+            if v in counts:
+                counts[v] += 1
+        return counts
+
+    def build_status_payload(self, *, refresh: bool = False) -> Dict[str, Any]:
+        if refresh and self.is_bridge_connected():
+            ok, resp = self._dispatch_chrome("get_status", {})
+            if ok and isinstance(resp, dict) and isinstance(resp.get("config"), dict):
+                self.ingest_chrome_sync(
+                    resp["config"],
+                    active_tab=resp.get("activeTab"),
+                    extension_version=resp.get("extensionVersion"),
+                    reason="chrome_refresh",
+                )
+
+        st = self.load_state()
+        srv_cfg = self.load_server_config()
+        connected = self.is_bridge_connected()
+        counts = self._rule_counts(st["rules"])
+        bridge_mode = (
+            "native_host_live"
+            if connected
+            else ("http_standalone" if self.runtime_mode == "http" else "stdio_standalone")
+        )
+        token_set = bool(str(srv_cfg.get("agent_remote_token") or "").strip())
+        return {
+            "ok": True,
+            "version": SERVER_VERSION,
+            "enabled": st["enabled"],
+            "paused": not st["enabled"],
+            "mode": st["mode"],
+            "mode_label": "Dark Everywhere" if st["mode"] == "blocklist" else "Selected Only",
+            "rule_counts": counts,
+            "bridge": {
+                "connected": connected,
+                "mode": bridge_mode,
+                "host_name": NATIVE_HOST_NAME,
+                "extension_id": srv_cfg.get("extension_id", DEFAULT_EXTENSION_ID),
+                "extension_version": st.get("extension_version"),
+                "last_chrome_sync": st.get("last_chrome_sync"),
+                "http_url": f"{self._bound_url}/mcp",
+                "state_path": str(self.state_path),
+            },
+            "active_tab": st.get("active_tab") if connected else None,
+            "agent_safety": {
+                "agent_mcp_enabled": bool(srv_cfg.get("agent_mcp_enabled", True)),
+                "auth_configured": token_set,
+                "require_token_on_loopback": bool(srv_cfg.get("require_token_on_loopback", False)),
+                "loopback_only": str(srv_cfg.get("http_host", DEFAULT_HOST)) in ("127.0.0.1", "localhost", "::1"),
+            },
+            "updated_at": st.get("updated_at"),
+            "updated_by": st.get("updated_by"),
+        }
+
+    def build_rules_payload(
+        self,
+        *,
+        rule_filter: Optional[str] = None,
+        query: Optional[str] = None,
+        sort_by: str = "host",
+    ) -> Dict[str, Any]:
+        st = self.load_state()
+        q = (query or "").strip().lower()
+        rf = (rule_filter or "").strip().lower() or None
+
+        items: List[Dict[str, Any]] = []
+        filtered_map: Dict[str, str] = {}
+        for host, rule in st["rules"].items():
+            if rf and rule != rf:
+                continue
+            if q and q not in host:
+                continue
+            resolved = resolve_effective_action(st, host)
+            items.append(
+                {
+                    "host": host,
+                    "rule": rule,
+                    "effective_action": resolved["action"],
+                    "effective_dark": resolved["effective_dark"],
+                }
+            )
+            filtered_map[host] = rule
+
+        if sort_by == "rule":
+            items.sort(key=lambda x: (x["rule"], x["host"]))
+        else:
+            items.sort(key=lambda x: x["host"])
+
+        return {
+            "ok": True,
+            "enabled": st["enabled"],
+            "paused": not st["enabled"],
+            "mode": st["mode"],
+            "total_rules": len(st["rules"]),
+            "filtered_count": len(items),
+            "rule_counts": self._rule_counts(st["rules"]),
+            "rules": items,
+            "rules_map": dict(sorted(filtered_map.items())),
+        }
+
+    def build_sanitized_config(self) -> Dict[str, Any]:
+        cfg = self.load_server_config()
+        redacted = redact_secrets(cfg)
+        redacted["state_dir"] = str(self.state_dir)
+        redacted["config_path"] = str(self.config_path)
+        redacted["state_path"] = str(self.state_path)
+        return redacted
+
+    # -- Tool Execution --
+
+    def execute_tool(self, name: str, args: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any]]:
+        params = args if isinstance(args, dict) else {}
+
+        if name == "nds_status":
+            return True, self.build_status_payload(refresh=bool(params.get("refresh", False)))
+
+        if name == "nds_list_rules":
+            rf = params.get("rule")
+            if rf is not None and str(rf).lower() not in ("light", "dark", "force", ""):
+                return False, {"ok": False, "error": "invalid_rule_filter", "allowed": ["light", "dark", "force"]}
+            sort_by = str(params.get("sort", "host")).lower()
+            if sort_by not in ("host", "rule"):
+                sort_by = "host"
+            return True, self.build_rules_payload(
+                rule_filter=str(rf).lower() if rf else None,
+                query=str(params.get("query", "")) if params.get("query") is not None else None,
+                sort_by=sort_by,
+            )
+
+        if name == "nds_get_site_mode":
+            raw_site = params.get("site")
+            if not raw_site or not isinstance(raw_site, str):
+                return False, {"ok": False, "error": "missing_site", "message": "Provide a URL or hostname in 'site'."}
+            st = self.load_state()
+            if is_protected_url(raw_site):
+                return True, {
+                    "ok": True,
+                    "input": raw_site,
+                    "hostname": None,
+                    "protected": True,
+                    "global_enabled": st["enabled"],
+                    "global_mode": st["mode"],
+                    "exact_rule": "auto",
+                    "matched_rule": None,
+                    "matched_host": None,
+                    "source": "protected",
+                    "effective_action": "protected",
+                    "effective_dark": False,
+                    "explanation": "Chrome restricts extensions on chrome:// pages and the Chrome Web Store.",
+                }
+            host = normalize_host(raw_site)
+            if not host:
+                return False, {"ok": False, "error": "invalid_site", "input": raw_site}
+            resolved = resolve_effective_action(st, host)
+            return True, {
+                "ok": True,
+                "input": raw_site,
+                "hostname": host,
+                "protected": False,
+                "global_enabled": st["enabled"],
+                "global_mode": st["mode"],
+                "exact_rule": st["rules"].get(host, "auto"),
+                "matched_rule": resolved["rule"],
+                "matched_host": resolved["matched_host"],
+                "source": resolved["source"],
+                "effective_action": resolved["action"],
+                "effective_dark": resolved["effective_dark"],
+                "explanation": _explain_resolution(host, st, resolved),
+            }
+
+        if name == "nds_set_site_mode":
+            raw_site = params.get("site")
+            rule = str(params.get("rule", "")).strip().lower()
+            reload_tabs = bool(params.get("reload_tabs", False))
+            if not raw_site or not isinstance(raw_site, str) or is_protected_url(raw_site):
+                return False, {
+                    "ok": False,
+                    "error": "invalid_or_protected_site",
+                    "input": raw_site,
+                    "message": "Provide a valid http/https domain or URL (chrome:// and Web Store URLs cannot be modified).",
+                }
+            host = normalize_host(raw_site)
+            if not host:
+                return False, {"ok": False, "error": "invalid_site", "input": raw_site}
+            if rule not in ("auto", "dark", "force", "light"):
+                return False, {
+                    "ok": False,
+                    "error": "invalid_rule",
+                    "rule": rule,
+                    "allowed": ["auto", "dark", "force", "light"],
+                }
+
+            st = self.load_state()
+            prev_rule = st["rules"].get(host, "auto")
+            if rule == "auto":
+                st["rules"].pop(host, None)
+            else:
+                st["rules"][host] = rule
+
+            chrome_synced = False
+            reloaded_tabs = 0
+            ok_br, br_resp = self._dispatch_chrome(
+                "set_site_mode", {"host": host, "rule": rule, "reload_tabs": reload_tabs}
+            )
+            if ok_br and isinstance(br_resp, dict) and br_resp.get("ok"):
+                chrome_synced = True
+                reloaded_tabs = int(br_resp.get("reloadedTabs", 0))
+                if isinstance(br_resp.get("config"), dict):
+                    st.update(sanitize_extension_config(br_resp["config"]))
+                if br_resp.get("activeTab") is not None:
+                    st["active_tab"] = br_resp["activeTab"]
+
+            saved = self.save_state(st, updated_by="mcp", chrome_synced=chrome_synced)
+            resolved = resolve_effective_action(saved, host)
+            return True, {
+                "ok": True,
+                "hostname": host,
+                "previous_rule": prev_rule,
+                "rule": rule,
+                "effective_action": resolved["action"],
+                "effective_dark": resolved["effective_dark"],
+                "source": resolved["source"],
+                "matched_host": resolved["matched_host"],
+                "explanation": _explain_resolution(host, saved, resolved),
+                "chrome_synced": chrome_synced,
+                "reloaded_tabs": reloaded_tabs,
+                "total_rules": len(saved["rules"]),
+            }
+
+        if name == "nds_remove_site_rule":
+            raw_site = params.get("site")
+            reload_tabs = bool(params.get("reload_tabs", False))
+            host = normalize_host(raw_site)
+            if not host:
+                return False, {"ok": False, "error": "invalid_site", "input": raw_site}
+
+            st = self.load_state()
+            existed = host in st["rules"]
+            removed_rule = st["rules"].pop(host, None)
+
+            chrome_synced = False
+            reloaded_tabs = 0
+            ok_br, br_resp = self._dispatch_chrome(
+                "remove_site_rule", {"host": host, "reload_tabs": reload_tabs}
+            )
+            if ok_br and isinstance(br_resp, dict) and br_resp.get("ok"):
+                chrome_synced = True
+                reloaded_tabs = int(br_resp.get("reloadedTabs", 0))
+                if isinstance(br_resp.get("config"), dict):
+                    st.update(sanitize_extension_config(br_resp["config"]))
+                if br_resp.get("activeTab") is not None:
+                    st["active_tab"] = br_resp["activeTab"]
+
+            saved = self.save_state(st, updated_by="mcp", chrome_synced=chrome_synced)
+            resolved = resolve_effective_action(saved, host)
+            return True, {
+                "ok": True,
+                "hostname": host,
+                "existed": existed,
+                "removed_rule": removed_rule,
+                "effective_action": resolved["action"],
+                "effective_dark": resolved["effective_dark"],
+                "source": resolved["source"],
+                "matched_host": resolved["matched_host"],
+                "chrome_synced": chrome_synced,
+                "reloaded_tabs": reloaded_tabs,
+                "total_rules": len(saved["rules"]),
+            }
+
+        if name == "nds_set_global_mode":
+            raw_mode = str(params.get("mode", "")).strip().lower()
+            aliases = {"dark_everywhere": "blocklist", "selected_only": "allowlist"}
+            mode = aliases.get(raw_mode, raw_mode)
+            if mode not in ("blocklist", "allowlist"):
+                return False, {
+                    "ok": False,
+                    "error": "invalid_mode",
+                    "mode": raw_mode,
+                    "allowed": ["blocklist", "allowlist"],
+                }
+
+            st = self.load_state()
+            prev_mode = st["mode"]
+            st["mode"] = mode
+
+            chrome_synced = False
+            ok_br, br_resp = self._dispatch_chrome("set_global_mode", {"mode": mode})
+            if ok_br and isinstance(br_resp, dict) and br_resp.get("ok"):
+                chrome_synced = True
+                if isinstance(br_resp.get("config"), dict):
+                    st.update(sanitize_extension_config(br_resp["config"]))
+                if br_resp.get("activeTab") is not None:
+                    st["active_tab"] = br_resp["activeTab"]
+
+            saved = self.save_state(st, updated_by="mcp", chrome_synced=chrome_synced)
+            return True, {
+                "ok": True,
+                "previous_mode": prev_mode,
+                "mode": saved["mode"],
+                "mode_label": "Dark Everywhere" if saved["mode"] == "blocklist" else "Selected Only",
+                "enabled": saved["enabled"],
+                "paused": not saved["enabled"],
+                "chrome_synced": chrome_synced,
+                "total_rules": len(saved["rules"]),
+            }
+
+        if name == "nds_set_paused":
+            st = self.load_state()
+            prev_paused = not st["enabled"]
+            if "paused" in params and isinstance(params["paused"], bool):
+                next_paused = params["paused"]
+            else:
+                act = str(params.get("action", "toggle")).strip().lower()
+                if act == "pause":
+                    next_paused = True
+                elif act == "resume":
+                    next_paused = False
+                elif act == "toggle":
+                    next_paused = not prev_paused
+                else:
+                    return False, {"ok": False, "error": "invalid_action", "allowed": ["pause", "resume", "toggle"]}
+
+            st["enabled"] = not next_paused
+            chrome_synced = False
+            ok_br, br_resp = self._dispatch_chrome("set_paused", {"paused": next_paused})
+            if ok_br and isinstance(br_resp, dict) and br_resp.get("ok"):
+                chrome_synced = True
+                if isinstance(br_resp.get("config"), dict):
+                    st.update(sanitize_extension_config(br_resp["config"]))
+                if br_resp.get("activeTab") is not None:
+                    st["active_tab"] = br_resp["activeTab"]
+
+            saved = self.save_state(st, updated_by="mcp", chrome_synced=chrome_synced)
+            return True, {
+                "ok": True,
+                "previous_paused": prev_paused,
+                "paused": not saved["enabled"],
+                "enabled": saved["enabled"],
+                "mode": saved["mode"],
+                "chrome_synced": chrome_synced,
+            }
+
+        if name == "nds_bulk_rules":
+            strategy = str(params.get("strategy", "merge")).strip().lower()
+            if strategy not in ("merge", "replace"):
+                return False, {"ok": False, "error": "invalid_strategy", "allowed": ["merge", "replace"]}
+
+            reload_tabs = bool(params.get("reload_tabs", False))
+            st = self.load_state()
+            old_rules = dict(st["rules"])
+            next_rules: Dict[str, str] = {} if strategy == "replace" else dict(old_rules)
+            invalid_entries: List[Dict[str, Any]] = []
+
+            snapshot = params.get("snapshot")
+            if snapshot is not None:
+                if not isinstance(snapshot, dict):
+                    return False, {"ok": False, "error": "invalid_snapshot"}
+                if isinstance(snapshot.get("enabled"), bool):
+                    st["enabled"] = snapshot["enabled"]
+                if snapshot.get("mode") in ("blocklist", "allowlist"):
+                    st["mode"] = snapshot["mode"]
+                snap_rules = snapshot.get("rules")
+                if isinstance(snap_rules, dict):
+                    for k, v in snap_rules.items():
+                        h = normalize_host(k)
+                        rv = str(v).lower() if isinstance(v, str) else ""
+                        if h and not is_protected_url(k) and rv in ("light", "dark", "force"):
+                            next_rules[h] = rv
+                        else:
+                            invalid_entries.append({"site": k, "rule": v})
+
+            rules_in = params.get("rules")
+            if rules_in is not None:
+                if not isinstance(rules_in, dict):
+                    return False, {"ok": False, "error": "invalid_rules_object"}
+                for k, v in rules_in.items():
+                    h = normalize_host(k)
+                    rv = str(v).lower() if isinstance(v, str) else ""
+                    if not h or is_protected_url(k) or rv not in ("light", "dark", "force", "auto"):
+                        invalid_entries.append({"site": k, "rule": v})
+                        continue
+                    if rv == "auto":
+                        next_rules.pop(h, None)
+                    else:
+                        next_rules[h] = rv
+
+            remove_list = params.get("remove")
+            if remove_list is not None:
+                if not isinstance(remove_list, list):
+                    return False, {"ok": False, "error": "invalid_remove_list"}
+                for item in remove_list:
+                    h = normalize_host(item)
+                    if h:
+                        next_rules.pop(h, None)
+                    else:
+                        invalid_entries.append({"site": item, "action": "remove"})
+
+            added = sorted(h for h in next_rules if h not in old_rules)
+            updated = sorted(h for h in next_rules if h in old_rules and old_rules[h] != next_rules[h])
+            removed = sorted(h for h in old_rules if h not in next_rules)
+
+            st["rules"] = next_rules
+            chrome_synced = False
+            reloaded_tabs = 0
+            ok_br, br_resp = self._dispatch_chrome(
+                "apply_config",
+                {
+                    "config": {"enabled": st["enabled"], "mode": st["mode"], "rules": st["rules"]},
+                    "reload_tabs": reload_tabs,
+                },
+            )
+            if ok_br and isinstance(br_resp, dict) and br_resp.get("ok"):
+                chrome_synced = True
+                reloaded_tabs = int(br_resp.get("reloadedTabs", 0))
+                if isinstance(br_resp.get("config"), dict):
+                    st.update(sanitize_extension_config(br_resp["config"]))
+                if br_resp.get("activeTab") is not None:
+                    st["active_tab"] = br_resp["activeTab"]
+
+            saved = self.save_state(st, updated_by="mcp", chrome_synced=chrome_synced)
+            return True, {
+                "ok": True,
+                "strategy": strategy,
+                "enabled": saved["enabled"],
+                "mode": saved["mode"],
+                "added": added,
+                "updated": updated,
+                "removed": removed,
+                "invalid": invalid_entries,
+                "total_rules": len(saved["rules"]),
+                "rule_counts": self._rule_counts(saved["rules"]),
+                "chrome_synced": chrome_synced,
+                "reloaded_tabs": reloaded_tabs,
+            }
+
+        if name == "nds_export_rules":
+            include_meta = bool(params.get("include_metadata", False))
+            st = self.load_state()
+            portable = {
+                "enabled": st["enabled"],
+                "mode": st["mode"],
+                "rules": dict(sorted(st["rules"].items())),
+            }
+            if include_meta:
+                return True, {
+                    "ok": True,
+                    "schema_version": 1,
+                    "exported_at": utc_now_iso(),
+                    "rule_counts": self._rule_counts(st["rules"]),
+                    "config": portable,
+                }
+            return True, {"ok": True, **portable}
+
+        if name == "nds_preset":
+            preset = str(params.get("preset", "")).strip().lower()
+            valid_presets = {
+                "dark_everywhere_safe",
+                "allowlist_minimal",
+                "pause_all",
+                "resume_all",
+                "reset_defaults",
+            }
+            if preset not in valid_presets:
+                return False, {
+                    "ok": False,
+                    "error": "unknown_preset",
+                    "preset": preset,
+                    "allowed": sorted(valid_presets),
+                }
+
+            st = self.load_state()
+            applied_desc = ""
+            if preset == "dark_everywhere_safe":
+                st["enabled"] = True
+                st["mode"] = "blocklist"
+                merged = dict(SAFE_DARK_EVERYWHERE_EXCEPTIONS)
+                merged.update(st["rules"])  # Keep explicit user rules intact
+                st["rules"] = merged
+                applied_desc = "Enabled Dark Everywhere (blocklist) with Light exceptions for common docs/design canvas apps."
+            elif preset == "allowlist_minimal":
+                st["enabled"] = True
+                st["mode"] = "allowlist"
+                applied_desc = "Switched to Selected Only (allowlist) while preserving existing site rules."
+            elif preset == "pause_all":
+                st["enabled"] = False
+                applied_desc = "Paused global native dark mode across all tabs without modifying site rules."
+            elif preset == "resume_all":
+                st["enabled"] = True
+                applied_desc = "Resumed global native dark mode."
+            elif preset == "reset_defaults":
+                st["enabled"] = True
+                st["mode"] = "blocklist"
+                st["rules"] = {}
+                applied_desc = "Reset to clean defaults (enabled=true, mode=blocklist, rules={})."
+
+            chrome_synced = False
+            ok_br, br_resp = self._dispatch_chrome(
+                "apply_config",
+                {"config": {"enabled": st["enabled"], "mode": st["mode"], "rules": st["rules"]}},
+            )
+            if ok_br and isinstance(br_resp, dict) and br_resp.get("ok"):
+                chrome_synced = True
+                if isinstance(br_resp.get("config"), dict):
+                    st.update(sanitize_extension_config(br_resp["config"]))
+                if br_resp.get("activeTab") is not None:
+                    st["active_tab"] = br_resp["activeTab"]
+
+            saved = self.save_state(st, updated_by="mcp", chrome_synced=chrome_synced)
+            return True, {
+                "ok": True,
+                "preset": preset,
+                "summary": applied_desc,
+                "enabled": saved["enabled"],
+                "paused": not saved["enabled"],
+                "mode": saved["mode"],
+                "total_rules": len(saved["rules"]),
+                "rule_counts": self._rule_counts(saved["rules"]),
+                "chrome_synced": chrome_synced,
+            }
+
+        return False, {"ok": False, "error": "unknown_tool", "tool": name}
+
+    # -- Resources & Prompts --
+
+    def read_resource(self, uri: str) -> Optional[str]:
+        if uri == "nds://status":
+            return json.dumps(self.build_status_payload(refresh=False), indent=2)
+        if uri == "nds://rules":
+            return json.dumps(self.build_rules_payload(), indent=2)
+        if uri == "nds://config":
+            return json.dumps(self.build_sanitized_config(), indent=2)
+        return None
+
+    def get_prompt(self, name: str, args: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        pargs = args if isinstance(args, dict) else {}
+        if name == "configure-dark-mode":
+            pref = str(pargs.get("preference", "")).strip() or "dark everywhere with sensible exceptions for docs and design apps"
+            return {
+                "description": "Configure Native Dark Selector global mode and starter per-site exceptions.",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": (
+                                f"Configure Native Dark Selector according to my preference: {pref}.\n"
+                                "1. Call nds_status and nds_list_rules to inspect current state.\n"
+                                "2. Recommend either blocklist ('Dark Everywhere') or allowlist ('Selected Only'), or apply nds_preset(preset='dark_everywhere_safe') / nds_preset(preset='allowlist_minimal').\n"
+                                "3. Confirm the final effective configuration and whether Chrome Native Messaging synced live."
+                            ),
+                        },
+                    }
+                ],
+            }
+        if name == "fix-broken-site":
+            site = str(pargs.get("site", "")).strip() or "example.com"
+            symptom = str(pargs.get("symptom", "")).strip()
+            symptom_clause = f" Reported symptom: {symptom}." if symptom else ""
+            return {
+                "description": f"Diagnose and fix Chrome Auto Dark Mode rendering on {site}.",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": (
+                                f"Fix Native Dark Selector rendering on '{site}'.{symptom_clause}\n"
+                                "1. Call nds_get_site_mode(site=...) to inspect the current effective action and any inherited parent rule.\n"
+                                "2. If images/canvas/colors are inverted or unreadable, call nds_set_site_mode(site=..., rule='light').\n"
+                                "3. If the page stays blinding white because it opts out of Auto Dark Mode, call nds_set_site_mode(site=..., rule='force').\n"
+                                "4. Report the updated effective mode and whether it synced live to Chrome."
+                            ),
+                        },
+                    }
+                ],
+            }
+        if name == "audit-rules":
+            return {
+                "description": "Audit all Native Dark Selector site rules for redundancies and conflicts.",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": (
+                                "Audit my Native Dark Selector configuration:\n"
+                                "1. Call nds_status and nds_list_rules.\n"
+                                "2. Call nds_export_rules(include_metadata=true) to capture a restore snapshot.\n"
+                                "3. Flag redundant rules (e.g. 'dark' rules under blocklist mode without a parent 'light' override, "
+                                "or 'light' rules under allowlist mode without a parent 'dark'/'force' override) and duplicate www/apex pairs.\n"
+                                "4. Propose a clean nds_bulk_rules cleanup plan before deleting anything."
+                            ),
+                        },
+                    }
+                ],
+            }
+        return None
+
+    # -- MCP JSON-RPC 2.0 Dispatcher --
+
+    def handle_rpc(self, req: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(req, dict):
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+
+        method = str(req.get("method", ""))
+        has_id = "id" in req
+        rid = req.get("id")
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+
+        if not has_id or method.startswith("notifications/"):
+            return None
+
+        if method == "initialize":
+            req_ver = str(params.get("protocolVersion", "2025-11-25"))
+            negotiated = req_ver if req_ver in SUPPORTED_PROTOCOLS else "2025-11-25"
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"subscribe": False, "listChanged": False},
+                        "prompts": {"listChanged": False},
+                    },
+                    "serverInfo": {
+                        "name": SERVER_NAME,
+                        "title": SERVER_TITLE,
+                        "version": SERVER_VERSION,
+                    },
+                    "instructions": (
+                        "Controls Chrome's built-in Blink Auto Dark Mode (WebContentsForceDark) via the "
+                        "Native Dark Selector MV3 extension and local state store. Call nds_status or "
+                        "nds_get_site_mode first to inspect current mode/rules before mutating. "
+                        "Use 'light' to exempt broken sites, 'force' to override site opt-outs, "
+                        "'dark' to enable native dark under allowlist mode, and 'auto' to inherit global mode."
+                    ),
+                },
+            }
+
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": rid, "result": {}}
+
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS_SPEC}}
+
+        if method == "tools/call":
+            tool_name = str(params.get("name", ""))
+            tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            ok, payload = self.execute_tool(tool_name, tool_args)
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+                    "structuredContent": payload,
+                    "isError": not ok,
+                },
+            }
+
+        if method == "resources/list":
+            return {"jsonrpc": "2.0", "id": rid, "result": {"resources": RESOURCES_SPEC}}
+
+        if method == "resources/read":
+            uri = str(params.get("uri", ""))
+            text = self.read_resource(uri)
+            if text is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"},
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "contents": [{"uri": uri, "mimeType": "application/json", "text": text}]
+                },
+            }
+
+        if method == "prompts/list":
+            return {"jsonrpc": "2.0", "id": rid, "result": {"prompts": PROMPTS_SPEC}}
+
+        if method == "prompts/get":
+            pname = str(params.get("name", ""))
+            pargs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            prompt = self.get_prompt(pname, pargs)
+            if prompt is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "error": {"code": -32602, "message": f"Unknown prompt: {pname}"},
+                }
+            return {"jsonrpc": "2.0", "id": rid, "result": prompt}
+
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+
+    # -- Agent Discovery Manifest & OpenAPI 3.1.0 Schema --
+
+    def build_agent_manifest(self) -> Dict[str, Any]:
+        srv_cfg = self.load_server_config()
+        base = self._bound_url
+        return {
+            "schema_version": "1.0",
+            "name": SERVER_NAME,
+            "title": SERVER_TITLE,
+            "version": SERVER_VERSION,
+            "description": (
+                "Zero-overhead per-site and global controller for Chrome's built-in native Auto Dark Mode "
+                "(WebContentsForceDark), exposing Streamable HTTP MCP, stdio MCP, REST API v1, OpenAPI 3.1, and SSE."
+            ),
+            "agent_mcp_enabled": bool(srv_cfg.get("agent_mcp_enabled", True)),
+            "bridge_connected": self.is_bridge_connected(),
+            "endpoints": {
+                "mcp_streamable_http": f"{base}/mcp",
+                "openapi": f"{base}/openapi.json",
+                "status": f"{base}/api/v1/status",
+                "rules": f"{base}/api/v1/rules",
+                "events_sse": f"{base}/api/v1/events",
+            },
+            "capabilities": {
+                "mcp_protocols": sorted(SUPPORTED_PROTOCOLS),
+                "tools": [t["name"] for t in TOOLS_SPEC],
+                "resources": [r["uri"] for r in RESOURCES_SPEC],
+                "prompts": [p["name"] for p in PROMPTS_SPEC],
+            },
+            "security": {
+                "loopback_default": True,
+                "rejects_browser_origin": True,
+                "cache_control": "no-store",
+                "bearer_auth_configured": bool(str(srv_cfg.get("agent_remote_token") or "").strip()),
+            },
+        }
+
+    def build_openapi_schema(self) -> Dict[str, Any]:
+        base = self._bound_url
+        return {
+            "openapi": "3.1.0",
+            "info": {
+                "title": SERVER_TITLE,
+                "version": SERVER_VERSION,
+                "description": "Local loopback REST API v1, SSE stream, and Streamable HTTP MCP endpoint for Native Dark Selector.",
+                "license": {"name": "MIT"},
+            },
+            "servers": [{"url": base, "description": "Local Native Dark Selector Bridge"}],
+            "paths": {
+                "/.well-known/agent.json": {
+                    "get": {"summary": "Machine-readable AI agent discovery manifest", "responses": {"200": {"description": "Agent manifest JSON"}}}
+                },
+                "/openapi.json": {
+                    "get": {"summary": "OpenAPI 3.1.0 specification", "responses": {"200": {"description": "OpenAPI JSON"}}}
+                },
+                "/mcp": {
+                    "get": {"summary": "MCP Streamable HTTP transport metadata", "responses": {"200": {"description": "Transport info"}}},
+                    "post": {"summary": "MCP JSON-RPC 2.0 endpoint (tools, resources, prompts)", "responses": {"200": {"description": "JSON-RPC response"}, "202": {"description": "Notification accepted"}}},
+                    "delete": {"summary": "Close MCP session", "responses": {"204": {"description": "Session closed"}}},
+                },
+                "/api/v1/status": {
+                    "get": {"summary": "Get global mode, paused state, rule counts, and bridge/active-tab status", "responses": {"200": {"description": "Status snapshot"}}}
+                },
+                "/api/v1/rules": {
+                    "get": {
+                        "summary": "List and filter per-site dark mode rules",
+                        "parameters": [
+                            {"name": "rule", "in": "query", "schema": {"type": "string", "enum": ["light", "dark", "force"]}},
+                            {"name": "query", "in": "query", "schema": {"type": "string"}},
+                            {"name": "sort", "in": "query", "schema": {"type": "string", "enum": ["host", "rule"]}},
+                        ],
+                        "responses": {"200": {"description": "Rules list & map"}},
+                    }
+                },
+                "/api/v1/site": {
+                    "get": {
+                        "summary": "Resolve effective dark mode for a URL or hostname",
+                        "parameters": [{"name": "site", "in": "query", "required": True, "schema": {"type": "string"}}],
+                        "responses": {"200": {"description": "Effective resolution"}},
+                    },
+                    "post": {
+                        "summary": "Set per-site dark mode rule (auto/dark/force/light)",
+                        "requestBody": {"required": True, "content": {"application/json": {"schema": TOOLS_SPEC[3]["inputSchema"]}}},
+                        "responses": {"200": {"description": "Updated site rule"}},
+                    },
+                    "delete": {
+                        "summary": "Remove per-site override back to auto",
+                        "requestBody": {"required": True, "content": {"application/json": {"schema": TOOLS_SPEC[4]["inputSchema"]}}},
+                        "responses": {"200": {"description": "Removal result"}},
+                    },
+                },
+                "/api/v1/site/remove": {
+                    "post": {
+                        "summary": "Remove per-site override back to auto (POST alias)",
+                        "requestBody": {"required": True, "content": {"application/json": {"schema": TOOLS_SPEC[4]["inputSchema"]}}},
+                        "responses": {"200": {"description": "Removal result"}},
+                    }
+                },
+                "/api/v1/mode": {
+                    "post": {
+                        "summary": "Switch global mode between blocklist and allowlist",
+                        "requestBody": {"required": True, "content": {"application/json": {"schema": TOOLS_SPEC[5]["inputSchema"]}}},
+                        "responses": {"200": {"description": "Updated global mode"}},
+                    }
+                },
+                "/api/v1/paused": {
+                    "post": {
+                        "summary": "Pause, resume, or toggle global dark mode",
+                        "requestBody": {"required": False, "content": {"application/json": {"schema": TOOLS_SPEC[6]["inputSchema"]}}},
+                        "responses": {"200": {"description": "Updated pause state"}},
+                    }
+                },
+                "/api/v1/rules/bulk": {
+                    "post": {
+                        "summary": "Batch upsert/remove rules or import snapshot JSON",
+                        "requestBody": {"required": True, "content": {"application/json": {"schema": TOOLS_SPEC[7]["inputSchema"]}}},
+                        "responses": {"200": {"description": "Bulk mutation summary"}},
+                    }
+                },
+                "/api/v1/export": {
+                    "get": {
+                        "summary": "Export portable rules JSON backup",
+                        "parameters": [{"name": "include_metadata", "in": "query", "schema": {"type": "boolean"}}],
+                        "responses": {"200": {"description": "Portable backup JSON"}},
+                    }
+                },
+                "/api/v1/preset": {
+                    "post": {
+                        "summary": "Apply 1-call preset macro",
+                        "requestBody": {"required": True, "content": {"application/json": {"schema": TOOLS_SPEC[9]["inputSchema"]}}},
+                        "responses": {"200": {"description": "Preset result"}},
+                    }
+                },
+                "/api/v1/config": {
+                    "get": {"summary": "Get sanitized bridge configuration (secrets redacted)", "responses": {"200": {"description": "Sanitized config"}}}
+                },
+                "/api/v1/events": {
+                    "get": {"summary": "Live Server-Sent Events (SSE) stream of dark mode & bridge state updates", "responses": {"200": {"description": "text/event-stream"}}}
+                },
+                "/api/v1/tool/{tool_name}": {
+                    "post": {
+                        "summary": "Invoke any MCP tool directly over HTTP JSON",
+                        "parameters": [{"name": "tool_name", "in": "path", "required": True, "schema": {"type": "string", "enum": [t["name"] for t in TOOLS_SPEC]}}],
+                        "responses": {"200": {"description": "Tool structured output"}},
+                    }
+                },
+            },
+        }
+
+
+# ---------------------------------------------------------------------------
+# Streamable HTTP MCP + REST + OpenAPI + SSE Server
+# ---------------------------------------------------------------------------
+
+
+class NdsHttpServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, server_address: Tuple[str, int], engine: NdsEngine) -> None:
+        self.engine = engine
+        self.stop_event = threading.Event()
+        super().__init__(server_address, NdsRequestHandler)
+        host, port = self.server_address[:2]
+        self.engine.set_bound_url(host, port)
+
+    def shutdown(self) -> None:
+        self.stop_event.set()
+        super().shutdown()
+
+
+class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Never write HTTP access logs to stdout (protects Native Messaging / stdio)
+        return
+
+    @property
+    def engine(self) -> NdsEngine:
+        return self.server.engine  # type: ignore[attr-defined]
+
+    def _send_json(
+        self,
+        status: int,
+        payload: Any,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _send_empty(self, status: int, extra_headers: Optional[Dict[str, str]] = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+
+    def _check_security(self) -> bool:
+        # 1. Reject any browser Origin header (CSRF / DNS-rebinding defense)
+        if self.headers.get("Origin") is not None:
+            self._send_json(
+                403,
+                {
+                    "ok": False,
+                    "error": "browser_origin_forbidden",
+                    "message": "Browser Origin headers are rejected to prevent CSRF and DNS rebinding.",
+                },
+            )
+            return False
+
+        # 2. Loopback + constant-time Bearer token enforcement
+        remote_ip = self.client_address[0] if self.client_address else ""
+        is_loopback = remote_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+        cfg = self.engine.load_server_config()
+        expected_token = str(cfg.get("agent_remote_token") or "").strip()
+        require_loopback = bool(cfg.get("require_token_on_loopback", False))
+
+        if not is_loopback and not expected_token:
+            self._send_json(
+                403,
+                {
+                    "ok": False,
+                    "error": "remote_access_disabled",
+                    "message": "Configure agent_remote_token to authorize non-loopback requests.",
+                },
+            )
+            return False
+
+        if (not is_loopback) or (require_loopback and expected_token):
+            auth_hdr = (self.headers.get("Authorization") or "").strip()
+            provided = ""
+            if auth_hdr.lower().startswith("bearer "):
+                provided = auth_hdr[7:].strip()
+            if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected_token.encode("utf-8")):
+                self._send_json(
+                    401,
+                    {"ok": False, "error": "unauthorized", "message": "Valid Authorization: Bearer <token> required."},
+                    extra_headers={"WWW-Authenticate": "Bearer"},
+                )
+                return False
+
+        return True
+
+    def _read_json_body(self) -> Tuple[bool, Any]:
+        raw_len = self.headers.get("Content-Length", "0").strip()
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self._send_json(400, {"ok": False, "error": "invalid_content_length"})
+            return False, None
+        if length < 0 or length > MAX_BODY_BYTES:
+            self._send_json(413, {"ok": False, "error": "payload_too_large", "max_bytes": MAX_BODY_BYTES})
+            return False, None
+        if length == 0:
+            return True, {}
+        data = self.rfile.read(length)
+        try:
+            return True, json.loads(data.decode("utf-8"))
+        except Exception:
+            self._send_json(400, {"ok": False, "error": "invalid_json"})
+            return False, None
+
+    def _handle_sse(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+
+        q = self.engine.register_sse_client()
+        stop_event: threading.Event = self.server.stop_event  # type: ignore[attr-defined]
+        try:
+            # Emit initial status snapshot immediately
+            init_payload = json.dumps(self.engine.build_status_payload(refresh=False))
+            self.wfile.write(f"event: status\ndata: {init_payload}\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+            while not stop_event.is_set():
+                try:
+                    ev_name, ev_data = q.get(timeout=15.0)
+                    encoded = json.dumps(ev_data)
+                    self.wfile.write(f"event: {ev_name}\ndata: {encoded}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                except queue.Empty:
+                    self.wfile.write(f": heartbeat {utc_now_iso()}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.engine.unregister_sse_client(q)
+
+    def _dispatch(self) -> None:
+        if not self._check_security():
+            return
+
+        parsed = urllib.parse.urlsplit(self.path)
+        route = parsed.path.rstrip("/") or "/"
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        # Discovery routes stay readable even when agent_mcp_enabled=false
+        if route == "/.well-known/agent.json":
+            if self.command not in ("GET", "HEAD"):
+                self._send_json(405, {"ok": False, "error": "method_not_allowed"})
+                return
+            self._send_json(200, self.engine.build_agent_manifest())
+            return
+
+        if route == "/openapi.json":
+            if self.command not in ("GET", "HEAD"):
+                self._send_json(405, {"ok": False, "error": "method_not_allowed"})
+                return
+            self._send_json(200, self.engine.build_openapi_schema())
+            return
+
+        # Master kill switch
+        if not self.engine.is_agent_mcp_enabled():
+            self._send_json(
+                503,
+                {
+                    "ok": False,
+                    "error": "agent_mcp_disabled",
+                    "hint": "Set agent_mcp_enabled=true in ~/.config/native-dark-selector/config.json (or unset NDS_MCP_ENABLED=false).",
+                },
+            )
+            return
+
+        # Streamable HTTP MCP endpoint
+        if route == "/mcp":
+            extra = {"Mcp-Session-Id": self.engine._session_id}
+            if self.command == "DELETE":
+                self._send_empty(204, extra_headers=extra)
+                return
+            if self.command in ("GET", "HEAD"):
+                self._send_json(
+                    200,
+                    {
+                        "name": SERVER_NAME,
+                        "version": SERVER_VERSION,
+                        "transport": "streamable-http",
+                        "endpoint": f"{self.engine._bound_url}/mcp",
+                        "events_sse": f"{self.engine._bound_url}/api/v1/events",
+                        "openapi": f"{self.engine._bound_url}/openapi.json",
+                        "bridge_connected": self.engine.is_bridge_connected(),
+                    },
+                    extra_headers=extra,
+                )
+                return
+            if self.command != "POST":
+                self._send_json(405, {"ok": False, "error": "method_not_allowed"}, extra_headers=extra)
+                return
+
+            ok_body, req_obj = self._read_json_body()
+            if not ok_body:
+                return
+            if isinstance(req_obj, list):
+                responses = [r for r in (self.engine.handle_rpc(item) for item in req_obj) if r is not None]
+                if not responses:
+                    self._send_empty(202, extra_headers=extra)
+                else:
+                    self._send_json(200, responses, extra_headers=extra)
+                return
+            resp = self.engine.handle_rpc(req_obj)
+            if resp is None:
+                self._send_empty(202, extra_headers=extra)
+            else:
+                self._send_json(200, resp, extra_headers=extra)
+            return
+
+        # Live SSE stream
+        if route == "/api/v1/events" and self.command == "GET":
+            self._handle_sse()
+            return
+
+        # REST GET endpoints
+        if self.command in ("GET", "HEAD"):
+            if route == "/api/v1/status":
+                refresh = (qs.get("refresh", ["false"])[0]).lower() in ("1", "true", "yes")
+                self._send_json(200, self.engine.build_status_payload(refresh=refresh))
+                return
+            if route == "/api/v1/rules":
+                rf = qs.get("rule", [None])[0]
+                q = qs.get("query", [None])[0]
+                sb = qs.get("sort", ["host"])[0]
+                ok, payload = self.engine.execute_tool(
+                    "nds_list_rules",
+                    {k: v for k, v in (("rule", rf), ("query", q), ("sort", sb)) if v is not None},
+                )
+                self._send_json(200 if ok else 400, payload)
+                return
+            if route == "/api/v1/site":
+                site = qs.get("site", [""])[0]
+                ok, payload = self.engine.execute_tool("nds_get_site_mode", {"site": site})
+                self._send_json(200 if ok else 400, payload)
+                return
+            if route == "/api/v1/export":
+                inc = (qs.get("include_metadata", ["false"])[0]).lower() in ("1", "true", "yes")
+                ok, payload = self.engine.execute_tool("nds_export_rules", {"include_metadata": inc})
+                self._send_json(200 if ok else 400, payload)
+                return
+            if route == "/api/v1/config":
+                self._send_json(200, self.engine.build_sanitized_config())
+                return
+
+        # REST POST / DELETE control endpoints
+        tool_map_post = {
+            "/api/v1/site": "nds_set_site_mode",
+            "/api/v1/site/remove": "nds_remove_site_rule",
+            "/api/v1/mode": "nds_set_global_mode",
+            "/api/v1/paused": "nds_set_paused",
+            "/api/v1/rules/bulk": "nds_bulk_rules",
+            "/api/v1/preset": "nds_preset",
+        }
+        mapped_tool: Optional[str] = None
+        if self.command == "POST":
+            if route in tool_map_post:
+                mapped_tool = tool_map_post[route]
+            elif route.startswith("/api/v1/tool/"):
+                mapped_tool = route[len("/api/v1/tool/"):]
+        elif self.command == "DELETE" and route == "/api/v1/site":
+            mapped_tool = "nds_remove_site_rule"
+
+        if mapped_tool:
+            ok_body, body_obj = self._read_json_body()
+            if not ok_body:
+                return
+            if not isinstance(body_obj, dict):
+                self._send_json(400, {"ok": False, "error": "body_must_be_json_object"})
+                return
+            # Allow ?site=... query param for DELETE /api/v1/site?site=example.com
+            if mapped_tool == "nds_remove_site_rule" and "site" not in body_obj and qs.get("site"):
+                body_obj["site"] = qs["site"][0]
+            ok, payload = self.engine.execute_tool(mapped_tool, body_obj)
+            self._send_json(200 if ok else 400, payload)
+            return
+
+        self._send_json(404, {"ok": False, "error": "not_found", "path": route})
+
+    def do_GET(self) -> None:
+        self._dispatch()
+
+    def do_HEAD(self) -> None:
+        self._dispatch()
+
+    def do_POST(self) -> None:
+        self._dispatch()
+
+    def do_DELETE(self) -> None:
+        self._dispatch()
+
+
+# ---------------------------------------------------------------------------
+# Stdio MCP Client Proxy & Standalone Server
+# ---------------------------------------------------------------------------
+
+
+def proxy_to_live_http(raw_line: str, base_url: Optional[str] = None, token: Optional[str] = None) -> Optional[Tuple[int, str]]:
+    url_root = (base_url or os.environ.get("NDS_MCP_URL") or f"http://{DEFAULT_HOST}:{default_port()}").rstrip("/")
+    tok = (token if token is not None else os.environ.get("NDS_MCP_TOKEN", "")).strip()
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    req = urllib.request.Request(
+        f"{url_root}/mcp",
+        data=raw_line.encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        if e.code in (400, 401, 403, 503):
+            return e.code, body
+        return None
+    except Exception:
+        return None
+
+
+def serve_stdio(engine: NdsEngine, *, disable_proxy: bool = False) -> int:
+    srv_cfg = engine.load_server_config()
+    cfg_token = str(srv_cfg.get("agent_remote_token") or "").strip()
+    cfg_url = f"http://{srv_cfg.get('http_host', DEFAULT_HOST)}:{srv_cfg.get('http_port', default_port())}"
+    base_url = os.environ.get("NDS_MCP_URL", "").strip() or cfg_url
+    token = os.environ.get("NDS_MCP_TOKEN", "").strip() or cfg_token
+
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+
+        if not disable_proxy:
+            proxied = proxy_to_live_http(line, base_url=base_url, token=token)
+            if proxied is not None:
+                status, body = proxied
+                if status == 202 or not body.strip():
+                    continue
+                sys.stdout.write(body.strip() + "\n")
+                sys.stdout.flush()
+                continue
+
+        try:
+            req = json.loads(line)
+        except Exception as exc:
+            err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
+            sys.stdout.write(json.dumps(err) + "\n")
+            sys.stdout.flush()
+            continue
+
+        resp = engine.handle_rpc(req)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Client Config Generator (--print-config)
+# ---------------------------------------------------------------------------
+
+
+def format_client_config(client: str, port: int = DEFAULT_PORT) -> Dict[str, Any]:
+    script_path = str(Path(__file__).resolve())
+    c = client.lower().strip()
+    http_url = f"http://{DEFAULT_HOST}:{port}/mcp"
+
+    if c == "vscode":
+        return {"servers": {SERVER_NAME: {"type": "http", "url": http_url}}}
+    if c in ("stdio", "claude"):
+        return {
+            "mcpServers": {
+                SERVER_NAME: {
+                    "command": "python3" if os.name != "nt" else "python",
+                    "args": [script_path],
+                }
+            }
+        }
+    # http, cursor, antigravity, codex
+    return {"mcpServers": {SERVER_NAME: {"url": http_url}}}
+
+
+# ---------------------------------------------------------------------------
+# Isolated Self-Test (--self-test, zero mutation to user's real config/state)
+# ---------------------------------------------------------------------------
+
+
+def _http_call(
+    base_url: str,
+    method: str,
+    path: str,
+    body: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+) -> Tuple[int, Dict[str, str], str]:
+    hdrs = dict(headers or {})
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            return resp.status, dict(resp.headers.items()), resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers.items()), e.read().decode("utf-8", errors="replace")
+
+
+def run_self_test() -> int:
+    failures: List[str] = []
+
+    def check(label: str, cond: bool, detail: str = "") -> None:
+        if cond:
+            print(f"[PASS] {label}")
+        else:
+            msg = f"[FAIL] {label}" + (f" — {detail}" if detail else "")
+            print(msg)
+            failures.append(msg)
+
+    with tempfile.TemporaryDirectory(prefix="nds-selftest-") as tmp:
+        tmp_dir = Path(tmp)
+        # Clear any ambient NDS_MCP_* env vars during isolated self-test
+        saved_env = {k: os.environ.pop(k, None) for k in ("NDS_MCP_TOKEN", "NDS_MCP_ENABLED", "NDS_STATE_DIR")}
+        try:
+            engine = NdsEngine(state_dir=tmp_dir, runtime_mode="http")
+            server = NdsHttpServer(("127.0.0.1", 0), engine)
+            port = server.server_address[1]
+            base = f"http://127.0.0.1:{port}"
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            try:
+                # 1. Discovery endpoints + Cache-Control: no-store
+                st, hdrs, body = _http_call(base, "GET", "/.well-known/agent.json")
+                check("GET /.well-known/agent.json", st == 200 and json.loads(body).get("name") == SERVER_NAME)
+                check("Cache-Control: no-store header", "no-store" in hdrs.get("Cache-Control", "").lower())
+
+                st, _, body = _http_call(base, "GET", "/openapi.json")
+                oa = json.loads(body)
+                check("GET /openapi.json (OpenAPI 3.1.0)", st == 200 and oa.get("openapi") == "3.1.0")
+
+                # 2. Browser Origin CSRF rejection (403)
+                st, _, body = _http_call(base, "GET", "/api/v1/status", headers={"Origin": "https://evil.example"})
+                check("Reject browser Origin header (403)", st == 403 and json.loads(body).get("error") == "browser_origin_forbidden")
+
+                # 3. MCP initialize, notifications/initialized, ping
+                st, hdrs, body = _http_call(
+                    base,
+                    "POST",
+                    "/mcp",
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2026-01-26"}},
+                )
+                init_res = json.loads(body).get("result", {})
+                check(
+                    "MCP initialize (2026-01-26)",
+                    st == 200 and init_res.get("protocolVersion") == "2026-01-26" and bool(hdrs.get("Mcp-Session-Id")),
+                )
+
+                st, _, _ = _http_call(
+                    base, "POST", "/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
+                )
+                check("MCP notifications/initialized (202)", st == 202)
+
+                st, _, body = _http_call(base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}})
+                check("MCP ping", st == 200 and json.loads(body).get("result") == {})
+
+                # 4. MCP tools/list, resources/list, prompts/list
+                st, _, body = _http_call(base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
+                tools = json.loads(body)["result"]["tools"]
+                check("MCP tools/list (10 tools with annotations)", len(tools) == 10 and all("annotations" in t for t in tools))
+
+                st, _, body = _http_call(base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 4, "method": "resources/list", "params": {}})
+                resources = json.loads(body)["result"]["resources"]
+                check("MCP resources/list (3 resources)", len(resources) == 3)
+
+                st, _, body = _http_call(base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 5, "method": "prompts/list", "params": {}})
+                prompts = json.loads(body)["result"]["prompts"]
+                check("MCP prompts/list (3 prompts)", len(prompts) == 3)
+
+                st, _, body = _http_call(
+                    base,
+                    "POST",
+                    "/mcp",
+                    {"jsonrpc": "2.0", "id": 6, "method": "prompts/get", "params": {"name": "fix-broken-site", "arguments": {"site": "docs.google.com"}}},
+                )
+                check("MCP prompts/get (fix-broken-site)", st == 200 and "docs.google.com" in json.dumps(json.loads(body)))
+
+                for pname in ("configure-dark-mode", "audit-rules"):
+                    st, _, body = _http_call(
+                        base,
+                        "POST",
+                        "/mcp",
+                        {"jsonrpc": "2.0", "id": 61, "method": "prompts/get", "params": {"name": pname, "arguments": {}}},
+                    )
+                    check(f"MCP prompts/get ({pname})", st == 200 and bool(json.loads(body).get("result", {}).get("messages")))
+
+                for ruri in ("nds://status", "nds://rules", "nds://config"):
+                    st, _, body = _http_call(
+                        base,
+                        "POST",
+                        "/mcp",
+                        {"jsonrpc": "2.0", "id": 62, "method": "resources/read", "params": {"uri": ruri}},
+                    )
+                    check(f"MCP resources/read ({ruri})", st == 200 and json.loads(body)["result"]["contents"][0]["uri"] == ruri)
+
+                # 5. Full Read/Write Tool Roundtrip
+                def call_tool(tname: str, targs: Dict[str, Any]) -> Dict[str, Any]:
+                    _, _, b = _http_call(
+                        base,
+                        "POST",
+                        "/mcp",
+                        {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": tname, "arguments": targs}},
+                    )
+                    return json.loads(b)["result"]
+
+                r = call_tool("nds_status", {})
+                check("Tool nds_status", not r["isError"] and r["structuredContent"]["mode"] == "blocklist")
+
+                r = call_tool("nds_set_site_mode", {"site": "https://docs.google.com/document/d/abc", "rule": "light"})
+                check(
+                    "Tool nds_set_site_mode (light)",
+                    not r["isError"]
+                    and r["structuredContent"]["hostname"] == "docs.google.com"
+                    and r["structuredContent"]["effective_action"] == "opt-out",
+                )
+
+                r = call_tool("nds_set_site_mode", {"site": "example.com", "rule": "force"})
+                check(
+                    "Tool nds_set_site_mode (force)",
+                    not r["isError"] and r["structuredContent"]["effective_action"] == "force-dark",
+                )
+
+                r = call_tool("nds_get_site_mode", {"site": "sub.docs.google.com"})
+                sc = r["structuredContent"]
+                check(
+                    "Tool nds_get_site_mode (parent inheritance)",
+                    sc["matched_host"] == "docs.google.com" and sc["source"] == "inherited_parent" and sc["effective_action"] == "opt-out",
+                )
+
+                r = call_tool("nds_get_site_mode", {"site": "www.example.com"})
+                sc = r["structuredContent"]
+                check(
+                    "Tool nds_get_site_mode (www alias inheritance)",
+                    sc["matched_host"] == "example.com" and sc["source"] == "inherited_www" and sc["effective_action"] == "force-dark",
+                )
+
+                r = call_tool("nds_get_site_mode", {"site": "chrome://settings"})
+                check("Tool nds_get_site_mode (protected chrome://)", r["structuredContent"]["protected"] is True)
+
+                r = call_tool("nds_list_rules", {"rule": "light"})
+                check("Tool nds_list_rules (filtered)", r["structuredContent"]["filtered_count"] == 1)
+
+                r = call_tool("nds_set_global_mode", {"mode": "allowlist"})
+                check("Tool nds_set_global_mode (allowlist)", r["structuredContent"]["mode"] == "allowlist")
+
+                r = call_tool("nds_get_site_mode", {"site": "unlisted.org"})
+                check("Allowlist default resolves to smart-opt-out", r["structuredContent"]["effective_action"] == "smart-opt-out")
+
+                r = call_tool("nds_set_paused", {"action": "pause"})
+                check("Tool nds_set_paused (pause)", r["structuredContent"]["paused"] is True and r["structuredContent"]["enabled"] is False)
+
+                r = call_tool("nds_set_paused", {"action": "toggle"})
+                check("Tool nds_set_paused (toggle -> resume)", r["structuredContent"]["paused"] is False and r["structuredContent"]["enabled"] is True)
+
+                exp = call_tool("nds_export_rules", {})["structuredContent"]
+                check("Tool nds_export_rules", exp["mode"] == "allowlist" and exp["rules"].get("docs.google.com") == "light")
+
+                r = call_tool(
+                    "nds_bulk_rules",
+                    {"strategy": "merge", "rules": {"news.ycombinator.com": "dark", "github.com": "auto"}, "remove": ["example.com"]},
+                )
+                sc = r["structuredContent"]
+                check(
+                    "Tool nds_bulk_rules (merge + remove)",
+                    not r["isError"] and "news.ycombinator.com" in sc["added"] and "example.com" in sc["removed"],
+                )
+
+                r = call_tool("nds_remove_site_rule", {"site": "news.ycombinator.com"})
+                check("Tool nds_remove_site_rule", r["structuredContent"]["existed"] is True)
+
+                r = call_tool("nds_preset", {"preset": "dark_everywhere_safe"})
+                check("Tool nds_preset (dark_everywhere_safe)", r["structuredContent"]["mode"] == "blocklist" and r["structuredContent"]["total_rules"] >= 6)
+
+                r = call_tool("nds_preset", {"preset": "reset_defaults"})
+                check("Tool nds_preset (reset_defaults)", r["structuredContent"]["total_rules"] == 0 and r["structuredContent"]["enabled"] is True)
+
+                # 6. Bulk replace restore from exported snapshot
+                r = call_tool("nds_bulk_rules", {"strategy": "replace", "snapshot": exp})
+                check("Tool nds_bulk_rules (replace snapshot)", r["structuredContent"]["mode"] == "allowlist" and r["structuredContent"]["total_rules"] == 2)
+
+                # 7. SSE live event check
+                with urllib.request.urlopen(urllib.request.Request(f"{base}/api/v1/events"), timeout=3.0) as sse_resp:
+                    first_line = sse_resp.readline().decode("utf-8", errors="replace").strip()
+                    second_line = sse_resp.readline().decode("utf-8", errors="replace").strip()
+                check("GET /api/v1/events (SSE stream)", first_line == "event: status" and second_line.startswith("data: {"))
+
+                # 8. Bearer token auth + secret redaction
+                engine.save_server_config({"agent_remote_token": "super-secret-test-token", "require_token_on_loopback": True})
+                st, _, _ = _http_call(base, "GET", "/api/v1/status")
+                check("Bearer auth blocks missing token (401)", st == 401)
+
+                st, _, _ = _http_call(base, "GET", "/api/v1/status", headers={"Authorization": "Bearer wrong-token"})
+                check("Bearer auth blocks wrong token (401)", st == 401)
+
+                st, _, body = _http_call(
+                    base, "GET", "/api/v1/config", headers={"Authorization": "Bearer super-secret-test-token"}
+                )
+                cfg_out = json.loads(body)
+                check(
+                    "Bearer auth succeeds + config redacts token",
+                    st == 200 and cfg_out.get("agent_remote_token") == "***REDACTED***" and "super-secret-test-token" not in body,
+                )
+
+                # Also verify nds://config resource redaction via MCP
+                st, _, body = _http_call(
+                    base,
+                    "POST",
+                    "/mcp",
+                    {"jsonrpc": "2.0", "id": 99, "method": "resources/read", "params": {"uri": "nds://config"}},
+                    headers={"Authorization": "Bearer super-secret-test-token"},
+                )
+                check("MCP resource nds://config redacts secrets", st == 200 and "***REDACTED***" in body and "super-secret-test-token" not in body)
+
+                # 9. Master kill switch (agent_mcp_enabled=false -> 503)
+                engine.save_server_config({"agent_mcp_enabled": False, "agent_remote_token": "", "require_token_on_loopback": False})
+                st, _, body = _http_call(base, "GET", "/api/v1/status")
+                check("Kill switch blocks /api/v1/status (503)", st == 503 and json.loads(body).get("error") == "agent_mcp_disabled")
+
+                st, _, body = _http_call(base, "GET", "/.well-known/agent.json")
+                check("Discovery manifest still reports agent_mcp_enabled=false", st == 200 and json.loads(body).get("agent_mcp_enabled") is False)
+
+                # 10. Stdio standalone fallback direct dispatch
+                engine.save_server_config({"agent_mcp_enabled": True})
+                rpc_resp = engine.handle_rpc({"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "nds_status", "arguments": {}}})
+                check("Direct stdio RPC dispatch", rpc_resp is not None and rpc_resp["result"]["structuredContent"]["ok"] is True)
+
+            finally:
+                server.shutdown()
+                server.server_close()
+        finally:
+            for k, v in saved_env.items():
+                if v is not None:
+                    os.environ[k] = v
+
+    if failures:
+        print(f"\nSelf-test FAILED ({len(failures)} failure(s)).")
+        return 1
+    print("\nAll Native Dark Selector MCP self-tests PASSED (isolated temp state dir; zero user mutation).")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Native Dark Selector — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server"
+    )
+    parser.add_argument("--http", action="store_true", help="Run Streamable HTTP MCP + REST API v1 + OpenAPI + SSE server")
+    parser.add_argument("--host", default=None, help=f"HTTP bind host (default: {DEFAULT_HOST})")
+    parser.add_argument("--port", type=int, default=None, help=f"HTTP bind port (default: {DEFAULT_PORT} or NDS_MCP_PORT)")
+    parser.add_argument("--state-dir", default=None, help="Override config/state directory (default: ~/.config/native-dark-selector)")
+    parser.add_argument("--no-proxy", action="store_true", help="In stdio mode, use local state.json directly without proxying to HTTP bridge")
+    parser.add_argument(
+        "--print-config",
+        choices=["http", "stdio", "claude", "cursor", "antigravity", "codex", "vscode"],
+        help="Print ready-to-paste MCP client JSON config snippet and exit",
+    )
+    parser.add_argument("--self-test", action="store_true", help="Run isolated end-to-end MCP/REST/SSE/security self-test")
+    args = parser.parse_args()
+
+    if args.self_test:
+        sys.exit(run_self_test())
+
+    if args.print_config:
+        port = args.port if args.port is not None else default_port()
+        print(json.dumps(format_client_config(args.print_config, port=port), indent=2))
+        return
+
+    sdir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    if args.http:
+        engine = NdsEngine(state_dir=sdir, runtime_mode="http")
+        cfg = engine.load_server_config()
+        host = args.host or str(cfg.get("http_host", DEFAULT_HOST))
+        port = args.port if args.port is not None else int(cfg.get("http_port", default_port()))
+        server = NdsHttpServer((host, port), engine)
+        sys.stderr.write(
+            f"[native-dark-selector] MCP Streamable HTTP + REST + SSE listening on http://{host}:{port}/mcp\n"
+        )
+        sys.stderr.flush()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.shutdown()
+            server.server_close()
+        return
+
+    engine = NdsEngine(state_dir=sdir, runtime_mode="stdio")
+    sys.exit(serve_stdio(engine, disable_proxy=args.no_proxy))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,53 @@
+# Contributing to Native Dark Selector
+
+Thank you for contributing! Native Dark Selector stays fast, zero-dependency, and portable across Windows, macOS, and Linux.
+
+## Engineering Principles
+
+1. **Zero Runtime Dependencies:**
+   - The Chrome MV3 extension uses pure vanilla JavaScript, HTML, and CSS (no build step or bundler required to load unpacked).
+   - The MCP server (`mcp/native_dark_mcp.py`) and Chrome Native Messaging Host (`mcp/native_host.py`) use **Python 3.9+ standard library only** (zero `pip` packages).
+2. **Exact JS <-> Python Parity:**
+   - Domain normalization (`normalizeHost` / `normalize_host`), protected URL checks (`isProtectedUrl` / `is_protected_url`), and inheritance matching (`findMatchingRule` / `find_matching_rule` — exact host -> `www.` alias -> parent domain walk) MUST behave identically in `shared.js` and `mcp/native_dark_mcp.py`.
+3. **Unpacked Extension Safety:**
+   - The extension MUST always load cleanly via `chrome://extensions` -> **Load unpacked** even when the optional Native Messaging Host is not installed.
+4. **Zero PII & Zero Secrets:**
+   - Never commit personal hostnames, LAN/Tailscale IPs, email addresses, home directory paths, API tokens, or `.pem` private keys.
+
+## Local Verification Checklist
+
+Run these checks before opening a pull request:
+
+```bash
+# 1. Verify extension JS syntax
+node --check shared.js
+node --check background.js
+node --check content.js
+node --check popup.js
+
+# 2. Validate manifest.json and example config JSON
+python3 -c "import json; json.load(open('manifest.json')); json.load(open('config/config.example.json')); print('JSON OK')"
+
+# 3. Compile Python modules
+python3 -m py_compile mcp/native_dark_mcp.py mcp/native_host.py
+
+# 4. Run isolated end-to-end MCP, REST, SSE & security self-tests (zero mutation to ~/.config)
+python3 mcp/native_dark_mcp.py --self-test
+python3 mcp/native_host.py --self-test
+
+# 5. Verify shell script syntax (macOS/Linux)
+bash -n scripts/build.sh scripts/install-native-host.sh
+```
+
+## Packaging a Release Zip
+
+- **macOS / Linux:** `./scripts/build.sh`
+- **Windows (PowerShell):** `.\scripts\build.ps1`
+
+Output archives are created in `dist/` (gitignored).
+
+## Pull Requests
+
+- Keep PRs focused and well-scoped.
+- Update documentation (`README.md`, `mcp/README.md`, `llms.txt`, `AGENTS.md`, or `skills/native-dark-selector/SKILL.md`) whenever adding or changing tools, REST routes, or extension behavior.
+- Ensure GitHub Actions CI (`.github/workflows/ci.yml`) passes cleanly.

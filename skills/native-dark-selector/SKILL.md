@@ -1,0 +1,37 @@
+---
+name: native-dark-selector
+description: Inspect and control Chrome's native Blink Auto Dark Mode (WebContentsForceDark) via the Native Dark Selector MV3 extension's zero-dependency MCP server (:18435/mcp), REST API v1, or SSE stream — set per-site light/dark/force/auto rules, switch blocklist/allowlist modes, pause globally, or bulk import/export rules.
+---
+
+# Native Dark Selector — Portable AI Agent Skill
+
+Use this skill whenever the user wants to inspect, customize, troubleshoot, or batch-manage Chrome's native Auto Dark Mode (`chrome://flags/#enable-force-dark`) per-site rules and global mode.
+
+## Preferred Control Ladder
+
+1. **MCP First (Fastest & Richest):**
+   - Connect via Streamable HTTP at `http://127.0.0.1:18435/mcp` (hosted automatically when Chrome is open with the optional Native Messaging Host installed, or via `python3 mcp/native_dark_mcp.py --http`), OR via stdio (`python3 mcp/native_dark_mcp.py`, which proxies live HTTP and falls back to `~/.config/native-dark-selector/state.json` when Chrome is closed).
+   - Call `nds_status` (or read `nds://status`) first whenever global mode or bridge status is unknown.
+2. **Local REST API / SSE (Non-MCP Agents):**
+   - Inspect live schema at `GET http://127.0.0.1:18435/openapi.json` or `GET http://127.0.0.1:18435/.well-known/agent.json`.
+   - Read state via `GET http://127.0.0.1:18435/api/v1/status`, subscribe to live updates via `GET http://127.0.0.1:18435/api/v1/events`, or invoke any tool via `POST http://127.0.0.1:18435/api/v1/tool/<tool_name>`.
+
+## High-Signal Tool Selection
+
+- **Read current state & active tab:** `nds_status`
+- **Check how a URL/domain resolves (including parent/www inheritance):** `nds_get_site_mode(site="...")`
+- **Fix a site with broken/inverted colors or canvas:** `nds_set_site_mode(site="...", rule="light")`
+- **Force dark mode on a bright site that blocks Auto Dark Mode:** `nds_set_site_mode(site="...", rule="force")`
+- **Enable dark mode for a site in allowlist mode:** `nds_set_site_mode(site="...", rule="dark")`
+- **Remove an override back to global default:** `nds_remove_site_rule(site="...")` (or `rule="auto"`)
+- **Switch global strategy:** `nds_set_global_mode(mode="blocklist" | "allowlist")`
+- **Temporarily pause/resume all dark mode:** `nds_set_paused(action="pause" | "resume" | "toggle")`
+- **Batch edit / backup / restore:** `nds_export_rules`, `nds_bulk_rules(strategy="merge" | "replace", ...)`
+- **1-call presets:** `nds_preset(preset="dark_everywhere_safe" | "allowlist_minimal" | "pause_all" | "resume_all" | "reset_defaults")`
+
+## Safety Guardrails
+
+- **Confirm Before Destructive Reset:** Never call `nds_preset(preset="reset_defaults")` or `nds_bulk_rules(strategy="replace", ...)` without exporting a backup via `nds_export_rules` first or receiving explicit user intent.
+- **Zero-Reload Default:** Leave `reload_tabs=false` unless the user explicitly asks to reload tabs; Native Dark Selector applies CSS `color-scheme` changes live without reloading pages.
+- **No Secret Leakage:** Never print or store `agent_remote_token`; `nds://config` and `GET /api/v1/config` redact secrets automatically.
+- **Protected Chrome Pages:** `chrome://`, `chrome-extension://`, and Chrome Web Store URLs cannot be modified by MV3 extensions; `nds_get_site_mode` flags them cleanly with `protected: true`.

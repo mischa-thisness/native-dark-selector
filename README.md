@@ -1,0 +1,255 @@
+# Native Dark Selector (v1.1.0)
+
+[![Release](https://img.shields.io/github/v/release/mischa-thisness/native-dark-selector?style=flat-square)](https://github.com/mischa-thisness/native-dark-selector/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![Chrome MV3](https://img.shields.io/badge/Browser-Chrome%20%7C%20Brave%20%7C%20Edge%20MV3-222222?style=flat-square)](#quick-start)
+[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
+[![Zero Cloud](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Local%20Only-16A34A?style=flat-square)](#security-model)
+
+Zero-overhead per-site and global selector for Google Chrome's built-in **Auto Dark Mode for Web Contents** (`chrome://flags/#enable-force-dark` / Blink `WebContentsForceDark`), with an optional zero-dependency **Chrome Native Messaging Host** and full read/write **MCP / REST / OpenAPI 3.1 / SSE AI-agent server**.
+
+[Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Repository Layout](#repository-layout) · [Quick Start](#quick-start) · [Shortcuts](#shortcuts) · [Configuration](#configuration-confignative-dark-selectorconfigjson) · [Security Model](#security-model) · [Documentation](#documentation)
+
+Licensed under the [MIT License](LICENSE).
+
+---
+
+## Highlights
+
+- **AI-Native / Full Read & Write MCP Control (Zero Dependencies):**
+  - **Streamable HTTP MCP (`http://127.0.0.1:18435/mcp`):** Hosted live whenever Chrome is running via the optional pure-Python 3.9+ stdlib Native Messaging Host (`mcp/native_host.py`), or standalone via `python3 mcp/native_dark_mcp.py --http`.
+  - **Universal Stdio MCP (`mcp/native_dark_mcp.py`):** Zero pip installs across Windows, macOS, and Linux — proxies live `:18435/mcp` when Chrome is open and falls back to `~/.config/native-dark-selector/state.json` when Chrome is closed (auto-reconciling offline edits into `chrome.storage.sync` on next launch).
+  - **10 Intent-Shaped Tools + 3 Live Resources + 3 Prompts:** Inspect active tab & effective inheritance, set per-site `auto`/`dark`/`force`/`light` rules, switch `blocklist`/`allowlist`, pause/resume globally, bulk upsert/import/export JSON snapshots, or trigger 1-call presets (`dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults`).
+  - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt) and portable [skills/native-dark-selector/SKILL.md](skills/native-dark-selector/SKILL.md).
+  - **Built-In Security Guardrails:** Loopback-only default (`127.0.0.1`), browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, optional constant-time Bearer token (`NDS_MCP_TOKEN` / `agent_remote_token`), master kill switch (`agent_mcp_enabled`), and automatic secret redaction.
+
+- **Zero-Overhead Blink Native Dark Engine:**
+  - Chrome's native `WebContentsForceDark` flag renders dark pages directly inside Blink/Skia without heavy JavaScript DOM rewriting — Native Dark Selector gives you instant, zero-reload per-site and global control via `color-scheme` and `<meta name="color-scheme">` at `document_start` across all frames.
+- **Per-Site 4-Way Selector (`Auto` / `Dark` / `Force` / `Light`):**
+  - **`Auto`**: Inherits your global mode (with exact -> `www.` alias -> parent domain inheritance).
+  - **`Dark`**: Runs Chrome's native `WebContentsForceDark` filter with zero CSS/JS injection overhead.
+  - **`Force`**: Strips `<meta name="color-scheme" content="only light">` and enforces `color-scheme: normal !important` so Chrome's native filter darkens even pages that explicitly opt out.
+  - **`Light`**: Injects `color-scheme: only light !important` at `document_start` (instant live toggle, zero reload) to cleanly exempt canvas/design/office apps or broken pages.
+- **Two Global Modes:**
+  - **Dark Everywhere (`blocklist`)**: Native dark on all sites except your `Light` list.
+  - **Selected Only (`allowlist`)**: Keeps sites light by default (using `smart-opt-out` to preserve native `color-scheme: dark` sites' dark scrollbars and controls) while darkening only your `Dark` / `Force` list.
+- **Instant Global Pause & Cross-Device Sync:**
+  - Pause/resume Chrome's native dark mode across all open tabs with `Alt+Shift+M` without relaunching Chrome.
+  - Uses a deterministic RSA **public** key in `manifest.json` (Extension ID `gahpeifhefgehkjjbnjhflncnoonkhkl`; zero private key in repo) so `chrome.storage.sync` automatically syncs site rules across all your signed-in Chrome computers and Native Messaging `allowed_origins` works out of the box.
+
+---
+
+## AI Agent & MCP Integration
+
+Connect Claude Code, Claude Desktop, Cursor, Antigravity, Codex, VS Code, Windsurf, or OpenAI Agents directly to your Chrome Auto Dark Mode rules over **Streamable HTTP MCP**, **stdio MCP**, or **REST + SSE**.
+
+### 1-Step MCP Connection
+
+**Option A — Streamable HTTP MCP (Recommended · Live Chrome Sync):**
+Install the optional Native Messaging Host once (`.\scripts\install-native-host.ps1` on Windows or `./scripts/install-native-host.sh` on macOS/Linux), then add:
+
+```json
+{
+  "mcpServers": {
+    "native-dark-selector": {
+      "url": "http://127.0.0.1:18435/mcp"
+    }
+  }
+}
+```
+
+For **VS Code** (`.vscode/mcp.json`), use `"servers": { "native-dark-selector": { "type": "http", "url": "http://127.0.0.1:18435/mcp" } }`.
+
+**Option B — Stdio MCP (Claude Desktop / Offline Fallback):**
+Pure Python 3.9+ stdlib (zero pip installs; proxies `:18435/mcp` when Chrome is live and falls back to `~/.config/native-dark-selector/state.json` when closed):
+
+```json
+{
+  "mcpServers": {
+    "native-dark-selector": {
+      "command": "python3",
+      "args": ["/path/to/native-dark-selector/mcp/native_dark_mcp.py"]
+    }
+  }
+}
+```
+
+Print a client-specific config snippet anytime:
+
+```bash
+python3 mcp/native_dark_mcp.py --print-config [http|stdio|claude|cursor|antigravity|codex|vscode]
+```
+
+### MCP Tools, Resources & Prompts
+
+| Tool | Read-Only | Controls |
+|---|---|---|
+| `nds_status` | Yes | Global mode, paused state, rule counts, Chrome bridge status, live active tab, safety flags |
+| `nds_list_rules` | Yes | List and filter per-site rules (`light`/`dark`/`force`) with resolved effective actions |
+| `nds_get_site_mode` | Yes | Resolve effective mode for any URL/hostname (exact, `www.` alias, parent walk, protected check) |
+| `nds_set_site_mode` | No | Set any domain/URL to `auto`, `dark`, `force`, or `light` (optional `reload_tabs`) |
+| `nds_remove_site_rule` | No | Remove an explicit per-site override back to `auto` |
+| `nds_set_global_mode` | No | Switch between `blocklist` ("Dark Everywhere") and `allowlist` ("Selected Only") |
+| `nds_set_paused` | No | Pause, resume, or toggle global dark mode across all tabs without losing rules |
+| `nds_bulk_rules` | No | Batch upsert/remove rules or import an exported JSON snapshot (`merge` vs `replace`) |
+| `nds_export_rules` | Yes | Export portable JSON backup compatible with the Chrome popup **Import** button |
+| `nds_preset` | No | 1-call macros: `dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults` |
+
+- **3 Live Resources (`resources/read`):** `nds://status`, `nds://rules`, `nds://config` *(secret tokens automatically redacted)*.
+- **3 Built-In Prompts (`prompts/get`):** `configure-dark-mode`, `fix-broken-site`, `audit-rules`.
+
+### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
+
+All tools are also exposed as standard JSON HTTP endpoints on `http://127.0.0.1:18435`:
+
+- **Discovery & Live Stream:** `GET /.well-known/agent.json`, `GET /openapi.json` (OpenAPI 3.1.0), `GET /api/v1/status`, `GET /api/v1/rules`, `GET /api/v1/site?site=<url>`, `GET /api/v1/export`, `GET /api/v1/config`, `GET /api/v1/events` (`text/event-stream` SSE).
+- **Control (`POST` / `DELETE`):** `POST /api/v1/site`, `DELETE /api/v1/site`, `POST /api/v1/mode`, `POST /api/v1/paused`, `POST /api/v1/rules/bulk`, `POST /api/v1/preset`, `POST /api/v1/tool/<tool_name>`.
+
+```bash
+# Inspect live status & active tab
+curl -s http://127.0.0.1:18435/api/v1/status
+
+# Exempt a design/docs site cleanly
+curl -s -X POST http://127.0.0.1:18435/api/v1/site \
+  -H "Content-Type: application/json" \
+  -d '{"site":"docs.google.com","rule":"light"}'
+
+# Apply safe Dark Everywhere preset
+curl -s -X POST http://127.0.0.1:18435/api/v1/preset \
+  -H "Content-Type: application/json" \
+  -d '{"preset":"dark_everywhere_safe"}'
+
+# Subscribe to real-time state updates (SSE)
+curl -N http://127.0.0.1:18435/api/v1/events
+```
+
+See [mcp/README.md](mcp/README.md) for complete setup instructions, remote Bearer auth, and self-test commands (`python3 mcp/native_dark_mcp.py --self-test`).
+
+---
+
+## Repository Layout
+
+```text
+native-dark-selector/
+├── manifest.json                   # Chrome MV3 manifest (deterministic public key ID)
+├── shared.js                       # Pure domain normalization, inheritance & rule resolver
+├── background.js                   # MV3 service worker (sync, live injection, Native Messaging bridge)
+├── content.js                      # document_start all_frames color-scheme / meta controller
+├── popup.html                      # Dark toolbar popup UI
+├── popup.js                        # Popup state controller, JSON import/export, MCP indicator
+├── popup.css                       # Popup styles
+├── icons/                          # Active & inactive toolbar/extension icons (16..128 px)
+├── mcp/
+│   ├── native_dark_mcp.py          # Universal zero-dep Python 3.9+ MCP / REST / OpenAPI / SSE server
+│   ├── native_host.py              # Chrome Native Messaging Host (4-byte framing + :18435 HTTP bridge)
+│   └── README.md                   # Detailed MCP client configs, REST/SSE API & guardrails
+├── skills/
+│   └── native-dark-selector/
+│       └── SKILL.md                # Portable cross-agent skill definition
+├── scripts/
+│   ├── install-native-host.ps1     # Windows HKCU Native Messaging Host installer / uninstaller
+│   ├── install-native-host.sh      # macOS & Linux user-scope Native Messaging Host installer
+│   ├── build.ps1                   # Windows release zip packager
+│   └── build.sh                    # macOS & Linux release zip packager
+├── config/
+│   └── config.example.json         # ~/.config/native-dark-selector/config.json schema
+├── .github/workflows/ci.yml        # Automated JS/JSON/Python/MCP self-test & PII CI pipeline
+├── llms.txt                        # Machine-readable AI discovery index
+├── AGENTS.md                       # Developer / coding-agent quick context
+├── SECURITY.md                     # Security model & vulnerability reporting
+├── CONTRIBUTING.md                 # Development & contribution guidelines
+└── LICENSE                         # MIT License
+```
+
+---
+
+## Quick Start
+
+### 1. Enable Chrome's Native Auto Dark Mode Flag
+
+1. Open `chrome://flags/#enable-force-dark` in Chrome (or Brave / Edge / Chromium).
+2. Set **Auto Dark Mode for Web Contents** to **Enabled** (or **Enabled with selective inversion of non-image elements**).
+3. Click **Relaunch**.
+
+### 2. Load the Extension (Unpacked)
+
+```bash
+git clone https://github.com/mischa-thisness/native-dark-selector.git
+```
+
+1. Open `chrome://extensions`.
+2. Toggle **Developer mode** ON (top right).
+3. Click **Load unpacked** and select your cloned `native-dark-selector` folder.
+4. Pin **Native Dark Selector** to your toolbar.
+5. **Avoid double-inversion:** Disable or pause JS-based dark extensions (such as Dark Reader) while Chrome's native `#enable-force-dark` filter is enabled.
+
+### 3. Optional: Enable Live AI / MCP Bridge
+
+Install the user-level Chrome Native Messaging Host (requires Python 3.9+, zero pip packages, no Admin/`sudo`):
+
+```powershell
+# Windows
+.\scripts\install-native-host.ps1
+```
+
+```bash
+# macOS / Linux
+./scripts/install-native-host.sh
+```
+
+Reload the extension (or click the **MCP** chip in the extension popup) — it turns green (**MCP Live**) and `http://127.0.0.1:18435/mcp` is immediately active. *(The extension works 100% standalone even if you never install the native host.)*
+
+### 4. Package a Release Archive (Optional)
+
+- **Windows:** `.\scripts\build.ps1`
+- **macOS / Linux:** `./scripts/build.sh`
+
+---
+
+## Shortcuts
+
+- `Alt+Shift+N`: Toggle Chrome native dark mode for the current site
+- `Alt+Shift+M`: Pause / resume Chrome native dark mode globally
+
+Customize anytime at `chrome://extensions/shortcuts` (or click **Shortcuts** in the popup footer).
+
+---
+
+## Configuration (`~/.config/native-dark-selector/config.json`)
+
+The Chrome extension works with zero configuration. When using the optional MCP / Native Messaging bridge, runtime settings live outside the repository at `~/.config/native-dark-selector/config.json` (schema in [config/config.example.json](config/config.example.json)) and synced rule state at `~/.config/native-dark-selector/state.json`.
+
+| Key | Env Override | Default | Description |
+|---|---|---|---|
+| `agent_mcp_enabled` | `NDS_MCP_ENABLED` | `true` | Master kill switch for `/mcp` and `/api/v1/*` (`false` returns `503`) |
+| `agent_remote_token` | `NDS_MCP_TOKEN` | `""` | Optional Bearer token for constant-time auth (leave blank for loopback-only) |
+| `require_token_on_loopback` | *(auto `true` if `NDS_MCP_TOKEN` set)* | `false` | Require Bearer auth even for `127.0.0.1` clients |
+| `http_host` | `NDS_MCP_HOST` | `"127.0.0.1"` | HTTP bridge bind host |
+| `http_port` | `NDS_MCP_PORT` | `18435` | HTTP bridge bind port |
+| `extension_id` | — | `"gahpeifhefgehkjjbnjhflncnoonkhkl"` | Chrome extension ID matched in Native Messaging `allowed_origins` |
+| `native_host_name` | — | `"com.native_dark_selector.host"` | Registered Chrome Native Messaging host identifier |
+| `auto_reload_on_bulk` | — | `false` | Default reload preference for bulk updates |
+
+*(Set `NDS_STATE_DIR` to relocate `state.json` and `config.json`, or `NDS_MCP_URL` to point stdio mode at a custom HTTP bridge URL.)*
+
+---
+
+## Security Model
+
+- **Zero Cloud & Zero Telemetry:** Everything runs locally inside Chrome and on `127.0.0.1`; cross-device sync uses only Chrome's built-in `chrome.storage.sync`.
+- **Browser CSRF / DNS-Rebinding Defense:** Every HTTP endpoint on `:18435` rejects any request carrying a browser `Origin:` header (`403 browser_origin_forbidden`) and returns `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **Constant-Time Auth & Secret Redaction:** Remote (non-loopback) requests are denied unless `agent_remote_token` is configured and verified via `hmac.compare_digest`. `nds://config` and `GET /api/v1/config` automatically mask secret tokens as `***REDACTED***`.
+- **Origin-Locked Native Messaging:** Only the configured extension origin (`chrome-extension://gahpeifhefgehkjjbnjhflncnoonkhkl/`) may launch `com.native_dark_selector.host`.
+
+See [SECURITY.md](SECURITY.md) for the complete threat model and disclosure process.
+
+---
+
+## Documentation
+
+- [mcp/README.md](mcp/README.md) — Streamable HTTP & stdio MCP setup, Native Messaging Host installer, 10 tools, 3 resources, 3 prompts, REST/SSE API, and guardrails.
+- [skills/native-dark-selector/SKILL.md](skills/native-dark-selector/SKILL.md) — Drop-in portable AI agent skill.
+- [llms.txt](llms.txt) — Concise machine-readable index for LLMs and autonomous coding agents.
+- [AGENTS.md](AGENTS.md) — Developer & coding-agent workspace orientation.
+- [SECURITY.md](SECURITY.md) — Security architecture and vulnerability disclosure policy.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Verification checklist and PR guidelines.

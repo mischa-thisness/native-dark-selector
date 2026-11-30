@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Install or uninstall the Native Dark Selector Chrome Native Messaging Host
+# on macOS and Linux (user-level directories; no sudo required).
+#
+# Usage:
+#   ./scripts/install-native-host.sh
+#   ./scripts/install-native-host.sh --extension-id gahpeifhefgehkjjbnjhflncnoonkhkl
+#   ./scripts/install-native-host.sh --uninstall
+set -euo pipefail
+
+HOST_NAME="com.native_dark_selector.host"
+EXTENSION_ID="gahpeifhefgehkjjbnjhflncnoonkhkl"
+PYTHON_BIN=""
+UNINSTALL=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --extension-id)
+      EXTENSION_ID="${2:?Missing value for --extension-id}"
+      shift 2
+      ;;
+    --python)
+      PYTHON_BIN="${2:?Missing value for --python}"
+      shift 2
+      ;;
+    --uninstall)
+      UNINSTALL=1
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--extension-id ID] [--python /path/to/python3] [--uninstall]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+NATIVE_HOST_PY="$REPO_ROOT/mcp/native_host.py"
+CONFIG_DIR="${HOME}/.config/native-dark-selector"
+LAUNCHER_SH="${CONFIG_DIR}/native_host.sh"
+
+OS="$(uname -s)"
+TARGET_DIRS=()
+if [[ "$OS" == "Darwin" ]]; then
+  PRIMARY_DIR="${HOME}/Library/Application Support/Google/Chrome/NativeMessagingHosts"
+  TARGET_DIRS=(
+    "$PRIMARY_DIR"
+    "${HOME}/Library/Application Support/Chromium/NativeMessagingHosts"
+    "${HOME}/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts"
+    "${HOME}/Library/Application Support/Microsoft Edge/NativeMessagingHosts"
+  )
+else
+  PRIMARY_DIR="${HOME}/.config/google-chrome/NativeMessagingHosts"
+  TARGET_DIRS=(
+    "$PRIMARY_DIR"
+    "${HOME}/.config/chromium/NativeMessagingHosts"
+    "${HOME}/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts"
+    "${HOME}/.config/microsoft-edge/NativeMessagingHosts"
+  )
+fi
+
+if [[ "$UNINSTALL" -eq 1 ]]; then
+  for dir in "${TARGET_DIRS[@]}"; do
+    mf="${dir}/${HOST_NAME}.json"
+    if [[ -f "$mf" ]]; then
+      rm -f "$mf"
+      echo "Removed manifest: $mf"
+    fi
+  done
+  if [[ -f "$LAUNCHER_SH" ]]; then
+    rm -f "$LAUNCHER_SH"
+    echo "Removed launcher: $LAUNCHER_SH"
+  fi
+  echo "Native Dark Selector native messaging host uninstalled."
+  exit 0
+fi
+
+if [[ ! -f "$NATIVE_HOST_PY" ]]; then
+  echo "Error: Could not find $NATIVE_HOST_PY" >&2
+  exit 1
+fi
+
+if [[ -z "$PYTHON_BIN" ]]; then
+  PYTHON_BIN="$(command -v python3 || true)"
+fi
+if [[ -z "$PYTHON_BIN" ]]; then
+  echo "Error: python3 not found on PATH. Install Python 3.9+ or pass --python /path/to/python3." >&2
+  exit 1
+fi
+
+mkdir -p "$CONFIG_DIR"
+cat > "$LAUNCHER_SH" <<EOF
+#!/usr/bin/env bash
+exec "${PYTHON_BIN}" -u "${NATIVE_HOST_PY}" "\$@"
+EOF
+chmod +x "$LAUNCHER_SH"
+chmod +x "$NATIVE_HOST_PY"
+
+MANIFEST_JSON="$(cat <<EOF
+{
+  "name": "${HOST_NAME}",
+  "description": "Native Dark Selector — Local AI Agent & MCP Bridge",
+  "path": "${LAUNCHER_SH}",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://${EXTENSION_ID}/"
+  ]
+}
+EOF
+)"
+
+INSTALLED=0
+for dir in "${TARGET_DIRS[@]}"; do
+  parent="$(dirname "$dir")"
+  if [[ "$dir" == "$PRIMARY_DIR" || -d "$parent" ]]; then
+    mkdir -p "$dir"
+    printf '%s\n' "$MANIFEST_JSON" > "${dir}/${HOST_NAME}.json"
+    echo "Installed manifest: ${dir}/${HOST_NAME}.json"
+    INSTALLED=$((INSTALLED + 1))
+  fi
+done
+
+echo ""
+echo "Native Dark Selector Native Messaging Host installed (${INSTALLED} browser target(s))!"
+echo "  Launcher : ${LAUNCHER_SH}"
+echo "  Origin   : chrome-extension://${EXTENSION_ID}/"
+echo "  MCP URL  : http://127.0.0.1:18435/mcp (live whenever Chrome is running)"
+echo ""
+echo "Next step: Reload the Native Dark Selector extension (or click 'MCP' in the popup) to connect."

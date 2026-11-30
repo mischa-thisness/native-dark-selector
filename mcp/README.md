@@ -1,0 +1,176 @@
+# MCP & AI Agent Integration (`native-dark-selector` v1.1.0)
+
+`native-dark-selector` ships as a **first-class, AI-agent-native browser controller** with zero cloud dependencies and zero third-party packages (pure Python 3.9+ standard library).
+
+It supports two seamless modes:
+
+1. **Live Chrome Native Messaging Bridge (`mcp/native_host.py`, recommended):** When installed via `scripts/install-native-host.ps1` (Windows) or `scripts/install-native-host.sh` (macOS/Linux), Chrome launches the native host automatically and keeps a loopback HTTP bridge live at `http://127.0.0.1:18435`:
+   - **Streamable HTTP MCP:** `POST http://127.0.0.1:18435/mcp`
+   - **Local REST API v1 + OpenAPI 3.1:** `GET http://127.0.0.1:18435/openapi.json` & `/api/v1/*`
+   - **Live Server-Sent Events (SSE):** `GET http://127.0.0.1:18435/api/v1/events`
+   - **Agent Discovery Manifest:** `GET http://127.0.0.1:18435/.well-known/agent.json`
+2. **Universal Stdio MCP (`mcp/native_dark_mcp.py`):** Proxies live to `http://127.0.0.1:18435/mcp` whenever Chrome (or `--http`) is running, and automatically falls back to reading/writing `~/.config/native-dark-selector/state.json` when Chrome is closed. The next time Chrome launches, `native_host.py` reconciles offline MCP edits straight into `chrome.storage.sync` and all open tabs!
+
+---
+
+## 1-Step Client Setup
+
+### Step 0 (Optional, Recommended): Install the Chrome Native Messaging Host
+
+Enables instant live bidirectional sync with open Chrome tabs and starts `http://127.0.0.1:18435/mcp` automatically whenever Chrome is open (no Admin/`sudo` required):
+
+```powershell
+# Windows (Chrome, Brave, Edge, Chromium — HKCU)
+.\scripts\install-native-host.ps1
+```
+
+```bash
+# macOS / Linux (Chrome, Chromium, Brave, Edge — user scope)
+./scripts/install-native-host.sh
+```
+
+*(You can also run the HTTP server standalone without installing the native host: `python3 mcp/native_dark_mcp.py --http --port 18435`.)*
+
+### Option A — Streamable HTTP MCP (Recommended)
+
+Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SDK**:
+
+```json
+{
+  "mcpServers": {
+    "native-dark-selector": {
+      "url": "http://127.0.0.1:18435/mcp"
+    }
+  }
+}
+```
+
+**VS Code (`.vscode/mcp.json`):**
+
+```json
+{
+  "servers": {
+    "native-dark-selector": {
+      "type": "http",
+      "url": "http://127.0.0.1:18435/mcp"
+    }
+  }
+}
+```
+
+### Option B — Stdio MCP (Claude Desktop / Offline Fallback)
+
+Works even when Chrome is closed (auto-proxies to `:18435/mcp` when live, falls back to `~/.config/native-dark-selector/state.json` when offline):
+
+```json
+{
+  "mcpServers": {
+    "native-dark-selector": {
+      "command": "python3",
+      "args": ["/absolute/path/to/native-dark-selector/mcp/native_dark_mcp.py"]
+    }
+  }
+}
+```
+
+Generate a ready-to-paste config snippet for your client:
+
+```bash
+python3 mcp/native_dark_mcp.py --print-config http
+python3 mcp/native_dark_mcp.py --print-config stdio
+python3 mcp/native_dark_mcp.py --print-config claude
+python3 mcp/native_dark_mcp.py --print-config cursor
+python3 mcp/native_dark_mcp.py --print-config antigravity
+python3 mcp/native_dark_mcp.py --print-config codex
+python3 mcp/native_dark_mcp.py --print-config vscode
+```
+
+---
+
+## MCP Capabilities
+
+Supports MCP JSON-RPC 2.0 protocol versions `2024-11-05` through `2026-01-26`, tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), `structuredContent`, `ping`, and `notifications/initialized`.
+
+### 10 Tools (Read & Write)
+
+| Tool | Read-Only | Destructive | What It Controls |
+|---|---|---|---|
+| `nds_status` | Yes | No | Global mode (`blocklist`/`allowlist`), paused state, rule counts, Chrome bridge status, active tab, safety flags |
+| `nds_list_rules` | Yes | No | List and filter all per-site overrides (`light`/`dark`/`force`) with resolved effective actions |
+| `nds_get_site_mode` | Yes | No | Resolve effective mode for any URL or hostname (exact, `www.` alias, parent domain walk, protected URL checks) |
+| `nds_set_site_mode` | No | No | Set a domain/URL to `auto`, `dark`, `force`, or `light` (optional `reload_tabs: true`) |
+| `nds_remove_site_rule` | No | No | Remove an explicit per-site override back to `auto` |
+| `nds_set_global_mode` | No | No | Switch between `blocklist` ("Dark Everywhere") and `allowlist` ("Selected Only") |
+| `nds_set_paused` | No | No | Pause, resume, or toggle global dark mode across all tabs without modifying rules |
+| `nds_bulk_rules` | No | No | Batch upsert/delete rules or import an exported JSON snapshot (`merge` vs `replace`) |
+| `nds_export_rules` | Yes | No | Export portable JSON backup compatible with the Chrome popup **Import** button |
+| `nds_preset` | No | Yes* | 1-call macros: `dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults` |
+
+*\*Only `reset_defaults` clears existing site rules; all other presets preserve user rules.*
+
+### 3 Live Resources (`resources/read`)
+
+- `nds://status` — Full live status snapshot JSON
+- `nds://rules` — Complete sorted per-site rules list and map with effective actions
+- `nds://config` — Current `~/.config/native-dark-selector/config.json` *(secret tokens automatically redacted)*
+
+### 3 Built-In Prompts (`prompts/get`)
+
+- `configure-dark-mode` (`preference` optional) — Set up global strategy and starter site exceptions
+- `fix-broken-site` (`site` required, `symptom` optional) — Inspect a site and apply `light` or `force`
+- `audit-rules` — Back up rules, flag redundant/conflicting rules, and suggest cleanups
+
+---
+
+## Local REST API v1, OpenAPI 3.1 & SSE
+
+| Method | Route | Purpose |
+|---|---|---|
+| `GET` | `/.well-known/agent.json` | Machine-readable AI agent discovery manifest |
+| `GET` | `/openapi.json` | Full OpenAPI 3.1.0 specification |
+| `GET/POST/DELETE` | `/mcp` | Streamable HTTP MCP JSON-RPC 2.0 endpoint |
+| `GET` | `/api/v1/status` | Live status snapshot (`?refresh=true` pulls fresh Chrome state) |
+| `GET` | `/api/v1/rules` | List/filter rules (`?rule=light&query=google&sort=host`) |
+| `GET` | `/api/v1/site?site=<url>` | Resolve effective mode for a URL or hostname |
+| `POST` | `/api/v1/site` | Set site rule (`{"site":"docs.google.com","rule":"light"}`) |
+| `DELETE` | `/api/v1/site` | Remove site override (`{"site":"docs.google.com"}` or `?site=...`) |
+| `POST` | `/api/v1/mode` | Switch global mode (`{"mode":"blocklist"}` or `{"mode":"allowlist"}`) |
+| `POST` | `/api/v1/paused` | Pause/resume/toggle (`{"action":"pause"}` or `{"paused":true}`) |
+| `POST` | `/api/v1/rules/bulk` | Batch upsert/remove or snapshot import |
+| `GET` | `/api/v1/export` | Portable JSON rules export (`?include_metadata=true`) |
+| `POST` | `/api/v1/preset` | Apply 1-call preset (`{"preset":"dark_everywhere_safe"}`) |
+| `GET` | `/api/v1/config` | Sanitized bridge configuration (secrets redacted) |
+| `GET` | `/api/v1/events` | Real-time `text/event-stream` SSE (`status`, `state_changed`, `chrome_connected`, `active_tab_changed`) |
+| `POST` | `/api/v1/tool/<name>` | Direct JSON call to any MCP tool |
+
+```bash
+# Check live status
+curl -s http://127.0.0.1:18435/api/v1/status
+
+# Exempt a site where Chrome Auto Dark Mode inverts canvas colors
+curl -s -X POST http://127.0.0.1:18435/api/v1/site \
+  -H "Content-Type: application/json" \
+  -d '{"site":"figma.com","rule":"light"}'
+
+# Stream real-time updates (SSE)
+curl -N http://127.0.0.1:18435/api/v1/events
+```
+
+---
+
+## Safety & Security Guardrails
+
+- **Loopback-Only by Default:** Binds `127.0.0.1:18435` (override port via `NDS_MCP_PORT` or `config.json`).
+- **Browser CSRF / DNS-Rebinding Block:** Rejects any request containing a browser `Origin:` header with `403 browser_origin_forbidden`, and sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **Constant-Time Bearer Auth:** Set `agent_remote_token` in `~/.config/native-dark-selector/config.json` (or `NDS_MCP_TOKEN` env var) to require constant-time `Authorization: Bearer <token>` authentication.
+- **Master Kill Switch:** Set `"agent_mcp_enabled": false` in `config.json` (or `NDS_MCP_ENABLED=false`) to disable `/mcp` and `/api/v1/*` (`503 agent_mcp_disabled`).
+- **Automatic Secret Redaction:** `nds://config` and `GET /api/v1/config` always redact `agent_remote_token`.
+
+## Self-Test Verification
+
+Run the isolated self-test suite anytime (uses a temporary directory — zero mutation to your real `~/.config/native-dark-selector/`):
+
+```bash
+python3 mcp/native_dark_mcp.py --self-test
+python3 mcp/native_host.py --self-test
+```

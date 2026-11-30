@@ -1,0 +1,40 @@
+# Native Dark Selector (v1.1.0)
+
+> Zero-overhead Chrome MV3 per-site and global selector for Chrome's built-in Blink Auto Dark Mode (`chrome://flags/#enable-force-dark` / `WebContentsForceDark`), with an optional zero-dependency Chrome Native Messaging Host and full read/write MCP, REST API v1, OpenAPI 3.1, and SSE AI-agent server.
+
+## Quick AI Agent Connection
+
+- **Streamable HTTP MCP (Live Chrome Native Host or `--http`):** `http://127.0.0.1:18435/mcp`
+- **Stdio MCP (Universal Python 3.9+ stdlib, zero deps, offline fallback):** `python3 mcp/native_dark_mcp.py`
+- **OpenAPI 3.1 Schema:** `http://127.0.0.1:18435/openapi.json`
+- **Live SSE State Stream:** `http://127.0.0.1:18435/api/v1/events`
+- **Agent Discovery Manifest:** `http://127.0.0.1:18435/.well-known/agent.json`
+
+## MCP Tools (10)
+- `nds_status` (read-only): Global mode (`blocklist`/`allowlist`), paused state, rule counts, Chrome bridge status, active tab, and safety flags
+- `nds_list_rules` (read-only): List/filter all per-site rules (`light`/`dark`/`force`) with effective action resolution
+- `nds_get_site_mode` (read-only): Resolve effective mode for any URL or hostname (exact, `www.` alias, parent inheritance, protected Chrome pages)
+- `nds_set_site_mode`: Set any domain/URL to `auto`, `dark`, `force`, or `light` (syncs live to Chrome with optional tab reload)
+- `nds_remove_site_rule`: Remove a per-site override back to `auto`
+- `nds_set_global_mode`: Switch between `blocklist` ("Dark Everywhere") and `allowlist` ("Selected Only")
+- `nds_set_paused`: Pause, resume, or toggle global dark mode across all tabs without losing rules
+- `nds_bulk_rules`: Batch upsert/remove rules or import an exported JSON snapshot (`merge` or `replace`)
+- `nds_export_rules` (read-only): Export portable JSON backup compatible with the extension popup Import button
+- `nds_preset`: 1-call macros (`dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults`)
+
+## MCP Resources (3)
+- `nds://status`
+- `nds://rules`
+- `nds://config` (secrets redacted)
+
+## MCP Prompts (3)
+- `configure-dark-mode`
+- `fix-broken-site` (`site`, optional `symptom`)
+- `audit-rules`
+
+## Key Documentation
+- [README.md](README.md): Overview, quickstart, shortcuts, MCP/REST/SSE setup, and security model
+- [mcp/README.md](mcp/README.md): MCP client configs, Native Messaging Host installation, REST/SSE API, and guardrails
+- [skills/native-dark-selector/SKILL.md](skills/native-dark-selector/SKILL.md): Portable cross-agent skill instructions
+- [config/config.example.json](config/config.example.json): `~/.config/native-dark-selector/config.json` schema
+- [SECURITY.md](SECURITY.md): Security architecture and vulnerability reporting

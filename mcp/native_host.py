@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""
+native_host.py — Chrome Native Messaging Host & Live Loopback MCP/REST/SSE Bridge
+for Native Dark Selector (Chrome MV3 Extension).
+
+Pure Python 3.9+ stdlib (zero pip packages).
+Launched automatically by Chrome/Chromium/Brave/Edge when the extension connects
+to host 'com.native_dark_selector.host'.
+
+Responsibilities:
+  1. Speaks Chrome's 4-byte little-endian length-prefixed Native Messaging protocol
+     on binary stdin/stdout (strictly zero logs on stdout).
+  2. Starts the loopback Streamable HTTP MCP + REST API v1 + OpenAPI 3.1 + SSE server
+     on http://127.0.0.1:18435 (override via NDS_MCP_PORT or config.json).
+  3. Reconciles offline MCP edits stored in ~/.config/native-dark-selector/state.json
+     with Chrome's live chrome.storage.sync whenever Chrome connects.
+  4. Forwards live MCP/REST write tools directly into background.js so open tabs update
+     instantly with zero reload, and streams user/Chrome Sync changes over SSE.
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import struct
+import sys
+import tempfile
+import threading
+import uuid
+from pathlib import Path
+from typing import Any, BinaryIO, Dict, Optional, Tuple
+
+# Ensure sibling module import works regardless of browser CWD
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from native_dark_mcp import (  # noqa: E402
+    DEFAULT_HOST,
+    SERVER_VERSION,
+    NdsEngine,
+    NdsHttpServer,
+    default_port,
+    default_state_dir,
+    sanitize_extension_config,
+    utc_now_iso,
+)
+
+MAX_NATIVE_MSG_BYTES = 1024 * 1024  # Chrome native messaging host -> ext limit (1 MiB)
+
+
+def _configure_binary_stdio() -> None:
+    if os.name == "nt":
+        try:
+            import msvcrt
+
+            msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+            msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+        except Exception:
+            pass
+
+
+def read_exact(stream: BinaryIO, n: int) -> bytes:
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def read_native_message(stream: BinaryIO) -> Optional[Dict[str, Any]]:
+    raw_len = read_exact(stream, 4)
+    if len(raw_len) < 4:
+        return None
+    (msg_len,) = struct.unpack("<I", raw_len)
+    if msg_len == 0 or msg_len > MAX_NATIVE_MSG_BYTES:
+        return None
+    raw_body = read_exact(stream, msg_len)
+    if len(raw_body) < msg_len:
+        return None
+    parsed = json.loads(raw_body.decode("utf-8"))
+    return parsed if isinstance(parsed, dict) else None
+
+
+def write_native_message(stream: BinaryIO, write_lock: threading.Lock, obj: Dict[str, Any]) -> bool:
+    data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    if len(data) > MAX_NATIVE_MSG_BYTES:
+        return False
+    frame = struct.pack("<I", len(data)) + data
+    with write_lock:
+        try:
+            stream.write(frame)
+            stream.flush()
+            return True
+        except (BrokenPipeError, OSError):
+            return False
+
+
+class NativeHostBridge:
+    """Bidirectional Chrome Native Messaging <-> NdsEngine bridge."""
+
+    def __init__(
+        self,
+        engine: NdsEngine,
+        in_stream: BinaryIO,
+        out_stream: BinaryIO,
+        *,
+        server_url: str,
+    ) -> None:
+        self.engine = engine
+        self.in_stream = in_stream
+        self.out_stream = out_stream
+        self.server_url = server_url
+        self._write_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._pending: Dict[str, Tuple[threading.Event, Dict[str, Any]]] = {}
+        self._connected = False
+        self.engine.attach_bridge(self.send_command, self.is_connected)
+
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def send_command(self, command: str, payload: Dict[str, Any], timeout: float = 2.5) -> Tuple[bool, Dict[str, Any]]:
+        if not self._connected:
+            return False, {"ok": False, "error": "chrome_not_connected"}
+        req_id = uuid.uuid4().hex[:12]
+        ev = threading.Event()
+        holder: Dict[str, Any] = {}
+        with self._pending_lock:
+            self._pending[req_id] = (ev, holder)
+
+        sent = write_native_message(
+            self.out_stream,
+            self._write_lock,
+            {"type": "command", "reqId": req_id, "command": command, "payload": payload},
+        )
+        if not sent:
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+            self._connected = False
+            return False, {"ok": False, "error": "chrome_write_failed"}
+
+        if not ev.wait(timeout):
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+            return False, {"ok": False, "error": "chrome_command_timeout", "command": command}
+
+        ok = bool(holder.get("ok", False))
+        res = holder.get("result")
+        if not isinstance(res, dict):
+            res = {"ok": ok, "result": res}
+        return ok, res
+
+    def _reconcile_on_hello(self, msg: Dict[str, Any]) -> None:
+        chrome_cfg = sanitize_extension_config(msg.get("config"))
+        active_tab = msg.get("activeTab")
+        ext_ver = msg.get("extensionVersion")
+
+        local_st = self.engine.load_state()
+        local_updated = local_st.get("updated_at")
+        last_sync = local_st.get("last_chrome_sync")
+        has_pending_local_edits = (
+            local_st.get("updated_by") == "mcp"
+            and bool(local_updated)
+            and (not last_sync or str(local_updated) > str(last_sync))
+        )
+
+        if has_pending_local_edits:
+            # Offline MCP mutations happened while Chrome was closed: push them into Chrome
+            desired = {
+                "enabled": local_st["enabled"],
+                "mode": local_st["mode"],
+                "rules": local_st["rules"],
+            }
+
+            def _push_pending() -> None:
+                ok, resp = self.send_command("apply_config", {"config": desired})
+                if ok and isinstance(resp, dict) and isinstance(resp.get("config"), dict):
+                    self.engine.ingest_chrome_sync(
+                        resp["config"],
+                        active_tab=resp.get("activeTab", active_tab),
+                        extension_version=ext_ver,
+                        reason="offline_mcp_reconciled",
+                    )
+
+            threading.Thread(target=_push_pending, daemon=True).start()
+        else:
+            self.engine.ingest_chrome_sync(
+                chrome_cfg,
+                active_tab=active_tab,
+                extension_version=ext_ver,
+                reason="chrome_hello",
+            )
+
+        write_native_message(
+            self.out_stream,
+            self._write_lock,
+            {
+                "type": "hello_ack",
+                "hostVersion": SERVER_VERSION,
+                "serverUrl": self.server_url,
+                "ts": utc_now_iso(),
+            },
+        )
+        self.engine.broadcast_sse("chrome_connected", self.engine.build_status_payload(refresh=False))
+
+    def handle_incoming(self, msg: Dict[str, Any]) -> None:
+        mtype = str(msg.get("type", ""))
+        if mtype == "hello":
+            self._connected = True
+            self._reconcile_on_hello(msg)
+            return
+
+        if mtype == "state_sync":
+            self._connected = True
+            if isinstance(msg.get("config"), dict):
+                self.engine.ingest_chrome_sync(
+                    msg["config"],
+                    active_tab=msg.get("activeTab"),
+                    extension_version=msg.get("extensionVersion"),
+                    reason=str(msg.get("reason", "chrome_sync")),
+                )
+            return
+
+        if mtype == "active_tab_update":
+            self._connected = True
+            self.engine.update_active_tab(msg.get("activeTab"))
+            return
+
+        if mtype == "command_result":
+            req_id = str(msg.get("reqId", ""))
+            with self._pending_lock:
+                pair = self._pending.pop(req_id, None)
+            if pair is not None:
+                ev, holder = pair
+                holder["ok"] = bool(msg.get("ok", False))
+                holder["result"] = msg.get("result")
+                ev.set()
+            return
+
+        if mtype == "ping":
+            write_native_message(self.out_stream, self._write_lock, {"type": "pong", "ts": utc_now_iso()})
+
+    def run_loop(self) -> None:
+        self._connected = True
+        try:
+            while True:
+                msg = read_native_message(self.in_stream)
+                if msg is None:
+                    break
+                self.handle_incoming(msg)
+        finally:
+            self._connected = False
+            with self._pending_lock:
+                for ev, holder in self._pending.values():
+                    holder["ok"] = False
+                    holder["result"] = {"ok": False, "error": "chrome_disconnected"}
+                    ev.set()
+                self._pending.clear()
+            self.engine.broadcast_sse("chrome_disconnected", self.engine.build_status_payload(refresh=False))
+
+
+def run_self_test() -> int:
+    with tempfile.TemporaryDirectory(prefix="nds-native-host-test-") as tmp:
+        engine = NdsEngine(state_dir=Path(tmp), runtime_mode="http")
+        # 1. Verify framed 'hello' -> 'hello_ack' + state sync
+        hello = {
+            "type": "hello",
+            "extensionVersion": "1.1.0",
+            "config": {"enabled": True, "mode": "blocklist", "rules": {"docs.google.com": "light"}},
+            "activeTab": {"hostname": "docs.google.com", "protected": False, "effective_action": "opt-out"},
+        }
+        raw_hello = json.dumps(hello).encode("utf-8")
+        in_buf = io.BytesIO(struct.pack("<I", len(raw_hello)) + raw_hello)
+        out_buf = io.BytesIO()
+
+        bridge = NativeHostBridge(engine, in_buf, out_buf, server_url="http://127.0.0.1:18435/mcp")
+        bridge.run_loop()
+
+        out_buf.seek(0)
+        ack = read_native_message(out_buf)
+        st = engine.load_state()
+        assert ack is not None and ack.get("type") == "hello_ack", f"Bad hello_ack: {ack}"
+        assert st["rules"].get("docs.google.com") == "light", f"State did not sync: {st}"
+        print("[PASS] Native Messaging 4-byte framing + hello/hello_ack + state sync")
+
+        # 2. Verify bidirectional live command dispatch -> Chrome command_result roundtrip using OS pipes
+        c2h_r_fd, c2h_w_fd = os.pipe()
+        h2c_r_fd, h2c_w_fd = os.pipe()
+        try:
+            c2h_r = os.fdopen(c2h_r_fd, "rb")
+            c2h_w = os.fdopen(c2h_w_fd, "wb")
+            h2c_r = os.fdopen(h2c_r_fd, "rb")
+            h2c_w = os.fdopen(h2c_w_fd, "wb")
+
+            live_bridge = NativeHostBridge(engine, c2h_r, h2c_w, server_url="http://127.0.0.1:18435/mcp")
+            loop_thread = threading.Thread(target=live_bridge.run_loop, daemon=True)
+            loop_thread.start()
+
+            fake_chrome_lock = threading.Lock()
+            write_native_message(c2h_w, fake_chrome_lock, hello)
+            ack2 = read_native_message(h2c_r)
+            assert ack2 and ack2.get("type") == "hello_ack"
+
+            # Simulate Chrome responding to outbound command in a background thread
+            def fake_chrome_responder() -> None:
+                cmd_msg = read_native_message(h2c_r)
+                assert cmd_msg and cmd_msg.get("type") == "command" and cmd_msg.get("command") == "set_site_mode"
+                write_native_message(
+                    c2h_w,
+                    fake_chrome_lock,
+                    {
+                        "type": "command_result",
+                        "reqId": cmd_msg["reqId"],
+                        "ok": True,
+                        "result": {
+                            "ok": True,
+                            "config": {
+                                "enabled": True,
+                                "mode": "blocklist",
+                                "rules": {"docs.google.com": "light", "figma.com": "light"},
+                            },
+                            "reloadedTabs": 0,
+                        },
+                    },
+                )
+
+            resp_thread = threading.Thread(target=fake_chrome_responder, daemon=True)
+            resp_thread.start()
+
+            ok, tool_res = engine.execute_tool("nds_set_site_mode", {"site": "figma.com", "rule": "light"})
+            resp_thread.join(timeout=3.0)
+            assert ok and tool_res.get("chrome_synced") is True, f"Live command failed: {tool_res}"
+            print("[PASS] Bidirectional live Chrome command/command_result roundtrip")
+
+            c2h_w.close()
+            loop_thread.join(timeout=3.0)
+            c2h_r.close()
+            h2c_r.close()
+            h2c_w.close()
+        except Exception:
+            raise
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Native Dark Selector Chrome Native Messaging Host")
+    parser.add_argument("--self-test", action="store_true", help="Verify Native Messaging binary framing in isolation")
+    parser.add_argument("--state-dir", default=None, help="Override config/state directory")
+    # Chrome passes the caller extension origin (and on Windows a window handle) as positional args
+    args, _unknown = parser.parse_known_args()
+
+    if args.self_test:
+        sys.exit(run_self_test())
+
+    _configure_binary_stdio()
+    sdir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    engine = NdsEngine(state_dir=sdir, runtime_mode="http")
+    cfg = engine.load_server_config()
+    host = str(cfg.get("http_host", DEFAULT_HOST))
+    port = int(cfg.get("http_port", default_port()))
+
+    http_server: Optional[NdsHttpServer] = None
+    try:
+        http_server = NdsHttpServer((host, port), engine)
+        threading.Thread(target=http_server.serve_forever, daemon=True).start()
+        server_url = f"http://{host}:{port}/mcp"
+    except OSError as exc:
+        # Another Chrome profile or standalone --http server already owns the port
+        sys.stderr.write(f"[native-dark-selector] Notice: HTTP bridge port {host}:{port} unavailable ({exc}); running sync only.\n")
+        sys.stderr.flush()
+        server_url = f"http://{host}:{port}/mcp"
+
+    bridge = NativeHostBridge(engine, sys.stdin.buffer, sys.stdout.buffer, server_url=server_url)
+    try:
+        bridge.run_loop()
+    finally:
+        if http_server is not None:
+            http_server.shutdown()
+            http_server.server_close()
+
+
+if __name__ == "__main__":
+    main()

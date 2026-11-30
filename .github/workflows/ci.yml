@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: Validate Extension, MCP Server & Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: JavaScript syntax check
+        run: |
+          node --check shared.js
+          node --check background.js
+          node --check content.js
+          node --check popup.js
+
+      - name: Shared rule-resolution unit tests (Node)
+        run: |
+          node -e '
+            const assert = require("assert");
+            const NDS = require("./shared.js");
+            assert.strictEqual(NDS.normalizeHost("https://Docs.Google.com/doc/1"), "docs.google.com");
+            assert.strictEqual(NDS.normalizeHost("chrome://flags"), null);
+            assert.strictEqual(NDS.normalizeHost("file:///tmp/index.html"), "local-file");
+            assert.strictEqual(NDS.isProtectedUrl("chrome://extensions"), true);
+            assert.strictEqual(NDS.isProtectedUrl("https://chromewebstore.google.com/detail/x"), true);
+            assert.strictEqual(NDS.isProtectedUrl("https://example.com"), false);
+            const cfg = { enabled: true, mode: "blocklist", rules: { "docs.google.com": "light", "example.com": "force" } };
+            assert.strictEqual(NDS.resolveEffectiveAction(cfg, "sub.docs.google.com").action, "opt-out");
+            assert.strictEqual(NDS.resolveEffectiveAction(cfg, "www.example.com").action, "force-dark");
+            assert.strictEqual(NDS.resolveEffectiveAction(cfg, "other.org").action, "native-dark");
+            const paused = { ...cfg, enabled: false };
+            assert.strictEqual(NDS.resolveEffectiveAction(paused, "other.org").action, "smart-opt-out");
+            console.log("shared.js unit tests PASSED");
+          '
+
+      - name: Validate JSON manifests & check no private keys
+        run: |
+          python3 -c '
+          import json, pathlib, sys
+          m = json.loads(pathlib.Path("manifest.json").read_text(encoding="utf-8"))
+          assert m["manifest_version"] == 3
+          assert "storage" in m["permissions"]
+          c = json.loads(pathlib.Path("config/config.example.json").read_text(encoding="utf-8"))
+          assert c["http_host"] == "127.0.0.1"
+          pems = list(pathlib.Path(".").rglob("*.pem"))
+          assert not pems, f"Private key files found: {pems}"
+          print("JSON & key hygiene checks PASSED")
+          '
+
+      - name: Python syntax compile & isolated MCP/Native Host self-tests
+        run: |
+          python3 -m py_compile mcp/native_dark_mcp.py mcp/native_host.py
+          python3 mcp/native_dark_mcp.py --self-test
+          python3 mcp/native_host.py --self-test
+
+      - name: Shell script syntax check
+        run: |
+          bash -n scripts/build.sh scripts/install-native-host.sh
+
+      - name: Repository hygiene & secret scan
+        run: |
+          python3 -c '
+          import pathlib, re, sys
+          patterns = [
+              r"C:\\Users\\[A-Za-z0-9._-]+",
+              r"/Users/[A-Za-z0-9._-]+",
+              r"\.ts\.net\b",
+              r"BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY",
+              r"ghp_[A-Za-z0-9]{20,}",
+              r"sk-[A-Za-z0-9]{20,}",
+          ]
+          rx = re.compile("|".join(patterns), re.IGNORECASE)
+          hits = []
+          for p in pathlib.Path(".").rglob("*"):
+              if not p.is_file() or ".git" in p.parts or p.parts[:3] == (".github", "workflows", "ci.yml"):
+                  continue
+              if p.suffix.lower() in {".png", ".jpg", ".ico", ".zip", ".pyc"}:
+                  continue
+              txt = p.read_text(encoding="utf-8", errors="ignore")
+              for m in rx.finditer(txt):
+                  hits.append((str(p), m.group(0)))
+          if hits:
+              print("Hygiene/secret leaks detected:", hits)
+              sys.exit(1)
+          print("Hygiene & secret scan PASSED (0 leaks)")
+          '
