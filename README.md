@@ -254,6 +254,12 @@ See [SECURITY.md](SECURITY.md) for the complete threat model and disclosure proc
 
 ---
 
+## AI Authorship & Provenance
+
+This project — including its native platform implementations, embedded & stdio MCP/REST/OpenAPI/SSE server, CLI tooling, test suites, CI workflows, and documentation — was generated and built by **Gemini 4 Neon (Extra High / XHigh reasoning effort)** in **Google Antigravity**, under the direction, testing, and architectural review of Mischa.
+
+---
+
 ## Documentation
 
 - [mcp/README.md](mcp/README.md) — Streamable HTTP & stdio MCP setup, Native Messaging Host installer, 10 tools, 3 resources, 3 prompts, REST/SSE API, and guardrails.
