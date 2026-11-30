@@ -1,8 +1,9 @@
 # Native Dark Selector (v1.1.0)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/native-dark-selector?style=flat-square)](https://github.com/mischa-thisness/native-dark-selector/releases)
+[![CI](https://github.com/mischa-thisness/native-dark-selector/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/native-dark-selector/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Chrome MV3](https://img.shields.io/badge/Browser-Chrome%20%7C%20Brave%20%7C%20Edge%20MV3-222222?style=flat-square)](#quick-start)
+[![Platforms](https://img.shields.io/badge/Platforms-Chrome%20%7C%20Brave%20%7C%20Edge%20MV3%20%7C%20macOS%20%7C%20Win%20%7C%20Linux-222222?style=flat-square)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
 [![Zero Cloud](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Local%20Only-16A34A?style=flat-square)](#security-model)
 
@@ -97,6 +98,14 @@ python3 mcp/native_dark_mcp.py --print-config [http|stdio|claude|cursor|antigrav
 
 - **3 Live Resources (`resources/read`):** `nds://status`, `nds://rules`, `nds://config` *(secret tokens automatically redacted)*.
 - **3 Built-In Prompts (`prompts/get`):** `configure-dark-mode`, `fix-broken-site`, `audit-rules`.
+
+### What Your AI Agent Can Do (Example Prompts)
+
+- **Inspect why a site looks inverted or bright (Read):** *"Check the active Chrome tab and trace which global mode or parent-domain rule applies to `docs.google.com`."* → calls `nds_status` and `nds_get_site_mode(site="docs.google.com")`.
+- **Fix a broken web app immediately without reload (Write):** *"Keep `figma.com` and `docs.google.com` in clean `light` mode, and `force` dark mode on `news.ycombinator.com`."* → calls `nds_set_site_mode` (or `nds_bulk_rules` for batch updates), applying live over Native Messaging or reconciling automatically when Chrome reopens.
+- **Apply a 1-call preset or pause globally (Write):** *"Switch to Dark Everywhere with safe canvas/office exemptions, or pause dark mode across all tabs while I check color accuracy."* → calls `nds_preset(preset="dark_everywhere_safe")` or `nds_set_paused(paused=true)`.
+- **Audit, back up & migrate rules across profiles (Read + Write):** *"Export all my site rules as a portable JSON snapshot, find redundant subdomain overrides, and clean them up."* → calls `nds_list_rules`, `nds_export_rules`, and `nds_remove_site_rule`.
+- **Loopback-hardened browser bridge (Guardrail):** Every mutation stays on `127.0.0.1:18435` (or constant-time Bearer auth), rejects browser `Origin:` headers (`403`), honors `agent_mcp_enabled: false` (`503`), and redacts tokens in `nds://config`.
 
 ### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
 
@@ -248,8 +257,10 @@ See [SECURITY.md](SECURITY.md) for the complete threat model and disclosure proc
 ## Documentation
 
 - [mcp/README.md](mcp/README.md) — Streamable HTTP & stdio MCP setup, Native Messaging Host installer, 10 tools, 3 resources, 3 prompts, REST/SSE API, and guardrails.
-- [skills/native-dark-selector/SKILL.md](skills/native-dark-selector/SKILL.md) — Drop-in portable AI agent skill.
 - [llms.txt](llms.txt) — Concise machine-readable index for LLMs and autonomous coding agents.
 - [AGENTS.md](AGENTS.md) — Developer & coding-agent workspace orientation.
+- [skills/native-dark-selector/SKILL.md](skills/native-dark-selector/SKILL.md) — Drop-in portable AI agent skill.
+- [config/config.example.json](config/config.example.json) — Complete `~/.config/native-dark-selector/config.json` schema.
 - [SECURITY.md](SECURITY.md) — Security architecture and vulnerability disclosure policy.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Verification checklist and PR guidelines.
+- [LICENSE](LICENSE) — MIT License.
