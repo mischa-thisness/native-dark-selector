@@ -161,7 +161,8 @@ curl -N http://127.0.0.1:18435/api/v1/events
 ## Safety & Security Guardrails
 
 - **Loopback-Only by Default:** Binds `127.0.0.1:18435` (override port via `NDS_MCP_PORT` or `config.json`).
-- **Browser CSRF / DNS-Rebinding Block:** Rejects any request containing a browser `Origin:` header with `403 browser_origin_forbidden`, and sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **Browser CSRF / DNS-Rebinding Block:** Rejects any request containing a browser `Origin:` header with `403 browser_origin_forbidden` (and page-initiated `Sec-Fetch-Site` requests with `403 browser_request_forbidden`), and sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **JSON Bodies Only, Errors Close the Connection:** `POST`/`DELETE` bodies must carry `Content-Type: application/json` (`415 unsupported_media_type` otherwise). Every `4xx`/`5xx` reply is sent with `Connection: close`.
 - **Constant-Time Bearer Auth:** Set `agent_remote_token` in `~/.config/native-dark-selector/config.json` (or `NDS_MCP_TOKEN` env var) to require constant-time `Authorization: Bearer <token>` authentication.
 - **Master Kill Switch:** Set `"agent_mcp_enabled": false` in `config.json` (or `NDS_MCP_ENABLED=false`) to disable `/mcp` and `/api/v1/*` (`503 agent_mcp_disabled`).
 - **Automatic Secret Redaction:** `nds://config` and `GET /api/v1/config` always redact `agent_remote_token`.

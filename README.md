@@ -272,7 +272,7 @@ The Chrome extension works with zero configuration. When using the optional MCP 
 ## Security Model
 
 - **Zero Cloud & Zero Telemetry:** Everything runs locally inside Chrome and on `127.0.0.1`; cross-device sync uses only Chrome's built-in `chrome.storage.sync`.
-- **Browser CSRF / DNS-Rebinding Defense:** Every HTTP endpoint on `:18435` rejects any request carrying a browser `Origin:` header (`403 browser_origin_forbidden`) and returns `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **Browser CSRF / DNS-Rebinding Defense:** Every HTTP endpoint on `:18435` rejects any request carrying a browser `Origin:` header (`403 browser_origin_forbidden`) or a page-initiated `Sec-Fetch-Site` header, requires `Content-Type: application/json` on request bodies (`415`), closes the connection after every error reply, and returns `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **Constant-Time Auth & Secret Redaction:** Remote (non-loopback) requests are denied unless `agent_remote_token` is configured and verified via `hmac.compare_digest`. `nds://config` and `GET /api/v1/config` automatically mask secret tokens as `***REDACTED***`.
 - **Origin-Locked Native Messaging:** Only the configured extension origin (`chrome-extension://gahpeifhefgehkjjbnjhflncnoonkhkl/`) may launch `com.native_dark_selector.host`.
 

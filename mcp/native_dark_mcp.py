@@ -1718,6 +1718,7 @@ class NdsHttpServer(http.server.ThreadingHTTPServer):
 
 class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    _body_pending = False
 
     def log_message(self, format: str, *args: Any) -> None:
         # Never write HTTP access logs to stdout (protects Native Messaging / stdio)
@@ -1727,6 +1728,20 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
     def engine(self) -> NdsEngine:
         return self.server.engine  # type: ignore[attr-defined]
 
+    def _declares_body(self) -> bool:
+        if self.headers.get("Transfer-Encoding") is not None:
+            return True
+        return (self.headers.get("Content-Length") or "0").strip() not in ("", "0")
+
+    def _send_connection_header(self, status: int) -> None:
+        # Every error reply ends the keep-alive connection. A rejected request's body is
+        # never read, so leaving the socket open would let those unread bytes be parsed
+        # as a second request that skips the checks the first one failed.
+        if status >= 400:
+            self.close_connection = True
+        if self.close_connection:
+            self.send_header("Connection", "close")
+
     def _send_json(
         self,
         status: int,
@@ -1735,6 +1750,7 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
     ) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
+        self._send_connection_header(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -1748,6 +1764,7 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _send_empty(self, status: int, extra_headers: Optional[Dict[str, str]] = None) -> None:
         self.send_response(status)
+        self._send_connection_header(status)
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1765,6 +1782,21 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
                     "ok": False,
                     "error": "browser_origin_forbidden",
                     "message": "Browser Origin headers are rejected to prevent CSRF and DNS rebinding.",
+                },
+            )
+            return False
+
+        # Browsers attach Sec-Fetch-Site to requests they make for a page. Only "none"
+        # (the user typed the URL) is accepted. Sec-Fetch-Mode alone is not a browser
+        # signal: Node's built-in fetch sends it too.
+        fetch_site = self.headers.get("Sec-Fetch-Site")
+        if fetch_site is not None and fetch_site.strip().lower() != "none":
+            self._send_json(
+                403,
+                {
+                    "ok": False,
+                    "error": "browser_request_forbidden",
+                    "message": "Requests initiated by a web page (Sec-Fetch-Site) are rejected.",
                 },
             )
             return False
@@ -1814,7 +1846,20 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
             return False, None
         if length == 0:
             return True, {}
+        # A JSON content type cannot be sent cross-site by a form or a no-cors fetch.
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._send_json(
+                415,
+                {
+                    "ok": False,
+                    "error": "unsupported_media_type",
+                    "message": "Request bodies must be sent with Content-Type: application/json.",
+                },
+            )
+            return False, None
         data = self.rfile.read(length)
+        self._body_pending = False
         try:
             return True, json.loads(data.decode("utf-8"))
         except Exception:
@@ -1853,6 +1898,34 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
             self.engine.unregister_sse_client(q)
 
     def _dispatch(self) -> None:
+        # A declared body that no route reads must not stay on a kept-alive socket.
+        self._body_pending = self._declares_body()
+        if self._body_pending and self.command in ("GET", "HEAD"):
+            self.close_connection = True
+        try:
+            self._route()
+        finally:
+            if self._body_pending:
+                self._discard_unread_body()
+
+    def _discard_unread_body(self) -> None:
+        # The reply is already sent. Close the connection, and first swallow the
+        # declared body (bounded, short timeout) so the close is a clean FIN rather
+        # than a reset that could destroy the reply before the client reads it.
+        self.close_connection = True
+        self._body_pending = False
+        try:
+            remaining = min(int((self.headers.get("Content-Length") or "0").strip()), MAX_BODY_BYTES)
+            self.connection.settimeout(0.5)
+            while remaining > 0:
+                chunk = self.rfile.read1(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except Exception:
+            pass
+
+    def _route(self) -> None:
         if not self._check_security():
             return
 
@@ -1891,6 +1964,8 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
         if route == "/mcp":
             extra = {"Mcp-Session-Id": self.engine._session_id}
             if self.command == "DELETE":
+                if self._body_pending:
+                    self.close_connection = True
                 self._send_empty(204, extra_headers=extra)
                 return
             if self.command in ("GET", "HEAD"):
@@ -2127,6 +2202,34 @@ def _http_call(
         return e.code, dict(e.headers.items()), e.read().decode("utf-8", errors="replace")
 
 
+def _raw_http_exchange(port: int, request: bytes, timeout: float = 3.0) -> Tuple[bytes, bool]:
+    """Send raw bytes and read until the server closes. Returns (reply, closed_by_server)."""
+    chunks: List[bytes] = []
+    closed = False
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.sendall(request)
+        try:
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    closed = True
+                    break
+                chunks.append(chunk)
+        except (socket.timeout, TimeoutError):
+            pass
+        except OSError:
+            closed = True
+    return b"".join(chunks), closed
+
+
+def _raw_post(port: int, path: str, body: bytes, extra_headers: str = "") -> bytes:
+    head = (
+        f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra_headers}"
+        f"Content-Length: {len(body)}\r\n\r\n"
+    )
+    return head.encode("ascii") + body
+
+
 def run_self_test() -> int:
     failures: List[str] = []
 
@@ -2163,6 +2266,46 @@ def run_self_test() -> int:
                 # 2. Browser Origin CSRF rejection (403)
                 st, _, body = _http_call(base, "GET", "/api/v1/status", headers={"Origin": "https://evil.example"})
                 check("Reject browser Origin header (403)", st == 403 and json.loads(body).get("error") == "browser_origin_forbidden")
+
+                st, _, body = _http_call(base, "GET", "/api/v1/status", headers={"Sec-Fetch-Site": "cross-site"})
+                check("Reject page-initiated Sec-Fetch-Site (403)", st == 403 and json.loads(body).get("error") == "browser_request_forbidden")
+                st, _, _ = _http_call(base, "GET", "/api/v1/status", headers={"Sec-Fetch-Site": "none", "Sec-Fetch-Mode": "navigate"})
+                check("Allow Sec-Fetch-Site: none (typed URL)", st == 200)
+
+                # 2b. A rejected request must close the connection, so its unread body
+                #     can never be parsed as a second, unchecked request.
+                inner_body = b'{"site":"smuggled.example","rule":"force"}'
+                inner = _raw_post(port, "/api/v1/site", inner_body, "Content-Type: application/json\r\n")
+                smuggle_cases = (
+                    ("Origin 403", "POST", "/api/v1/site", "Origin: https://evil.example\r\nContent-Type: text/plain\r\n"),
+                    ("unknown route 404", "POST", "/nope", "Content-Type: text/plain\r\n"),
+                    ("method 405", "POST", "/openapi.json", "Content-Type: text/plain\r\n"),
+                    ("content type 415", "POST", "/api/v1/site", "Content-Type: text/plain\r\n"),
+                    ("GET with body", "GET", "/api/v1/status", "Content-Type: text/plain\r\n"),
+                    ("DELETE /mcp with body", "DELETE", "/mcp", "Content-Type: text/plain\r\n"),
+                )
+                for label, method, path, extra in smuggle_cases:
+                    outer = _raw_post(port, path, inner, extra)
+                    if method != "POST":
+                        outer = outer.replace(b"POST", method.encode("ascii"), 1)
+                    reply, closed = _raw_http_exchange(port, outer)
+                    check(
+                        f"Connection closed after {label}; body not run as a request",
+                        closed and reply.count(b"HTTP/1.1 ") == 1 and b"connection: close" in reply.lower(),
+                        detail=repr(reply[:120]),
+                    )
+                check(
+                    "Smuggled inner request left no rule behind",
+                    "smuggled.example" not in engine.load_state().get("rules", {}),
+                )
+
+                st, _, body = _http_call(
+                    base, "POST", "/api/v1/site", {"site": "ctype.example", "rule": "force"}, headers={"Content-Type": "text/plain"}
+                )
+                check(
+                    "Reject non-JSON Content-Type on a body (415)",
+                    st == 415 and "ctype.example" not in engine.load_state().get("rules", {}),
+                )
 
                 # 3. MCP initialize, notifications/initialized, ping
                 st, hdrs, body = _http_call(
@@ -2320,6 +2463,9 @@ def run_self_test() -> int:
                 st, _, _ = _http_call(base, "GET", "/api/v1/status")
                 check("Bearer auth blocks missing token (401)", st == 401)
 
+                reply, closed = _raw_http_exchange(port, _raw_post(port, "/api/v1/site", inner, "Content-Type: text/plain\r\n"))
+                check("Connection closed after 401", closed and reply.count(b"HTTP/1.1 ") == 1 and reply.startswith(b"HTTP/1.1 401"))
+
                 st, _, _ = _http_call(base, "GET", "/api/v1/status", headers={"Authorization": "Bearer wrong-token"})
                 check("Bearer auth blocks wrong token (401)", st == 401)
 
@@ -2346,6 +2492,9 @@ def run_self_test() -> int:
                 engine.save_server_config({"agent_mcp_enabled": False, "agent_remote_token": "", "require_token_on_loopback": False})
                 st, _, body = _http_call(base, "GET", "/api/v1/status")
                 check("Kill switch blocks /api/v1/status (503)", st == 503 and json.loads(body).get("error") == "agent_mcp_disabled")
+
+                reply, closed = _raw_http_exchange(port, _raw_post(port, "/api/v1/site", inner, "Content-Type: text/plain\r\n"))
+                check("Connection closed after 503", closed and reply.count(b"HTTP/1.1 ") == 1 and reply.startswith(b"HTTP/1.1 503"))
 
                 st, _, body = _http_call(base, "GET", "/.well-known/agent.json")
                 check("Discovery manifest still reports agent_mcp_enabled=false", st == 200 and json.loads(body).get("agent_mcp_enabled") is False)
