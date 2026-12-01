@@ -109,7 +109,7 @@ python3 mcp/native_dark_mcp.py --print-config [http|stdio|claude|cursor|antigrav
 | `nds_set_global_mode` | No | Switch between `blocklist` ("Dark Everywhere") and `allowlist` ("Selected Only") |
 | `nds_set_paused` | No | Pause, resume, or toggle global dark mode across all tabs without losing rules |
 | `nds_bulk_rules` | No | Batch upsert/remove rules or import an exported JSON snapshot (`merge` vs `replace`) |
-| `nds_export_rules` | Yes | Export portable JSON backup compatible with the Chrome popup **Import** button |
+| `nds_export_rules` | Yes | Export portable JSON backup compatible with the Chrome popup **Import** button (with or without `include_metadata`) |
 | `nds_preset` | No | 1-call macros: `dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults` |
 
 - **3 Live Resources (`resources/read`):** `nds://status`, `nds://rules`, `nds://config` *(secret tokens automatically redacted)*.

@@ -77,6 +77,24 @@
     return cfg;
   }
 
+  function isPlainObject(value) {
+    return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  }
+
+  /**
+   * Finds the { enabled, mode, rules } object inside parsed backup JSON.
+   * Accepts the popup Export / nds_export_rules shape (rules at the top level) and the
+   * nds_export_rules(include_metadata=true) wrapper ({ ..., config: { enabled, mode, rules } }).
+   * Returns null when there is no rules object, so an unrelated file can never be
+   * imported as an empty rule set. Mirrors unwrap_rules_snapshot in mcp/native_dark_mcp.py.
+   */
+  function extractImportConfig(parsed) {
+    if (!isPlainObject(parsed)) return null;
+    if (isPlainObject(parsed.rules)) return parsed;
+    if (isPlainObject(parsed.config) && isPlainObject(parsed.config.rules)) return parsed.config;
+    return null;
+  }
+
   function findMatchingRule(hostname, rules) {
     if (!hostname || !rules) return { rule: null, matchedHost: null };
     const host = hostname.toLowerCase();
@@ -191,6 +209,7 @@
     normalizeHost,
     isProtectedUrl,
     sanitizeConfig,
+    extractImportConfig,
     findMatchingRule,
     resolveEffectiveAction,
     computeToggledRule

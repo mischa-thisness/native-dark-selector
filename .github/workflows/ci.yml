@@ -48,6 +48,13 @@ jobs:
             assert.strictEqual(NDS.resolveEffectiveAction(cfg, "other.org").action, "native-dark");
             const paused = { ...cfg, enabled: false };
             assert.strictEqual(NDS.resolveEffectiveAction(paused, "other.org").action, "smart-opt-out");
+            const wrapped = { ok: true, schema_version: 1, config: cfg };
+            assert.strictEqual(NDS.extractImportConfig(cfg), cfg);
+            assert.strictEqual(NDS.extractImportConfig(wrapped), cfg);
+            assert.strictEqual(Object.keys(NDS.sanitizeConfig(NDS.extractImportConfig(wrapped)).rules).length, 2);
+            for (const bad of [null, [], {}, "x", 1, { rules: [] }, { rules: null }, { config: {} }, { config: { rules: "x" } }, { ok: true, schema_version: 1 }]) {
+              assert.strictEqual(NDS.extractImportConfig(bad), null);
+            }
             console.log("shared.js unit tests PASSED");
           '
 

@@ -40,8 +40,10 @@
   }
 
   async function saveState(next) {
-    config = NDS.sanitizeConfig(next);
-    await chrome.storage.sync.set({ [NDS.STORAGE_KEY]: config });
+    const sanitized = NDS.sanitizeConfig(next);
+    // Adopt the new config only once the write succeeded, so the popup never shows unsaved state.
+    await chrome.storage.sync.set({ [NDS.STORAGE_KEY]: sanitized });
+    config = sanitized;
     render();
   }
 
@@ -208,10 +210,39 @@
     const file = importFile.files && importFile.files[0];
     if (!file) return;
     try {
-      const parsed = JSON.parse(await file.text());
-      await saveState(parsed);
-    } catch (_) {
-      siteNote.textContent = "Invalid JSON file.";
+      let parsed;
+      try {
+        parsed = JSON.parse(await file.text());
+      } catch (_) {
+        siteNote.textContent = "Invalid JSON file.";
+        return;
+      }
+      const source = NDS.extractImportConfig(parsed);
+      if (!source) {
+        siteNote.textContent = "Not a Native Dark Selector backup (no rules object). Nothing was changed.";
+        return;
+      }
+      const incoming = NDS.sanitizeConfig(source);
+      const currentCount = Object.keys(config.rules).length;
+      const incomingCount = Object.keys(incoming.rules).length;
+      const skipped = Object.keys(source.rules).length - incomingCount;
+      const plural = (n) => `${n} rule${n === 1 ? "" : "s"}`;
+      let question = `Replace ${plural(currentCount)} with ${plural(incomingCount)} from "${file.name}"?`;
+      if (skipped > 0) {
+        question += `\n\n${skipped} invalid or duplicate ${skipped === 1 ? "entry" : "entries"} in the file will be skipped.`;
+      }
+      question += "\n\nThis also replaces the global mode and pause state, and cannot be undone.";
+      if (!window.confirm(question)) {
+        siteNote.textContent = "Import cancelled. Nothing was changed.";
+        return;
+      }
+      try {
+        await saveState(incoming);
+      } catch (_) {
+        siteNote.textContent = "Import failed: the rules could not be saved. Nothing was changed.";
+        return;
+      }
+      siteNote.textContent = `Imported ${plural(incomingCount)}.`;
     } finally {
       importFile.value = "";
     }
