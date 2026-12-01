@@ -18,7 +18,7 @@ Use this skill whenever the user wants to inspect, customize, troubleshoot, or b
 
 ## High-Signal Tool Selection
 
-- **Read current state & active tab:** `nds_status`
+- **Read current state & active tab hostname:** `nds_status` (returns the focused tab's hostname and effective rule only, never its URL or title)
 - **Check how a URL/domain resolves (including parent/www inheritance):** `nds_get_site_mode(site="...")`
 - **Fix a site with broken/inverted colors or canvas:** `nds_set_site_mode(site="...", rule="light")`
 - **Force dark mode on a bright site that blocks Auto Dark Mode:** `nds_set_site_mode(site="...", rule="force")`

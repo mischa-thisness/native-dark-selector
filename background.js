@@ -31,19 +31,20 @@ async function saveConfig(cfg, opts) {
   return clean;
 }
 
+/* Active-tab snapshot for the optional native bridge.
+ * Privacy: only the normalized hostname and the rule state derived from the user's own
+ * config leave the browser. The tab's URL (path, query, fragment), title and id are never
+ * sent, and an incognito tab yields no snapshot at all. */
 async function getActiveTabSnapshot(cfg) {
   try {
     const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     const tab = tabs && tabs[0];
-    if (!tab) return null;
+    if (!tab || tab.incognito) return null;
     const url = tab.url || "";
     const isProtected = NDS.isProtectedUrl(url);
     const host = isProtected ? null : NDS.normalizeHost(url);
     const resolved = host ? NDS.resolveEffectiveAction(cfg, host) : null;
     return {
-      id: typeof tab.id === "number" ? tab.id : null,
-      url,
-      title: tab.title || "",
       hostname: host,
       protected: isProtected,
       exact_rule: host && cfg.rules[host] ? cfg.rules[host] : "auto",

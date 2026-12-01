@@ -95,7 +95,7 @@ Supports MCP JSON-RPC 2.0 protocol versions `2024-11-05` through `2026-01-26`, t
 
 | Tool | Read-Only | Destructive | What It Controls |
 |---|---|---|---|
-| `nds_status` | Yes | No | Global mode (`blocklist`/`allowlist`), paused state, rule counts, Chrome bridge status, active tab, safety flags |
+| `nds_status` | Yes | No | Global mode (`blocklist`/`allowlist`), paused state, rule counts, Chrome bridge status, active tab hostname (never URL or title; nothing for incognito), safety flags |
 | `nds_list_rules` | Yes | No | List and filter all per-site overrides (`light`/`dark`/`force`) with resolved effective actions |
 | `nds_get_site_mode` | Yes | No | Resolve effective mode for any URL or hostname (exact, `www.` alias, parent domain walk, protected URL checks) |
 | `nds_set_site_mode` | No | No | Set a domain/URL to `auto`, `dark`, `force`, or `light` (optional `reload_tabs: true`) |

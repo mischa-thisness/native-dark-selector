@@ -101,7 +101,7 @@ python3 mcp/native_dark_mcp.py --print-config [http|stdio|claude|cursor|antigrav
 
 | Tool | Read-Only | Controls |
 |---|---|---|
-| `nds_status` | Yes | Global mode, paused state, rule counts, Chrome bridge status, live active tab, safety flags |
+| `nds_status` | Yes | Global mode, paused state, rule counts, Chrome bridge status, active tab hostname (never URL or title), safety flags |
 | `nds_list_rules` | Yes | List and filter per-site rules (`light`/`dark`/`force`) with resolved effective actions |
 | `nds_get_site_mode` | Yes | Resolve effective mode for any URL/hostname (exact, `www.` alias, parent walk, protected check) |
 | `nds_set_site_mode` | No | Set any domain/URL to `auto`, `dark`, `force`, or `light` (optional `reload_tabs`) |

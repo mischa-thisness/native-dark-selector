@@ -76,6 +76,13 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
     rm -f "$LAUNCHER_SH"
     echo "Removed launcher: $LAUNCHER_SH"
   fi
+  # state.json mirrors the rule set (older versions also recorded the active tab's URL and title).
+  # config.json is kept: it holds the user's bridge settings.
+  STATE_FILE="${NDS_STATE_DIR:-$CONFIG_DIR}/state.json"
+  if [[ -f "$STATE_FILE" ]]; then
+    rm -f "$STATE_FILE"
+    echo "Removed bridge state: $STATE_FILE"
+  fi
   echo "Native Dark Selector native messaging host uninstalled."
   exit 0
 fi

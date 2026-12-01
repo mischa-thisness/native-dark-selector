@@ -44,6 +44,14 @@ if ($Uninstall) {
       Write-Host "Removed file: $f"
     }
   }
+  # state.json mirrors the rule set (older versions also recorded the active tab's URL and title).
+  # config.json is kept: it holds the user's bridge settings.
+  $StateDir = if ($env:NDS_STATE_DIR) { $env:NDS_STATE_DIR } else { $ConfigDir }
+  $StateFile = Join-Path $StateDir 'state.json'
+  if (Test-Path -LiteralPath $StateFile) {
+    Remove-Item -LiteralPath $StateFile -Force
+    Write-Host "Removed bridge state: $StateFile"
+  }
   Write-Host "Native Dark Selector native messaging host uninstalled."
   exit 0
 }

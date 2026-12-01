@@ -161,6 +161,8 @@ class NativeHostBridge:
         chrome_cfg = sanitize_extension_config(msg.get("config"))
         active_tab = msg.get("activeTab")
         ext_ver = msg.get("extensionVersion")
+        # Hostname-only snapshot, kept in memory (null for incognito or no focused tab).
+        self.engine.set_active_tab(active_tab)
 
         local_st = self.engine.load_state()
         local_updated = local_st.get("updated_at")
@@ -257,6 +259,7 @@ class NativeHostBridge:
                 self.handle_incoming(msg)
         finally:
             self._connected = False
+            self.engine.set_active_tab(None)
             with self._pending_lock:
                 for ev, holder in self._pending.values():
                     holder["ok"] = False
@@ -274,7 +277,14 @@ def run_self_test() -> int:
             "type": "hello",
             "extensionVersion": "1.1.0",
             "config": {"enabled": True, "mode": "blocklist", "rules": {"docs.google.com": "light"}},
-            "activeTab": {"hostname": "docs.google.com", "protected": False, "effective_action": "opt-out"},
+            "activeTab": {
+                "hostname": "docs.google.com",
+                "protected": False,
+                "effective_action": "opt-out",
+                # An older extension build still sends these; the host must drop them.
+                "url": "https://docs.google.com/document/d/1?token=SECRET-QUERY",
+                "title": "SECRET-TITLE",
+            },
         }
         raw_hello = json.dumps(hello).encode("utf-8")
         in_buf = io.BytesIO(struct.pack("<I", len(raw_hello)) + raw_hello)
@@ -289,6 +299,11 @@ def run_self_test() -> int:
         assert ack is not None and ack.get("type") == "hello_ack", f"Bad hello_ack: {ack}"
         assert st["rules"].get("docs.google.com") == "light", f"State did not sync: {st}"
         print("[PASS] Native Messaging 4-byte framing + hello/hello_ack + state sync")
+
+        disk_text = engine.state_path.read_text(encoding="utf-8")
+        assert "SECRET" not in disk_text and "active_tab" not in disk_text, f"Active tab reached state.json: {disk_text}"
+        assert engine.get_active_tab() is None, "Active tab must be cleared when Chrome disconnects"
+        print("[PASS] Active tab snapshot stays out of state.json and is cleared on disconnect")
 
         # 2. Verify bidirectional live command dispatch -> Chrome command_result roundtrip using OS pipes
         c2h_r_fd, c2h_w_fd = os.pipe()
@@ -307,6 +322,9 @@ def run_self_test() -> int:
             write_native_message(c2h_w, fake_chrome_lock, hello)
             ack2 = read_native_message(h2c_r)
             assert ack2 and ack2.get("type") == "hello_ack"
+            live_tab = engine.build_status_payload()["active_tab"]
+            assert live_tab and live_tab.get("hostname") == "docs.google.com", f"Bad live active tab: {live_tab}"
+            assert "url" not in live_tab and "title" not in live_tab, f"Page data leaked: {live_tab}"
 
             # Simulate Chrome responding to outbound command in a background thread
             def fake_chrome_responder() -> None:

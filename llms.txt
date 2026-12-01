@@ -11,7 +11,7 @@
 - **Agent Discovery Manifest:** `http://127.0.0.1:18435/.well-known/agent.json`
 
 ## MCP Tools (10)
-- `nds_status` (read-only): Global mode (`blocklist`/`allowlist`), paused state, rule counts, Chrome bridge status, active tab, and safety flags
+- `nds_status` (read-only): Global mode (`blocklist`/`allowlist`), paused state, rule counts, Chrome bridge status, active tab hostname (never the URL or title), and safety flags
 - `nds_list_rules` (read-only): List/filter all per-site rules (`light`/`dark`/`force`) with effective action resolution
 - `nds_get_site_mode` (read-only): Resolve effective mode for any URL or hostname (exact, `www.` alias, parent inheritance, protected Chrome pages)
 - `nds_set_site_mode`: Set any domain/URL to `auto`, `dark`, `force`, or `light` (syncs live to Chrome with optional tab reload)
