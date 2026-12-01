@@ -2090,6 +2090,10 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
+        # send_header("Connection", "keep-alive") re-enables request reuse, but a stream
+        # without a length can never be followed by another request. Without this the
+        # handler waits for one after the client has gone and fails with a traceback.
+        self.close_connection = True
 
         q = self.engine.register_sse_client()
         stop_event: threading.Event = self.server.stop_event  # type: ignore[attr-defined]
