@@ -16,6 +16,10 @@ let bridgeServerUrl = DEFAULT_BRIDGE_URL;
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 let suppressNextStorageSync = false;
+// Active-tab pushes are debounced and skipped when the host already has the same snapshot.
+const ACTIVE_TAB_PUSH_DELAY_MS = 250;
+let activeTabPushTimer = null;
+let lastActiveTabKey = null; // JSON of the last snapshot posted on the current port
 
 async function loadConfig() {
   const res = await chrome.storage.sync.get(NDS.STORAGE_KEY);
@@ -217,6 +221,10 @@ function postToNative(payload) {
   if (!nativePort) return false;
   try {
     nativePort.postMessage(payload);
+    const carrier = payload && payload.type === "command_result" ? payload.result : payload;
+    if (carrier && Object.prototype.hasOwnProperty.call(carrier, "activeTab")) {
+      lastActiveTabKey = JSON.stringify(carrier.activeTab);
+    }
     return true;
   } catch (_) {
     return false;
@@ -236,14 +244,24 @@ async function pushStateSync(cfg, reason) {
   });
 }
 
-async function pushActiveTabUpdate(cfg) {
+/* Tab switches and SPA route changes (pushState) fire in bursts. Send at most one
+ * active_tab_update per quiet period, and none when hostname and rule state are unchanged. */
+function pushActiveTabUpdate() {
   if (!nativePort || bridgeStatus !== "connected") return;
-  const activeTab = await getActiveTabSnapshot(cfg);
-  postToNative({
-    type: "active_tab_update",
-    activeTab,
-    updatedAt: new Date().toISOString()
-  });
+  if (activeTabPushTimer) clearTimeout(activeTabPushTimer);
+  activeTabPushTimer = setTimeout(async () => {
+    activeTabPushTimer = null;
+    if (!nativePort || bridgeStatus !== "connected") return;
+    try {
+      const activeTab = await getActiveTabSnapshot(await loadConfig());
+      if (JSON.stringify(activeTab) === lastActiveTabKey) return;
+      postToNative({
+        type: "active_tab_update",
+        activeTab,
+        updatedAt: new Date().toISOString()
+      });
+    } catch (_) {}
+  }, ACTIVE_TAB_PUSH_DELAY_MS);
 }
 
 async function executeNativeCommand(command, payload) {
@@ -444,6 +462,7 @@ function connectNativeBridge(forceRetry) {
     nativePort = port;
     bridgeStatus = "connected";
     reconnectAttempt = 0;
+    lastActiveTabKey = null;
 
     port.onMessage.addListener(async (msg) => {
       if (!msg || typeof msg !== "object") return;
@@ -483,6 +502,7 @@ function connectNativeBridge(forceRetry) {
       const errMsg = err && err.message ? String(err.message).toLowerCase() : "";
       if (nativePort === port) {
         nativePort = null;
+        lastActiveTabKey = null;
       }
       if (
         errMsg.includes("not found") ||
@@ -549,7 +569,7 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
   try {
     const [tab, cfg] = await Promise.all([chrome.tabs.get(tabId), loadConfig()]);
     await updateTabBadge(tab, cfg);
-    await pushActiveTabUpdate(cfg);
+    pushActiveTabUpdate();
   } catch (_) {}
 });
 
@@ -558,7 +578,7 @@ chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
     const cfg = await loadConfig();
     await updateTabBadge(tab, cfg);
     if (tab && tab.active && changeInfo.url) {
-      await pushActiveTabUpdate(cfg);
+      pushActiveTabUpdate();
     }
   }
 });

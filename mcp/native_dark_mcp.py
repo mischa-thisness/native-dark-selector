@@ -869,7 +869,9 @@ class NdsEngine:
             return copy.deepcopy(self._active_tab)
 
     def update_active_tab(self, active_tab: Any) -> None:
-        self.set_active_tab(active_tab)
+        # No disk I/O: state.json is not touched, and an unchanged snapshot emits no event.
+        if not self.set_active_tab(active_tab):
+            return
         self.broadcast_sse("active_tab_changed", {"active_tab": self.get_active_tab(), "ts_utc": utc_now_iso()})
 
     # -- SSE Event Bus --
@@ -2905,6 +2907,13 @@ def run_self_test() -> int:
                         "active_tab_update performs no state.json write",
                         engine.state_path.read_text(encoding="utf-8") == disk_text and bool(state_before),
                     )
+                    sse_q = engine.register_sse_client()
+                    try:
+                        for _ in range(3):
+                            engine.update_active_tab({"hostname": "example.org", "effective_action": "native-dark"})
+                        check("Unchanged active tab emits a single SSE event", sse_q.qsize() == 1, f"events={sse_q.qsize()}")
+                    finally:
+                        engine.unregister_sse_client(sse_q)
                     engine.update_active_tab(None)
                     check("Null snapshot (incognito/no tab) clears the active tab", engine.build_status_payload()["active_tab"] is None)
                     check(
