@@ -48,7 +48,10 @@ from native_dark_mcp import (  # noqa: E402
     utc_now_iso,
 )
 
-MAX_NATIVE_MSG_BYTES = 1024 * 1024  # Chrome native messaging host -> ext limit (1 MiB)
+# Chrome caps host -> extension messages at 1 MiB. The same cap is applied to inbound
+# frames (Chrome allows far larger ones): a bigger frame is read, discarded and skipped.
+MAX_NATIVE_MSG_BYTES = 1024 * 1024
+_DISCARD_CHUNK_BYTES = 64 * 1024
 
 
 def _configure_binary_stdio() -> None:
@@ -74,18 +77,65 @@ def read_exact(stream: BinaryIO, n: int) -> bytes:
     return b"".join(chunks)
 
 
-def read_native_message(stream: BinaryIO) -> Optional[Dict[str, Any]]:
+def _log_stderr(message: str) -> None:
+    # stdout carries the framed protocol; diagnostics may only go to stderr.
+    try:
+        sys.stderr.write(f"[native-dark-selector] {message}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _discard_exact(stream: BinaryIO, n: int) -> bool:
+    """Consume n bytes without keeping them. False when the stream ends first."""
+    remaining = n
+    while remaining > 0:
+        chunk = stream.read(min(remaining, _DISCARD_CHUNK_BYTES))
+        if not chunk:
+            return False
+        remaining -= len(chunk)
+    return True
+
+
+def read_native_frame(stream: BinaryIO) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Read one length-prefixed frame.
+
+    Returns ("ok", message), ("skip", None) for a frame that was fully consumed but is
+    unusable (empty, oversized, not UTF-8 JSON, not an object), or ("eof", None) when the
+    stream ended. A bad frame never desynchronizes the stream or ends the host.
+    """
     raw_len = read_exact(stream, 4)
     if len(raw_len) < 4:
-        return None
+        return "eof", None
     (msg_len,) = struct.unpack("<I", raw_len)
-    if msg_len == 0 or msg_len > MAX_NATIVE_MSG_BYTES:
-        return None
+    if msg_len == 0:
+        return "skip", None
+    if msg_len > MAX_NATIVE_MSG_BYTES:
+        if not _discard_exact(stream, msg_len):
+            return "eof", None
+        _log_stderr(f"Skipped oversized native message ({msg_len} bytes > {MAX_NATIVE_MSG_BYTES}).")
+        return "skip", None
     raw_body = read_exact(stream, msg_len)
     if len(raw_body) < msg_len:
-        return None
-    parsed = json.loads(raw_body.decode("utf-8"))
-    return parsed if isinstance(parsed, dict) else None
+        return "eof", None
+    try:
+        parsed = json.loads(raw_body.decode("utf-8"))
+    except (ValueError, RecursionError):  # includes JSONDecodeError and UnicodeDecodeError
+        _log_stderr(f"Skipped malformed native message ({msg_len} bytes).")
+        return "skip", None
+    if not isinstance(parsed, dict):
+        return "skip", None
+    return "ok", parsed
+
+
+def read_native_message(stream: BinaryIO) -> Optional[Dict[str, Any]]:
+    """Return the next usable message, skipping bad frames; None only at end of stream."""
+    while True:
+        status, msg = read_native_frame(stream)
+        if status == "eof":
+            return None
+        if status == "ok":
+            return msg
 
 
 def write_native_message(stream: BinaryIO, write_lock: threading.Lock, obj: Dict[str, Any]) -> bool:
@@ -304,6 +354,41 @@ def run_self_test() -> int:
         assert "SECRET" not in disk_text and "active_tab" not in disk_text, f"Active tab reached state.json: {disk_text}"
         assert engine.get_active_tab() is None, "Active tab must be cleared when Chrome disconnects"
         print("[PASS] Active tab snapshot stays out of state.json and is cleared on disconnect")
+
+        # 1b. Oversized and malformed frames are skipped, not fatal
+        def frame(body: bytes) -> bytes:
+            return struct.pack("<I", len(body)) + body
+
+        bad_frames = (
+            frame(b"")
+            + frame(b"x" * (MAX_NATIVE_MSG_BYTES + 1))
+            + frame(b"{not json")
+            + frame(b"\xff\xfe\xfd")
+            + frame(b"[1, 2, 3]")
+            + frame(b"[" * 200000)
+        )
+        ping = json.dumps({"type": "ping"}).encode("utf-8")
+        probe = io.BytesIO(bad_frames + frame(ping))
+        saved_stderr, sys.stderr = sys.stderr, io.StringIO()
+        try:
+            assert read_native_message(probe) == {"type": "ping"}, "Bad frames were not skipped"
+            assert read_native_message(probe) is None, "Expected EOF after the last frame"
+            truncated = io.BytesIO(struct.pack("<I", MAX_NATIVE_MSG_BYTES + 5) + b"abc")
+            assert read_native_message(truncated) is None, "Truncated oversized frame must end the stream"
+
+            skip_out = io.BytesIO()
+            skip_bridge = NativeHostBridge(
+                engine, io.BytesIO(bad_frames + frame(raw_hello)), skip_out, server_url="http://127.0.0.1:18435/mcp"
+            )
+            skip_bridge.run_loop()
+            skipped_log = sys.stderr.getvalue()
+        finally:
+            sys.stderr = saved_stderr
+        skip_out.seek(0)
+        skip_ack = read_native_message(skip_out)
+        assert skip_ack is not None and skip_ack.get("type") == "hello_ack", f"Host died on bad frames: {skip_ack}"
+        assert "oversized" in skipped_log and "malformed" in skipped_log, f"Skips were not logged: {skipped_log!r}"
+        print("[PASS] Oversized and malformed frames are skipped; the host keeps running")
 
         # 2. Verify bidirectional live command dispatch -> Chrome command_result roundtrip using OS pipes
         c2h_r_fd, c2h_w_fd = os.pipe()
