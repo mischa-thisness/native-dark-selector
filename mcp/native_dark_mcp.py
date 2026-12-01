@@ -380,6 +380,19 @@ def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
+def unwrap_rules_snapshot(snapshot: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the { enabled, mode, rules } object of a rules backup.
+
+    nds_export_rules(include_metadata=true) nests it under "config"; the plain export and
+    the popup Export file carry it at the top level. Mirrors NDS.extractImportConfig in shared.js.
+    """
+    if not isinstance(snapshot.get("rules"), dict):
+        inner = snapshot.get("config")
+        if isinstance(inner, dict) and isinstance(inner.get("rules"), dict):
+            return inner
+    return snapshot
+
+
 # ---------------------------------------------------------------------------
 # MCP Tool, Resource & Prompt Specifications
 # ---------------------------------------------------------------------------
@@ -546,12 +559,12 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool_spec(
         "nds_bulk_rules",
         "Batch Upsert, Remove, or Import Site Rules",
-        "Apply multiple rule changes in one atomic operation or import an exported rules JSON snapshot using 'merge' (default) or 'replace' strategy.",
+        "Apply multiple rule changes in one atomic operation or import an exported rules JSON snapshot using 'merge' (default) or 'replace' strategy. 'replace' discards every existing rule that is not in the supplied snapshot or rules object.",
         {
             "strategy": {
                 "type": "string",
                 "enum": ["merge", "replace"],
-                "description": "Merge into existing rules (default) or replace the entire rule map.",
+                "description": "Merge into existing rules (default) or replace the entire rule map. 'replace' requires a snapshot or rules object.",
             },
             "rules": {
                 "type": "object",
@@ -565,7 +578,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             },
             "snapshot": {
                 "type": "object",
-                "description": "Optional full JSON backup object ({ enabled, mode, rules }) compatible with the extension popup Export/Import format.",
+                "description": "Optional full JSON backup object ({ enabled, mode, rules }) compatible with the extension popup Export/Import format. The nds_export_rules(include_metadata=true) wrapper ({ config: { enabled, mode, rules } }) is accepted too. With strategy 'replace' a snapshot without a rules object is rejected.",
             },
             "reload_tabs": {
                 "type": "boolean",
@@ -573,7 +586,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             },
         },
         read_only=False,
-        destructive=False,
+        destructive=True,
         idempotent=False,
     ),
     _tool_spec(
@@ -1272,14 +1285,27 @@ class NdsEngine:
             invalid_entries: List[Dict[str, Any]] = []
 
             snapshot = params.get("snapshot")
+            if snapshot is None and params.get("rules") is None and strategy == "replace":
+                # Nothing to replace with: refuse instead of silently clearing every rule.
+                return False, {
+                    "ok": False,
+                    "error": "missing_rules",
+                    "message": "strategy 'replace' needs a 'snapshot' or a 'rules' object; pass rules={} to clear all rules on purpose.",
+                }
             if snapshot is not None:
                 if not isinstance(snapshot, dict):
-                    return False, {"ok": False, "error": "invalid_snapshot"}
+                    return False, {"ok": False, "error": "invalid_snapshot", "message": "snapshot must be a JSON object"}
+                snapshot = unwrap_rules_snapshot(snapshot)
+                snap_rules = snapshot.get("rules")
+                if snap_rules is not None and not isinstance(snap_rules, dict):
+                    return False, {"ok": False, "error": "invalid_snapshot", "message": "snapshot 'rules' must be an object"}
+                if snap_rules is None and strategy == "replace":
+                    # A replace without a rules object would wipe every rule (and sync the loss).
+                    return False, {"ok": False, "error": "invalid_snapshot", "message": "missing rules object"}
                 if isinstance(snapshot.get("enabled"), bool):
                     st["enabled"] = snapshot["enabled"]
                 if snapshot.get("mode") in ("blocklist", "allowlist"):
                     st["mode"] = snapshot["mode"]
-                snap_rules = snapshot.get("rules")
                 if isinstance(snap_rules, dict):
                     for k, v in snap_rules.items():
                         h = normalize_host(k)
@@ -2732,6 +2758,41 @@ def run_self_test() -> int:
                 # 6. Bulk replace restore from exported snapshot
                 r = call_tool("nds_bulk_rules", {"strategy": "replace", "snapshot": exp})
                 check("Tool nds_bulk_rules (replace snapshot)", r["structuredContent"]["mode"] == "allowlist" and r["structuredContent"]["total_rules"] == 2)
+
+                # 6b. Restoring the include_metadata export must not wipe the rules
+                exp_meta = call_tool("nds_export_rules", {"include_metadata": True})["structuredContent"]
+                call_tool("nds_preset", {"preset": "reset_defaults"})
+                r = call_tool("nds_bulk_rules", {"strategy": "replace", "snapshot": exp_meta})
+                sc = r["structuredContent"]
+                check(
+                    "Tool nds_bulk_rules (replace with include_metadata export)",
+                    not r["isError"] and sc["mode"] == "allowlist" and sc["total_rules"] == 2 and sc["invalid"] == []
+                    and engine.load_state()["rules"] == exp["rules"],
+                )
+
+                bad_snapshots = [{}, {"config": {}}, {"ok": True, "schema_version": 1}, {"rules": ["docs.google.com"]}, {"config": {"rules": None}}]
+                rejected = []
+                for bad in bad_snapshots:
+                    r = call_tool("nds_bulk_rules", {"strategy": "replace", "snapshot": bad})
+                    rejected.append(r["isError"] and r["structuredContent"].get("error") == "invalid_snapshot")
+                r = call_tool("nds_bulk_rules", {"strategy": "replace", "remove": ["docs.google.com"]})
+                rejected.append(r["isError"] and r["structuredContent"].get("error") == "missing_rules")
+                check(
+                    "Replace without a rules object is rejected and keeps the rules",
+                    all(rejected) and engine.load_state()["rules"] == exp["rules"] and engine.load_state()["mode"] == "allowlist",
+                )
+
+                r = call_tool("nds_bulk_rules", {"strategy": "merge", "snapshot": {"config": {"rules": {"merged.example": "force"}}}})
+                merged_rules = engine.load_state()["rules"]
+                check(
+                    "Merge unwraps the metadata wrapper and keeps existing rules",
+                    not r["isError"] and merged_rules.get("merged.example") == "force" and len(merged_rules) == 3,
+                )
+                r = call_tool("nds_bulk_rules", {"strategy": "replace", "snapshot": exp})
+                check("Explicit replace restores the plain export", not r["isError"] and engine.load_state()["rules"] == exp["rules"])
+
+                bulk_spec = next(t for t in TOOLS_SPEC if t["name"] == "nds_bulk_rules")
+                check("nds_bulk_rules is annotated destructive", bulk_spec["annotations"]["destructiveHint"] is True)
 
                 # 7. SSE live event check
                 with urllib.request.urlopen(urllib.request.Request(f"{base}/api/v1/events"), timeout=3.0) as sse_resp:

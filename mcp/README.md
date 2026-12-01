@@ -102,11 +102,13 @@ Supports MCP JSON-RPC 2.0 protocol versions `2024-11-05` through `2026-01-26`, t
 | `nds_remove_site_rule` | No | No | Remove an explicit per-site override back to `auto` |
 | `nds_set_global_mode` | No | No | Switch between `blocklist` ("Dark Everywhere") and `allowlist` ("Selected Only") |
 | `nds_set_paused` | No | No | Pause, resume, or toggle global dark mode across all tabs without modifying rules |
-| `nds_bulk_rules` | No | No | Batch upsert/delete rules or import an exported JSON snapshot (`merge` vs `replace`) |
+| `nds_bulk_rules` | No | Yes** | Batch upsert/delete rules or import an exported JSON snapshot (`merge` vs `replace`) |
 | `nds_export_rules` | Yes | No | Export portable JSON backup compatible with the Chrome popup **Import** button |
 | `nds_preset` | No | Yes* | 1-call macros: `dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults` |
 
 *\*Only `reset_defaults` clears existing site rules; all other presets preserve user rules.*
+
+*\*\*`strategy: "replace"` discards every rule that is not in the supplied `snapshot` or `rules` object; `merge` (the default) only adds, updates, or removes the entries you name. `snapshot` accepts both export shapes: the plain `{ enabled, mode, rules }` object and the `include_metadata=true` wrapper (`{ ..., config: { enabled, mode, rules } }`). A `replace` call whose snapshot has no `rules` object returns `invalid_snapshot`, and a `replace` call with neither `snapshot` nor `rules` returns `missing_rules`; nothing is changed in either case. Pass `rules: {}` to clear all rules on purpose.*
 
 ### 3 Live Resources (`resources/read`)
 
@@ -137,7 +139,7 @@ Supports MCP JSON-RPC 2.0 protocol versions `2024-11-05` through `2026-01-26`, t
 | `POST` | `/api/v1/mode` | Switch global mode (`{"mode":"blocklist"}` or `{"mode":"allowlist"}`) |
 | `POST` | `/api/v1/paused` | Pause/resume/toggle (`{"action":"pause"}` or `{"paused":true}`) |
 | `POST` | `/api/v1/rules/bulk` | Batch upsert/remove or snapshot import |
-| `GET` | `/api/v1/export` | Portable JSON rules export (`?include_metadata=true`) |
+| `GET` | `/api/v1/export` | Portable JSON rules export (`?include_metadata=true`); both shapes can be restored with `nds_bulk_rules` or the popup **Import** button |
 | `POST` | `/api/v1/preset` | Apply 1-call preset (`{"preset":"dark_everywhere_safe"}`) |
 | `GET` | `/api/v1/config` | Sanitized bridge configuration (secrets redacted) |
 | `GET` | `/api/v1/events` | Real-time `text/event-stream` SSE (`status`, `state_changed`, `chrome_connected`, `active_tab_changed`) |

@@ -31,7 +31,7 @@ Use this skill whenever the user wants to inspect, customize, troubleshoot, or b
 
 ## Safety Guardrails
 
-- **Confirm Before Destructive Reset:** Never call `nds_preset(preset="reset_defaults")` or `nds_bulk_rules(strategy="replace", ...)` without exporting a backup via `nds_export_rules` first or receiving explicit user intent.
+- **Confirm Before Destructive Reset:** Never call `nds_preset(preset="reset_defaults")` or `nds_bulk_rules(strategy="replace", ...)` without exporting a backup via `nds_export_rules` first or receiving explicit user intent. To restore, pass the export object unchanged as `snapshot` (with or without `include_metadata`); a `replace` without a rules object is rejected instead of clearing the rules.
 - **Zero-Reload Default:** Leave `reload_tabs=false` unless the user explicitly asks to reload tabs; Native Dark Selector applies CSS `color-scheme` changes live without reloading pages.
 - **No Secret Leakage:** Never print or store `agent_remote_token`; `nds://config` and `GET /api/v1/config` redact secrets automatically.
 - **Protected Chrome Pages:** `chrome://`, `chrome-extension://`, and Chrome Web Store URLs cannot be modified by MV3 extensions; `nds_get_site_mode` flags them cleanly with `protected: true`.

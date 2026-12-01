@@ -18,7 +18,7 @@
 - `nds_remove_site_rule`: Remove a per-site override back to `auto`
 - `nds_set_global_mode`: Switch between `blocklist` ("Dark Everywhere") and `allowlist` ("Selected Only")
 - `nds_set_paused`: Pause, resume, or toggle global dark mode across all tabs without losing rules
-- `nds_bulk_rules`: Batch upsert/remove rules or import an exported JSON snapshot (`merge` or `replace`)
+- `nds_bulk_rules` (destructive with `replace`): Batch upsert/remove rules or import an exported JSON snapshot (`merge` or `replace`); accepts both `nds_export_rules` shapes and rejects a `replace` that has no rules object
 - `nds_export_rules` (read-only): Export portable JSON backup compatible with the extension popup Import button
 - `nds_preset`: 1-call macros (`dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults`)
 
