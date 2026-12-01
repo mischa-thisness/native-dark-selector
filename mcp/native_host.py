@@ -43,6 +43,7 @@ from native_dark_mcp import (  # noqa: E402
     NdsHttpServer,
     default_port,
     default_state_dir,
+    remote_bind_error,
     sanitize_extension_config,
     utc_now_iso,
 )
@@ -364,6 +365,12 @@ def main() -> None:
     cfg = engine.load_server_config()
     host = str(cfg.get("http_host", DEFAULT_HOST))
     port = int(cfg.get("http_port", default_port()))
+    bind_err = remote_bind_error(host, cfg)
+    if bind_err:
+        # The browser starts this host with no flags, so fall back to loopback instead of failing.
+        sys.stderr.write(f"[native-dark-selector] Notice: {bind_err} Falling back to {DEFAULT_HOST}.\n")
+        sys.stderr.flush()
+        host = DEFAULT_HOST
 
     http_server: Optional[NdsHttpServer] = None
     try:

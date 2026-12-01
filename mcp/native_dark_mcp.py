@@ -26,6 +26,7 @@ import copy
 import datetime
 import hmac
 import http.server
+import ipaddress
 import json
 import os
 import queue
@@ -92,6 +93,7 @@ DEFAULT_SERVER_CONFIG: Dict[str, Any] = {
     "http_host": DEFAULT_HOST,
     "http_port": DEFAULT_PORT,
     "http_allowed_hosts": [],
+    "allow_remote": False,
     "extension_id": DEFAULT_EXTENSION_ID,
     "native_host_name": NATIVE_HOST_NAME,
     "auto_reload_on_bulk": False,
@@ -706,6 +708,12 @@ class NdsEngine:
             if env_host:
                 cfg["http_host"] = env_host
 
+            env_remote = os.environ.get("NDS_MCP_ALLOW_REMOTE", "").strip().lower()
+            if env_remote in ("0", "false", "no", "off"):
+                cfg["allow_remote"] = False
+            elif env_remote in ("1", "true", "yes", "on"):
+                cfg["allow_remote"] = True
+
             env_port = os.environ.get("NDS_MCP_PORT", "").strip()
             if env_port.isdigit() and 1 <= int(env_port) <= 65535:
                 cfg["http_port"] = int(env_port)
@@ -893,7 +901,7 @@ class NdsEngine:
                 "agent_mcp_enabled": bool(srv_cfg.get("agent_mcp_enabled", True)),
                 "auth_configured": token_set,
                 "require_token_on_loopback": bool(srv_cfg.get("require_token_on_loopback", False)),
-                "loopback_only": str(srv_cfg.get("http_host", DEFAULT_HOST)) in ("127.0.0.1", "localhost", "::1"),
+                "loopback_only": is_loopback_bind_host(srv_cfg.get("http_host", DEFAULT_HOST)),
             },
             "updated_at": st.get("updated_at"),
             "updated_by": st.get("updated_by"),
@@ -1720,6 +1728,43 @@ class NdsHttpServer(http.server.ThreadingHTTPServer):
 
 LOOPBACK_HOST_NAMES = ("127.0.0.1", "localhost", "[::1]")
 
+# Headers a reverse proxy or tunnel adds. Their presence means the real caller is not
+# the loopback peer the socket shows.
+FORWARDING_HEADERS = ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-IP")
+
+
+def is_loopback_bind_host(host: Any) -> bool:
+    h = str(host or "").strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def remote_bind_error(host: Any, cfg: Dict[str, Any], *, allow_remote: bool = False) -> Optional[str]:
+    """Why binding `host` must be refused, or None when it is allowed.
+
+    Loopback is always allowed. Any other address needs an explicit opt-in
+    (--allow-remote, "allow_remote": true or NDS_MCP_ALLOW_REMOTE=1) and a Bearer token.
+    """
+    if is_loopback_bind_host(host):
+        return None
+    if not (allow_remote or bool(cfg.get("allow_remote", False))):
+        return (
+            f"refusing to bind non-loopback address {host!r}: remote access is off. "
+            'Pass --allow-remote (or set "allow_remote": true / NDS_MCP_ALLOW_REMOTE=1) and configure agent_remote_token.'
+        )
+    if not str(cfg.get("agent_remote_token") or "").strip():
+        return (
+            f"refusing to bind non-loopback address {host!r}: agent_remote_token (or NDS_MCP_TOKEN) is not set. "
+            "Remote access always requires the Bearer token."
+        )
+    return None
+
 
 def split_host_header(value: Any) -> Optional[Tuple[str, Optional[int]]]:
     """Parse an HTTP Host header into (lowercased name, port or None); None if malformed."""
@@ -1894,8 +1939,10 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
         expected_token = str(cfg.get("agent_remote_token") or "").strip()
         require_loopback = bool(cfg.get("require_token_on_loopback", False))
         # A loopback peer is only trusted without a token when it also addressed the
-        # bridge by a loopback name.
-        needs_token = (not is_loopback) or host_kind != "loopback"
+        # bridge by a loopback name and nothing shows the request was relayed: a local
+        # reverse proxy or tunnel connects from 127.0.0.1 on behalf of remote callers.
+        forwarded = any(self.headers.get(h) is not None for h in FORWARDING_HEADERS)
+        needs_token = (not is_loopback) or host_kind != "loopback" or forwarded
 
         if needs_token and not expected_token:
             self._send_json(
@@ -1903,7 +1950,7 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
                 {
                     "ok": False,
                     "error": "remote_access_disabled",
-                    "message": "Configure agent_remote_token to authorize non-loopback requests.",
+                    "message": "Configure agent_remote_token to authorize non-loopback or proxied requests.",
                 },
             )
             return False
@@ -2358,7 +2405,10 @@ def run_self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="nds-selftest-") as tmp:
         tmp_dir = Path(tmp)
         # Clear any ambient NDS_MCP_* env vars during isolated self-test
-        saved_env = {k: os.environ.pop(k, None) for k in ("NDS_MCP_TOKEN", "NDS_MCP_ENABLED", "NDS_STATE_DIR")}
+        saved_env = {
+            k: os.environ.pop(k, None)
+            for k in ("NDS_MCP_TOKEN", "NDS_MCP_ENABLED", "NDS_STATE_DIR", "NDS_MCP_HOST", "NDS_MCP_ALLOW_REMOTE")
+        }
         try:
             engine = NdsEngine(state_dir=tmp_dir, runtime_mode="http")
             server = NdsHttpServer(("127.0.0.1", 0), engine)
@@ -2660,6 +2710,56 @@ def run_self_test() -> int:
                 check("Listed Host + valid token accepted", st == 200)
                 engine.save_server_config({"agent_remote_token": "super-secret-test-token", "require_token_on_loopback": True})
 
+                # Requests relayed by a local proxy/tunnel arrive from 127.0.0.1 but are not local
+                engine.save_server_config({"agent_remote_token": ""})
+                for fwd in FORWARDING_HEADERS:
+                    st, _, body = _http_call(base, "GET", "/api/v1/status", headers={fwd: "for=203.0.113.7"})
+                    check(f"Proxied request ({fwd}) refused without a configured token (403)", st == 403 and json.loads(body).get("error") == "remote_access_disabled")
+                engine.save_server_config({"agent_remote_token": "super-secret-test-token", "require_token_on_loopback": False})
+                st, _, _ = _http_call(base, "GET", "/api/v1/status")
+                check("Direct loopback request needs no token when require_token_on_loopback=false", st == 200)
+                st, _, _ = _http_call(base, "GET", "/api/v1/status", headers={"X-Forwarded-For": "203.0.113.7"})
+                check("Proxied request needs the token (401)", st == 401)
+                st, _, _ = _http_call(
+                    base,
+                    "POST",
+                    "/api/v1/site",
+                    {"site": "proxied.example", "rule": "force"},
+                    headers={"X-Real-IP": "203.0.113.7"},
+                )
+                check("Proxied write without token rejected (401)", st == 401 and "proxied.example" not in engine.load_state().get("rules", {}))
+                st, _, _ = _http_call(
+                    base,
+                    "GET",
+                    "/api/v1/status",
+                    headers={"X-Forwarded-For": "203.0.113.7", "Authorization": "Bearer super-secret-test-token"},
+                )
+                check("Proxied request + valid token accepted", st == 200)
+
+                # Non-loopback bind guard
+                no_tok = {"agent_remote_token": "", "allow_remote": False}
+                with_tok = {"agent_remote_token": "super-secret-test-token", "allow_remote": False}
+                check(
+                    "Loopback binds always allowed",
+                    all(remote_bind_error(h, no_tok) is None for h in ("127.0.0.1", "localhost", "::1", "[::1]", "127.0.0.2")),
+                )
+                check(
+                    "Non-loopback bind refused without opt-in",
+                    all(remote_bind_error(h, with_tok) is not None for h in ("0.0.0.0", "::", "", "192.0.2.10", "bridge.example.test")),
+                )
+                check("Non-loopback bind refused without a token", remote_bind_error("0.0.0.0", no_tok, allow_remote=True) is not None)
+                check(
+                    "Non-loopback bind allowed with opt-in + token",
+                    remote_bind_error("0.0.0.0", with_tok, allow_remote=True) is None
+                    and remote_bind_error("192.0.2.10", dict(with_tok, allow_remote=True)) is None,
+                )
+                os.environ["NDS_MCP_ALLOW_REMOTE"] = "1"
+                try:
+                    check("NDS_MCP_ALLOW_REMOTE=1 enables allow_remote", engine.load_server_config().get("allow_remote") is True)
+                finally:
+                    os.environ.pop("NDS_MCP_ALLOW_REMOTE", None)
+                engine.save_server_config({"agent_remote_token": "super-secret-test-token", "require_token_on_loopback": True})
+
                 # Also verify nds://config resource redaction via MCP
                 st, _, body = _http_call(
                     base,
@@ -2712,6 +2812,11 @@ def main() -> None:
     )
     parser.add_argument("--http", action="store_true", help="Run Streamable HTTP MCP + REST API v1 + OpenAPI + SSE server")
     parser.add_argument("--host", default=None, help=f"HTTP bind host (default: {DEFAULT_HOST})")
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Permit a non-loopback --host / http_host. Requires agent_remote_token; traffic is plain HTTP, so put a TLS proxy in front",
+    )
     parser.add_argument("--port", type=int, default=None, help=f"HTTP bind port (default: {DEFAULT_PORT} or NDS_MCP_PORT)")
     parser.add_argument("--state-dir", default=None, help="Override config/state directory (default: ~/.config/native-dark-selector)")
     parser.add_argument("--no-proxy", action="store_true", help="In stdio mode, use local state.json directly without proxying to HTTP bridge")
@@ -2737,6 +2842,15 @@ def main() -> None:
         cfg = engine.load_server_config()
         host = args.host or str(cfg.get("http_host", DEFAULT_HOST))
         port = args.port if args.port is not None else int(cfg.get("http_port", default_port()))
+        bind_err = remote_bind_error(host, cfg, allow_remote=args.allow_remote)
+        if bind_err:
+            sys.stderr.write(f"[native-dark-selector] Error: {bind_err}\n")
+            sys.exit(2)
+        if not is_loopback_bind_host(host):
+            sys.stderr.write(
+                "[native-dark-selector] Warning: listening on a non-loopback address over plain HTTP. "
+                "The Bearer token is sent unencrypted unless a TLS-terminating proxy or tunnel is in front.\n"
+            )
         server = NdsHttpServer((host, port), engine)
         sys.stderr.write(
             f"[native-dark-selector] MCP Streamable HTTP + REST + SSE listening on http://{host}:{port}/mcp\n"

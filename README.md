@@ -259,7 +259,8 @@ The Chrome extension works with zero configuration. When using the optional MCP 
 | `agent_mcp_enabled` | `NDS_MCP_ENABLED` | `true` | Master kill switch for `/mcp` and `/api/v1/*` (`false` returns `503`) |
 | `agent_remote_token` | `NDS_MCP_TOKEN` | `""` | Optional Bearer token for constant-time auth (leave blank for loopback-only) |
 | `require_token_on_loopback` | *(auto `true` if `NDS_MCP_TOKEN` set)* | `false` | Require Bearer auth even for `127.0.0.1` clients |
-| `http_host` | `NDS_MCP_HOST` | `"127.0.0.1"` | HTTP bridge bind host |
+| `http_host` | `NDS_MCP_HOST` | `"127.0.0.1"` | HTTP bridge bind host. A non-loopback value is refused unless `allow_remote` is on and a token is set |
+| `allow_remote` | `NDS_MCP_ALLOW_REMOTE` (or `--allow-remote`) | `false` | Explicit opt-in for binding a non-loopback `http_host`. Transport is plain HTTP: use a TLS-terminating proxy or tunnel |
 | `http_port` | `NDS_MCP_PORT` | `18435` | HTTP bridge bind port |
 | `http_allowed_hosts` | — | `[]` | Extra exact `Host` header values to accept besides `127.0.0.1`, `localhost` and `[::1]` on the bridge port (for example the public name of a TLS reverse proxy). Requests using them always need the Bearer token |
 | `extension_id` | — | `"gahpeifhefgehkjjbnjhflncnoonkhkl"` | Chrome extension ID matched in Native Messaging `allowed_origins` |
@@ -275,7 +276,7 @@ The Chrome extension works with zero configuration. When using the optional MCP 
 - **Zero Cloud & Zero Telemetry:** Everything runs locally inside Chrome and on `127.0.0.1`; cross-device sync uses only Chrome's built-in `chrome.storage.sync`.
 - **DNS-Rebinding Defense:** Every HTTP endpoint on `:18435` rejects requests whose `Host` header is not `127.0.0.1`, `localhost` or `[::1]` with the bridge port (`421 host_not_allowed`), unless the value is listed in `http_allowed_hosts` and a valid Bearer token is sent.
 - **Browser CSRF Defense:** Every HTTP endpoint rejects any request carrying a browser `Origin:` header (`403 browser_origin_forbidden`) or a page-initiated `Sec-Fetch-Site` header, requires `Content-Type: application/json` on request bodies (`415`), closes the connection after every error reply, and returns `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-- **Constant-Time Auth & Secret Redaction:** Remote (non-loopback) requests are denied unless `agent_remote_token` is configured and verified via `hmac.compare_digest`. `nds://config` and `GET /api/v1/config` automatically mask secret tokens as `***REDACTED***`.
+- **Constant-Time Auth & Secret Redaction:** Remote requests are denied unless `agent_remote_token` is configured and verified via `hmac.compare_digest`. "Remote" means a non-loopback peer, a non-loopback `Host`, or any request carrying `Forwarded` / `X-Forwarded-*` / `X-Real-IP` headers, because a local reverse proxy or tunnel (`tailscale serve`, `ngrok`, `cloudflared`, `ssh -R`) connects from `127.0.0.1` on behalf of remote users. The server refuses to bind a non-loopback address unless `allow_remote` is enabled and a token is set, and it speaks plain HTTP only, so remote use requires TLS in front of it. `nds://config` and `GET /api/v1/config` automatically mask secret tokens as `***REDACTED***`.
 - **Origin-Locked Native Messaging:** Only the configured extension origin (`chrome-extension://gahpeifhefgehkjjbnjhflncnoonkhkl/`) may launch `com.native_dark_selector.host`.
 
 See [SECURITY.md](SECURITY.md) for the complete threat model and disclosure process.
