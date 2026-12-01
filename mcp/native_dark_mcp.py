@@ -199,6 +199,11 @@ def sanitize_extension_config(raw: Any) -> Dict[str, Any]:
 ACTIVE_TAB_ACTIONS = ("native-dark", "force-dark", "opt-out", "smart-opt-out", "protected")
 
 
+def _short_host(host: Optional[str]) -> Optional[str]:
+    # A DNS name is at most 253 characters; anything longer is not a hostname.
+    return host if host and len(host) <= 253 else None
+
+
 def sanitize_active_tab(raw: Any) -> Optional[Dict[str, Any]]:
     """Reduce an active-tab snapshot from the extension to the fields agents need.
 
@@ -210,9 +215,7 @@ def sanitize_active_tab(raw: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(raw, dict):
         return None
     protected = raw.get("protected") is True
-    host = None if protected else normalize_host(raw.get("hostname"))
-    if host and len(host) > 253:
-        host = None
+    host = None if protected else _short_host(normalize_host(raw.get("hostname")))
     exact_rule = raw.get("exact_rule")
     matched_rule = raw.get("matched_rule")
     action = raw.get("effective_action")
@@ -221,7 +224,7 @@ def sanitize_active_tab(raw: Any) -> Optional[Dict[str, Any]]:
         "protected": protected,
         "exact_rule": exact_rule if exact_rule in ("light", "dark", "force") else "auto",
         "matched_rule": matched_rule if matched_rule in ("light", "dark", "force") else None,
-        "matched_host": None if protected else normalize_host(raw.get("matched_host")),
+        "matched_host": None if protected else _short_host(normalize_host(raw.get("matched_host"))),
         "effective_action": "protected" if protected else (action if action in ACTIVE_TAB_ACTIONS else None),
         "effective_dark": (raw.get("effective_dark") is True) and not protected,
     }
@@ -1821,7 +1824,18 @@ LOOPBACK_HOST_NAMES = ("127.0.0.1", "localhost", "[::1]")
 
 # Headers a reverse proxy or tunnel adds. Their presence means the real caller is not
 # the loopback peer the socket shows.
-FORWARDING_HEADERS = ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-IP")
+FORWARDING_HEADERS = (
+    "Forwarded",
+    "X-Forwarded-For",
+    "X-Forwarded-Host",
+    "X-Forwarded-Proto",
+    "X-Forwarded-Port",
+    "X-Forwarded-Server",
+    "X-Real-IP",
+    "Via",
+    "CF-Connecting-IP",
+    "True-Client-IP",
+)
 
 
 def is_loopback_bind_host(host: Any) -> bool:
@@ -1956,7 +1970,9 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _host_kind(self, cfg: Dict[str, Any]) -> Optional[str]:
         """Classify the Host header: "loopback", "remote" (explicitly allowed) or None (refuse)."""
-        values = self.headers.get_all("Host") or []
+        # An HTTP/0.9 request line leaves no parsed header object: refuse it like a missing Host.
+        get_all = getattr(self.headers, "get_all", None)
+        values = (get_all("Host") or []) if get_all else []
         if len(values) != 1:
             return None
         parsed = split_host_header(values[0])
@@ -1970,10 +1986,15 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
         extra = cfg.get("http_allowed_hosts")
         if isinstance(extra, list):
             allowed.update(str(h).strip().lower() for h in extra if isinstance(h, str) and h.strip())
-        # A server bound to one specific non-loopback address also answers to that address.
+        # A server bound to one specific address also answers to that address: as a
+        # loopback name when the address is loopback (e.g. 127.0.0.2), else as a remote one.
         bind_name = str(bind_host).strip().lower()
-        if bind_name and bind_name not in ("0.0.0.0", "::", "127.0.0.1", "::1", "localhost"):
-            allowed.add(format_host_port(bind_name, bound_port))
+        if bind_name and bind_name not in ("0.0.0.0", "::"):
+            own_name = format_host_port(bind_name, bound_port)
+            if not is_loopback_bind_host(bind_name):
+                allowed.add(own_name)
+            elif values[0].strip().lower() == own_name:
+                return "loopback"
         if values[0].strip().lower() in allowed:
             return "remote"
         return None
@@ -2074,12 +2095,14 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
                 },
             )
             return False, None
-        raw_len = self.headers.get("Content-Length", "0").strip()
-        try:
-            length = int(raw_len)
-        except ValueError:
+        # Exactly one plain decimal length. int() alone also takes "+5" and "1_0", which a
+        # proxy in front may frame differently (request smuggling through the proxy).
+        raw_lens = self.headers.get_all("Content-Length") or ["0"]
+        raw_len = raw_lens[0].strip()
+        if len(raw_lens) != 1 or not (raw_len.isascii() and raw_len.isdigit()):
             self._send_json(400, {"ok": False, "error": "invalid_content_length"})
             return False, None
+        length = int(raw_len)
         if length < 0 or length > MAX_BODY_BYTES:
             self._send_json(413, {"ok": False, "error": "payload_too_large", "max_bytes": MAX_BODY_BYTES})
             return False, None
@@ -2586,6 +2609,27 @@ def run_self_test() -> int:
                 check("Reject Host without the bridge port (421)", st == 421)
                 reply, closed = _raw_http_exchange(port, b"GET /api/v1/status HTTP/1.0\r\n\r\n")
                 check("Reject request without a Host header (421)", closed and reply.startswith(b"HTTP/1.1 421"))
+                reply, closed = _raw_http_exchange(port, b"GET /api/v1/status\r\n\r\n")
+                # An HTTP/0.9 reply has no status line, only the error body.
+                check("Reject HTTP/0.9 request line", closed and b"host_not_allowed" in reply and b'"mode"' not in reply, detail=repr(reply[:60]))
+                for dup in (f"Host: 127.0.0.1:{port}\r\nHost: rebound.example\r\n", f"Host: rebound.example\r\nHost: 127.0.0.1:{port}\r\n"):
+                    reply, closed = _raw_http_exchange(port, f"GET /api/v1/status HTTP/1.1\r\n{dup}\r\n".encode("ascii"))
+                    check("Reject duplicate Host headers (421)", closed and reply.startswith(b"HTTP/1.1 421"))
+                site_body = b'{"site":"badlen.example","rule":"force"}'
+                for bad_len in (f"+{len(site_body)}", f"{len(site_body) // 10}_{len(site_body) % 10}", f"{len(site_body)}\r\nContent-Length: 0"):
+                    reply, closed = _raw_http_exchange(
+                        port,
+                        (
+                            f"POST /api/v1/site HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
+                            f"Content-Length: {bad_len}\r\n\r\n"
+                        ).encode("ascii")
+                        + site_body,
+                    )
+                    check(
+                        f"Reject ambiguous Content-Length {bad_len.splitlines()[0]!r} (400)",
+                        closed and reply.startswith(b"HTTP/1.1 400") and "badlen.example" not in engine.load_state().get("rules", {}),
+                        detail=repr(reply[:60]),
+                    )
                 for good in (f"localhost:{port}", f"LOCALHOST:{port}", f"[::1]:{port}"):
                     st, _, _ = _http_call(base, "GET", "/api/v1/status", headers={"Host": good})
                     check(f"Accept Host {good}", st == 200)
@@ -2869,6 +2913,27 @@ def run_self_test() -> int:
                 # Non-loopback bind guard
                 no_tok = {"agent_remote_token": "", "allow_remote": False}
                 with_tok = {"agent_remote_token": "super-secret-test-token", "allow_remote": False}
+                # A bridge bound to another loopback address is addressed by that address
+                alt_server: Optional[NdsHttpServer] = None
+                try:
+                    alt_server = NdsHttpServer(("127.0.0.2", 0), engine)
+                except OSError:
+                    alt_server = None  # platform without the 127.0.0.0/8 aliases (e.g. macOS)
+                if alt_server is not None:
+                    alt_port = alt_server.server_address[1]
+                    alt_thread = threading.Thread(target=alt_server.serve_forever, daemon=True)
+                    alt_thread.start()
+                    try:
+                        alt_base = f"http://127.0.0.2:{alt_port}"
+                        st, _, _ = _http_call(alt_base, "GET", "/api/v1/status")
+                        check("Loopback bind address accepted as Host without a token", st == 200)
+                        st, _, _ = _http_call(alt_base, "GET", "/api/v1/status", headers={"Host": f"rebound.example:{alt_port}"})
+                        check("Foreign Host refused on a loopback alias bind (421)", st == 421)
+                    finally:
+                        alt_server.shutdown()
+                        alt_server.server_close()
+                engine.set_bound_url("127.0.0.1", port)  # the second server re-pointed it
+
                 check(
                     "Loopback binds always allowed",
                     all(remote_bind_error(h, no_tok) is None for h in ("127.0.0.1", "localhost", "::1", "[::1]", "127.0.0.2")),
