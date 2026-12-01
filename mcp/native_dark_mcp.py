@@ -1716,6 +1716,13 @@ class NdsHttpServer(http.server.ThreadingHTTPServer):
         super().shutdown()
 
 
+_JSONRPC_INVALID_REQUEST: Dict[str, Any] = {
+    "jsonrpc": "2.0",
+    "id": None,
+    "error": {"code": -32600, "message": "Invalid Request"},
+}
+
+
 class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     _body_pending = False
@@ -1834,7 +1841,19 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
 
         return True
 
-    def _read_json_body(self) -> Tuple[bool, Any]:
+    def _read_json_body(self, *, allow_empty: bool = True) -> Tuple[bool, Any]:
+        # Only Content-Length framing is implemented. A chunked body used to be read as
+        # empty and silently accepted, so it is refused instead.
+        if self.headers.get("Transfer-Encoding") is not None:
+            self._send_json(
+                411,
+                {
+                    "ok": False,
+                    "error": "length_required",
+                    "message": "Transfer-Encoding is not supported; send the body with Content-Length.",
+                },
+            )
+            return False, None
         raw_len = self.headers.get("Content-Length", "0").strip()
         try:
             length = int(raw_len)
@@ -1845,7 +1864,10 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(413, {"ok": False, "error": "payload_too_large", "max_bytes": MAX_BODY_BYTES})
             return False, None
         if length == 0:
-            return True, {}
+            if allow_empty:
+                return True, {}
+            self._send_json(400, _JSONRPC_INVALID_REQUEST)
+            return False, None
         # A JSON content type cannot be sent cross-site by a form or a no-cors fetch.
         ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if ctype != "application/json":
@@ -1915,7 +1937,10 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
         self._body_pending = False
         try:
-            remaining = min(int((self.headers.get("Content-Length") or "0").strip()), MAX_BODY_BYTES)
+            if self.headers.get("Transfer-Encoding") is not None:
+                remaining = MAX_BODY_BYTES  # length unknown: read until the timeout
+            else:
+                remaining = min(int((self.headers.get("Content-Length") or "0").strip()), MAX_BODY_BYTES)
             self.connection.settimeout(0.5)
             while remaining > 0:
                 chunk = self.rfile.read1(min(remaining, 65536))
@@ -1987,10 +2012,14 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(405, {"ok": False, "error": "method_not_allowed"}, extra_headers=extra)
                 return
 
-            ok_body, req_obj = self._read_json_body()
+            ok_body, req_obj = self._read_json_body(allow_empty=False)
             if not ok_body:
                 return
             if isinstance(req_obj, list):
+                if not req_obj:
+                    # JSON-RPC 2.0: an empty batch is an Invalid Request, not a notification.
+                    self._send_json(400, _JSONRPC_INVALID_REQUEST, extra_headers=extra)
+                    return
                 responses = [r for r in (self.engine.handle_rpc(item) for item in req_obj) if r is not None]
                 if not responses:
                     self._send_empty(202, extra_headers=extra)
@@ -2327,6 +2356,30 @@ def run_self_test() -> int:
 
                 st, _, body = _http_call(base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}})
                 check("MCP ping", st == 200 and json.loads(body).get("result") == {})
+
+                # 3b. Malformed framing gets an error reply, never a silent 202
+                st, _, body = _http_call(base, "POST", "/mcp", [])  # type: ignore[arg-type]
+                check("MCP empty batch -> Invalid Request", st == 400 and json.loads(body).get("error", {}).get("code") == -32600)
+
+                st, _, body = _http_call(base, "POST", "/mcp")
+                check("MCP empty body -> Invalid Request", st == 400 and json.loads(body).get("error", {}).get("code") == -32600)
+
+                ping = b'{"jsonrpc":"2.0","id":7,"method":"ping"}'
+                chunked = (
+                    f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
+                    f"Transfer-Encoding: chunked\r\n\r\n{len(ping):x}\r\n"
+                ).encode("ascii") + ping + b"\r\n0\r\n\r\n"
+                reply, closed = _raw_http_exchange(port, chunked)
+                check(
+                    "Chunked request body refused (411) and connection closed",
+                    closed and reply.startswith(b"HTTP/1.1 411") and reply.count(b"HTTP/1.1 ") == 1,
+                    detail=repr(reply[:120]),
+                )
+
+                st, _, body = _http_call(
+                    base, "POST", "/mcp", [{"jsonrpc": "2.0", "method": "notifications/initialized"}]  # type: ignore[arg-type]
+                )
+                check("MCP batch of notifications still 202", st == 202)
 
                 # 4. MCP tools/list, resources/list, prompts/list
                 st, _, body = _http_call(base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
