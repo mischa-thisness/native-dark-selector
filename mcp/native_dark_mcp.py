@@ -10,7 +10,7 @@ Pure Python 3.9+ stdlib (zero pip packages required). Works on Windows, macOS, a
      which automatically reconciles into Chrome's chrome.storage.sync on next connect.
   2. Streamable HTTP MCP + REST API v1 + OpenAPI 3.1 + SSE (--http):
      Serves /mcp, /api/v1/*, /openapi.json, /.well-known/agent.json, and /api/v1/events
-     on loopback (127.0.0.1:18435 by default) with Origin CSRF blocking, Cache-Control:
+     on loopback (127.0.0.1:18435 by default) with Host allowlist, Origin CSRF blocking, Cache-Control:
      no-store, optional constant-time Bearer token auth, and master kill switch.
 
 Usage:
@@ -91,6 +91,7 @@ DEFAULT_SERVER_CONFIG: Dict[str, Any] = {
     "require_token_on_loopback": False,
     "http_host": DEFAULT_HOST,
     "http_port": DEFAULT_PORT,
+    "http_allowed_hosts": [],
     "extension_id": DEFAULT_EXTENSION_ID,
     "native_host_name": NATIVE_HOST_NAME,
     "auto_reload_on_bulk": False,
@@ -1577,6 +1578,7 @@ class NdsEngine:
             "security": {
                 "loopback_default": True,
                 "rejects_browser_origin": True,
+                "validates_host_header": True,
                 "cache_control": "no-store",
                 "bearer_auth_configured": bool(str(srv_cfg.get("agent_remote_token") or "").strip()),
             },
@@ -1716,6 +1718,42 @@ class NdsHttpServer(http.server.ThreadingHTTPServer):
         super().shutdown()
 
 
+LOOPBACK_HOST_NAMES = ("127.0.0.1", "localhost", "[::1]")
+
+
+def split_host_header(value: Any) -> Optional[Tuple[str, Optional[int]]]:
+    """Parse an HTTP Host header into (lowercased name, port or None); None if malformed."""
+    if not isinstance(value, str):
+        return None
+    v = value.strip().lower()
+    if not v or any(ch.isspace() for ch in v):
+        return None
+    if v.startswith("["):
+        end = v.find("]")
+        if end < 0:
+            return None
+        name, rest = v[: end + 1], v[end + 1 :]
+    else:
+        name, sep, tail = v.partition(":")
+        rest = sep + tail
+    if not name:
+        return None
+    if not rest:
+        return name, None
+    digits = rest[1:]
+    if not rest.startswith(":") or not digits.isascii() or not digits.isdigit() or len(digits) > 5:
+        return None
+    return name, int(digits)
+
+
+def format_host_port(host: str, port: int) -> str:
+    """host:port as it appears in a URL or Host header (IPv6 literals bracketed)."""
+    h = host.strip()
+    if ":" in h and not h.startswith("["):
+        h = f"[{h}]"
+    return f"{h}:{port}"
+
+
 _JSONRPC_INVALID_REQUEST: Dict[str, Any] = {
     "jsonrpc": "2.0",
     "id": None,
@@ -1780,15 +1818,57 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header(k, v)
         self.end_headers()
 
+    def _host_kind(self, cfg: Dict[str, Any]) -> Optional[str]:
+        """Classify the Host header: "loopback", "remote" (explicitly allowed) or None (refuse)."""
+        values = self.headers.get_all("Host") or []
+        if len(values) != 1:
+            return None
+        parsed = split_host_header(values[0])
+        if parsed is None:
+            return None
+        name, port = parsed
+        bind_host, bound_port = self.server.server_address[:2]
+        if name in LOOPBACK_HOST_NAMES and (port == bound_port or (port is None and bound_port == 80)):
+            return "loopback"
+        allowed = set()
+        extra = cfg.get("http_allowed_hosts")
+        if isinstance(extra, list):
+            allowed.update(str(h).strip().lower() for h in extra if isinstance(h, str) and h.strip())
+        # A server bound to one specific non-loopback address also answers to that address.
+        bind_name = str(bind_host).strip().lower()
+        if bind_name and bind_name not in ("0.0.0.0", "::", "127.0.0.1", "::1", "localhost"):
+            allowed.add(format_host_port(bind_name, bound_port))
+        if values[0].strip().lower() in allowed:
+            return "remote"
+        return None
+
     def _check_security(self) -> bool:
-        # 1. Reject any browser Origin header (CSRF / DNS-rebinding defense)
+        cfg = self.engine.load_server_config()
+
+        # 0. Host allowlist (DNS-rebinding defense). After a rebind the page's requests are
+        #    same-origin, so they carry no Origin header, but the browser still sends the
+        #    attacker's hostname in Host.
+        host_kind = self._host_kind(cfg)
+        if host_kind is None:
+            self._send_json(
+                421,
+                {
+                    "ok": False,
+                    "error": "host_not_allowed",
+                    "message": "Host header must be 127.0.0.1, localhost or [::1] with the bridge port "
+                    "(or be listed in http_allowed_hosts).",
+                },
+            )
+            return False
+
+        # 1. Reject any browser Origin header (CSRF defense)
         if self.headers.get("Origin") is not None:
             self._send_json(
                 403,
                 {
                     "ok": False,
                     "error": "browser_origin_forbidden",
-                    "message": "Browser Origin headers are rejected to prevent CSRF and DNS rebinding.",
+                    "message": "Browser Origin headers are rejected to prevent cross-site requests.",
                 },
             )
             return False
@@ -1811,11 +1891,13 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
         # 2. Loopback + constant-time Bearer token enforcement
         remote_ip = self.client_address[0] if self.client_address else ""
         is_loopback = remote_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
-        cfg = self.engine.load_server_config()
         expected_token = str(cfg.get("agent_remote_token") or "").strip()
         require_loopback = bool(cfg.get("require_token_on_loopback", False))
+        # A loopback peer is only trusted without a token when it also addressed the
+        # bridge by a loopback name.
+        needs_token = (not is_loopback) or host_kind != "loopback"
 
-        if not is_loopback and not expected_token:
+        if needs_token and not expected_token:
             self._send_json(
                 403,
                 {
@@ -1826,7 +1908,7 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return False
 
-        if (not is_loopback) or (require_loopback and expected_token):
+        if needs_token or (require_loopback and expected_token):
             auth_hdr = (self.headers.get("Authorization") or "").strip()
             provided = ""
             if auth_hdr.lower().startswith("bearer "):
@@ -2147,7 +2229,10 @@ def proxy_to_live_http(raw_line: str, base_url: Optional[str] = None, token: Opt
 def serve_stdio(engine: NdsEngine, *, disable_proxy: bool = False) -> int:
     srv_cfg = engine.load_server_config()
     cfg_token = str(srv_cfg.get("agent_remote_token") or "").strip()
-    cfg_url = f"http://{srv_cfg.get('http_host', DEFAULT_HOST)}:{srv_cfg.get('http_port', default_port())}"
+    cfg_host = str(srv_cfg.get("http_host") or DEFAULT_HOST).strip()
+    if cfg_host in ("", "0.0.0.0", "::"):
+        cfg_host = DEFAULT_HOST  # a wildcard bind is reached through loopback
+    cfg_url = f"http://{format_host_port(cfg_host, int(srv_cfg.get('http_port', default_port())))}"
     base_url = os.environ.get("NDS_MCP_URL", "").strip() or cfg_url
     token = os.environ.get("NDS_MCP_TOKEN", "").strip() or cfg_token
 
@@ -2335,6 +2420,30 @@ def run_self_test() -> int:
                     "Reject non-JSON Content-Type on a body (415)",
                     st == 415 and "ctype.example" not in engine.load_state().get("rules", {}),
                 )
+
+                # 2c. Host allowlist (DNS-rebinding defense)
+                check(
+                    "Host header parser",
+                    split_host_header("LocalHost:18435") == ("localhost", 18435)
+                    and split_host_header("[::1]:18435") == ("[::1]", 18435)
+                    and split_host_header("example.com") == ("example.com", None)
+                    and split_host_header("127.0.0.1:18435@evil.example") is None
+                    and split_host_header("127.0.0.1:") is None
+                    and split_host_header("") is None
+                    and format_host_port("::1", 1) == "[::1]:1",
+                )
+                for hpath in ("/api/v1/status", "/api/v1/events", "/api/v1/rules", "/api/v1/export", "/.well-known/agent.json"):
+                    st, _, body = _http_call(base, "GET", hpath, headers={"Host": f"rebound.example:{port}"})
+                    check(f"Reject foreign Host on {hpath} (421)", st == 421 and json.loads(body).get("error") == "host_not_allowed")
+                st, _, _ = _http_call(base, "GET", "/api/v1/status", headers={"Host": f"127.0.0.1:{port + 1}"})
+                check("Reject loopback Host with the wrong port (421)", st == 421)
+                st, _, _ = _http_call(base, "GET", "/api/v1/status", headers={"Host": "127.0.0.1"})
+                check("Reject Host without the bridge port (421)", st == 421)
+                reply, closed = _raw_http_exchange(port, b"GET /api/v1/status HTTP/1.0\r\n\r\n")
+                check("Reject request without a Host header (421)", closed and reply.startswith(b"HTTP/1.1 421"))
+                for good in (f"localhost:{port}", f"LOCALHOST:{port}", f"[::1]:{port}"):
+                    st, _, _ = _http_call(base, "GET", "/api/v1/status", headers={"Host": good})
+                    check(f"Accept Host {good}", st == 200)
 
                 # 3. MCP initialize, notifications/initialized, ping
                 st, hdrs, body = _http_call(
@@ -2530,6 +2639,26 @@ def run_self_test() -> int:
                     "Bearer auth succeeds + config redacts token",
                     st == 200 and cfg_out.get("agent_remote_token") == "***REDACTED***" and "super-secret-test-token" not in body,
                 )
+
+                # A non-loopback Host is served only when listed AND authenticated
+                st, _, _ = _http_call(base, "GET", "/api/v1/status", headers={"Host": "bridge.example.test"})
+                check("Unlisted Host stays refused when a token is set (421)", st == 421)
+                engine.save_server_config({"http_allowed_hosts": ["Bridge.Example.Test"], "agent_remote_token": ""})
+                st, _, body = _http_call(base, "GET", "/api/v1/status", headers={"Host": "bridge.example.test"})
+                check("Listed Host refused without a configured token (403)", st == 403 and json.loads(body).get("error") == "remote_access_disabled")
+                st, _, _ = _http_call(base, "GET", "/api/v1/status")
+                check("Loopback Host unaffected by http_allowed_hosts", st == 200)
+                engine.save_server_config({"http_allowed_hosts": ["bridge.example.test"], "agent_remote_token": "super-secret-test-token"})
+                st, _, _ = _http_call(base, "GET", "/api/v1/status", headers={"Host": "bridge.example.test"})
+                check("Listed Host needs the token even from loopback (401)", st == 401)
+                st, _, _ = _http_call(
+                    base,
+                    "GET",
+                    "/api/v1/status",
+                    headers={"Host": "bridge.example.test", "Authorization": "Bearer super-secret-test-token"},
+                )
+                check("Listed Host + valid token accepted", st == 200)
+                engine.save_server_config({"agent_remote_token": "super-secret-test-token", "require_token_on_loopback": True})
 
                 # Also verify nds://config resource redaction via MCP
                 st, _, body = _http_call(

@@ -38,7 +38,7 @@ Licensed under the [MIT License](LICENSE).
   - **Universal Stdio MCP (`mcp/native_dark_mcp.py`):** Zero pip installs across Windows, macOS, and Linux — proxies live `:18435/mcp` when Chrome is open and falls back to `~/.config/native-dark-selector/state.json` when Chrome is closed (auto-reconciling offline edits into `chrome.storage.sync` on next launch).
   - **10 Intent-Shaped Tools + 3 Live Resources + 3 Prompts:** Inspect active tab & effective inheritance, set per-site `auto`/`dark`/`force`/`light` rules, switch `blocklist`/`allowlist`, pause/resume globally, bulk upsert/import/export JSON snapshots, or trigger 1-call presets (`dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults`).
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt) and portable [skills/native-dark-selector/SKILL.md](skills/native-dark-selector/SKILL.md).
-  - **Built-In Security Guardrails:** Loopback-only default (`127.0.0.1`), browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, optional constant-time Bearer token (`NDS_MCP_TOKEN` / `agent_remote_token`), master kill switch (`agent_mcp_enabled`), and automatic secret redaction.
+  - **Built-In Security Guardrails:** Loopback-only default (`127.0.0.1`), `Host` allowlist against DNS rebinding (`421`), browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, optional constant-time Bearer token (`NDS_MCP_TOKEN` / `agent_remote_token`), master kill switch (`agent_mcp_enabled`), and automatic secret redaction.
 
 - **Zero-Overhead Blink Native Dark Engine:**
   - Chrome's native `WebContentsForceDark` flag renders dark pages directly inside Blink/Skia without heavy JavaScript DOM rewriting — Native Dark Selector gives you instant, zero-reload per-site and global control via `color-scheme` and `<meta name="color-scheme">` at `document_start` across all frames.
@@ -261,6 +261,7 @@ The Chrome extension works with zero configuration. When using the optional MCP 
 | `require_token_on_loopback` | *(auto `true` if `NDS_MCP_TOKEN` set)* | `false` | Require Bearer auth even for `127.0.0.1` clients |
 | `http_host` | `NDS_MCP_HOST` | `"127.0.0.1"` | HTTP bridge bind host |
 | `http_port` | `NDS_MCP_PORT` | `18435` | HTTP bridge bind port |
+| `http_allowed_hosts` | — | `[]` | Extra exact `Host` header values to accept besides `127.0.0.1`, `localhost` and `[::1]` on the bridge port (for example the public name of a TLS reverse proxy). Requests using them always need the Bearer token |
 | `extension_id` | — | `"gahpeifhefgehkjjbnjhflncnoonkhkl"` | Chrome extension ID matched in Native Messaging `allowed_origins` |
 | `native_host_name` | — | `"com.native_dark_selector.host"` | Registered Chrome Native Messaging host identifier |
 | `auto_reload_on_bulk` | — | `false` | Default reload preference for bulk updates |
@@ -272,7 +273,8 @@ The Chrome extension works with zero configuration. When using the optional MCP 
 ## Security Model
 
 - **Zero Cloud & Zero Telemetry:** Everything runs locally inside Chrome and on `127.0.0.1`; cross-device sync uses only Chrome's built-in `chrome.storage.sync`.
-- **Browser CSRF / DNS-Rebinding Defense:** Every HTTP endpoint on `:18435` rejects any request carrying a browser `Origin:` header (`403 browser_origin_forbidden`) or a page-initiated `Sec-Fetch-Site` header, requires `Content-Type: application/json` on request bodies (`415`), closes the connection after every error reply, and returns `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **DNS-Rebinding Defense:** Every HTTP endpoint on `:18435` rejects requests whose `Host` header is not `127.0.0.1`, `localhost` or `[::1]` with the bridge port (`421 host_not_allowed`), unless the value is listed in `http_allowed_hosts` and a valid Bearer token is sent.
+- **Browser CSRF Defense:** Every HTTP endpoint rejects any request carrying a browser `Origin:` header (`403 browser_origin_forbidden`) or a page-initiated `Sec-Fetch-Site` header, requires `Content-Type: application/json` on request bodies (`415`), closes the connection after every error reply, and returns `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **Constant-Time Auth & Secret Redaction:** Remote (non-loopback) requests are denied unless `agent_remote_token` is configured and verified via `hmac.compare_digest`. `nds://config` and `GET /api/v1/config` automatically mask secret tokens as `***REDACTED***`.
 - **Origin-Locked Native Messaging:** Only the configured extension origin (`chrome-extension://gahpeifhefgehkjjbnjhflncnoonkhkl/`) may launch `com.native_dark_selector.host`.
 
