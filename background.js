@@ -68,6 +68,41 @@ async function saveConfig(cfg) {
   return clean;
 }
 
+/* Native commands, keyboard shortcuts and popup edits all change the config through this queue,
+ * one task at a time. Each task reads the config, changes it and writes it back; two of them
+ * interleaving at an await would otherwise both start from the same old config, and the second
+ * write would drop the first one's change. A failed task does not block the ones after it. */
+let configQueue = Promise.resolve();
+
+function enqueueConfigTask(task) {
+  const run = configQueue.then(() => task());
+  configQueue = run.catch(() => {});
+  return run;
+}
+
+/* Applies a popup edit to the current config: { enabled, mode, rules: { host: rule | "auto" } },
+ * or { replace: config } for an import. Unknown fields are ignored. */
+function applyConfigPatch(cfg, patch) {
+  const p = patch && typeof patch === "object" ? patch : {};
+  if (p.replace && typeof p.replace === "object") return NDS.sanitizeConfig(p.replace);
+  const next = { ...cfg, rules: { ...cfg.rules } };
+  if (typeof p.enabled === "boolean") next.enabled = p.enabled;
+  if (p.mode === "blocklist" || p.mode === "allowlist") next.mode = p.mode;
+  if (p.rules && typeof p.rules === "object" && !Array.isArray(p.rules)) {
+    for (const [key, value] of Object.entries(p.rules)) {
+      const host = NDS.normalizeHost(key);
+      const rule = String(value || "").toLowerCase();
+      if (!host) continue;
+      if (rule === "auto") {
+        delete next.rules[host];
+      } else if (rule === "light" || rule === "dark" || rule === "force") {
+        next.rules[host] = rule;
+      }
+    }
+  }
+  return next;
+}
+
 /* Active-tab snapshot for the optional native bridge.
  * Privacy: only the normalized hostname and the rule state derived from the user's own
  * config leave the browser. The tab's URL (path, query, fragment), title and id are never
@@ -596,7 +631,8 @@ function connectNativeBridge(forceRetry) {
       }
       if (msg.type === "command") {
         try {
-          const result = await executeNativeCommand(msg.command, msg.payload);
+          // Commands arrive concurrently (parallel agent tool calls); run them one at a time.
+          const result = await enqueueConfigTask(() => executeNativeCommand(msg.command, msg.payload));
           postToNative({
             type: "command_result",
             reqId: msg.reqId,
@@ -724,8 +760,7 @@ chrome.permissions.onRemoved.addListener((perms) => {
  * ------------------------------------------------------------------------- */
 
 chrome.runtime.onInstalled.addListener(async () => {
-  const cfg = await loadConfig();
-  await saveConfig(cfg);
+  const cfg = await enqueueConfigTask(async () => saveConfig(await loadConfig()));
   await broadcastAndRefreshAllTabs(cfg);
   startNativeBridge(true);
 });
@@ -766,22 +801,24 @@ chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
   }
 });
 
-chrome.commands.onCommand.addListener(async (command) => {
-  const cfg = await loadConfig();
+chrome.commands.onCommand.addListener((command) => {
   if (command === "toggle-global") {
-    const next = { ...cfg, enabled: !cfg.enabled };
-    await saveConfig(next);
-    return;
+    return enqueueConfigTask(async () => {
+      const cfg = await loadConfig();
+      await saveConfig({ ...cfg, enabled: !cfg.enabled });
+    });
   }
 
   if (command === "toggle-site") {
-    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (!tab || NDS.isProtectedUrl(tab.url || "")) return;
-    const host = NDS.normalizeHost(tab.url || "");
-    if (!host) return;
-    const next = NDS.computeToggledRule(cfg, host);
-    await saveConfig(next);
+    return enqueueConfigTask(async () => {
+      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      if (!tab || NDS.isProtectedUrl(tab.url || "")) return;
+      const host = NDS.normalizeHost(tab.url || "");
+      if (!host) return;
+      await saveConfig(NDS.computeToggledRule(await loadConfig(), host));
+    });
   }
+  return undefined;
 });
 
 /* The only chrome:// pages the popup opens. */
@@ -834,6 +871,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     chrome.tabs.create({ url: msg.url }).then(
       () => sendResponse({ ok: true }),
+      (err) => sendResponse({ ok: false, error: String(err && err.message ? err.message : err) })
+    );
+    return true;
+  }
+
+  if (msg.type === "UPDATE_CONFIG") {
+    // Popup edits go through the same queue as native commands, applied to the config as it
+    // is now (not to the popup's possibly older copy).
+    enqueueConfigTask(async () => saveConfig(applyConfigPatch(await loadConfig(), msg.patch))).then(
+      (config) => sendResponse({ ok: true, config }),
       (err) => sendResponse({ ok: false, error: String(err && err.message ? err.message : err) })
     );
     return true;

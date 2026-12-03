@@ -27,6 +27,7 @@ import io
 import json
 import logging
 import os
+import queue
 import struct
 import sys
 import tempfile
@@ -297,6 +298,10 @@ class NativeHostBridge:
         self._http_state_lock = threading.Lock()
         self._hello_acked = False
         self._profile_id: Optional[str] = None
+        # hello and state_sync write state.json under the engine's mutation lock, which a tool
+        # call may hold while it waits for a command_result from this very stream. They are
+        # applied in arrival order by a worker thread, so the read loop never waits on that lock.
+        self._sync_queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
         self.engine.attach_bridge(self.send_command, self.is_connected)
 
     def report_http_state(self, server_url: Optional[str]) -> None:
@@ -394,14 +399,16 @@ class NativeHostBridge:
             }
 
             def _push_pending() -> None:
-                ok, resp = self.send_command("apply_config", {"config": desired})
-                if ok and isinstance(resp, dict) and isinstance(resp.get("config"), dict):
-                    self.engine.ingest_chrome_sync(
-                        resp["config"],
-                        active_tab=resp.get("activeTab", active_tab),
-                        extension_version=ext_ver,
-                        reason="offline_mcp_reconciled",
-                    )
+                # Under the mutation lock, so no tool call can slip a change in between.
+                with self.engine.mutate():
+                    ok, resp = self.send_command("apply_config", {"config": desired})
+                    if ok and isinstance(resp, dict) and isinstance(resp.get("config"), dict):
+                        self.engine.ingest_chrome_sync(
+                            resp["config"],
+                            active_tab=resp.get("activeTab", active_tab),
+                            extension_version=ext_ver,
+                            reason="offline_mcp_reconciled",
+                        )
 
             threading.Thread(target=_push_pending, daemon=True).start()
         else:
@@ -435,22 +442,35 @@ class NativeHostBridge:
             self._hello_acked = True
         self.engine.broadcast_sse("chrome_connected", self.engine.build_status_payload(refresh=False))
 
-    def handle_incoming(self, msg: Dict[str, Any]) -> None:
-        mtype = str(msg.get("type", ""))
-        if mtype == "hello":
-            self._connected = True
-            self._reconcile_on_hello(msg)
-            return
-
-        if mtype == "state_sync":
-            self._connected = True
-            if isinstance(msg.get("config"), dict):
+    def _apply_sync_message(self, msg: Dict[str, Any]) -> None:
+        """hello or state_sync, on the sync worker thread, under the engine's mutation lock."""
+        with self.engine.mutate():
+            if msg.get("type") == "hello":
+                self._reconcile_on_hello(msg)
+            elif isinstance(msg.get("config"), dict):
                 self.engine.ingest_chrome_sync(
                     msg["config"],
                     active_tab=msg.get("activeTab"),
                     extension_version=msg.get("extensionVersion"),
                     reason=str(msg.get("reason", "chrome_sync")),
                 )
+
+    def _sync_worker(self) -> None:
+        while True:
+            msg = self._sync_queue.get()
+            if msg is None:
+                return
+            try:
+                self._apply_sync_message(msg)
+            except Exception:
+                # One failed write must not stop later syncs (or end the session).
+                LOG.exception("Error while applying a %r message from the browser", msg.get("type"))
+
+    def handle_incoming(self, msg: Dict[str, Any]) -> None:
+        mtype = str(msg.get("type", ""))
+        if mtype in ("hello", "state_sync"):
+            self._connected = True
+            self._sync_queue.put(msg)
             return
 
         if mtype == "active_tab_update":
@@ -474,6 +494,8 @@ class NativeHostBridge:
 
     def run_loop(self) -> None:
         self._connected = True
+        worker = threading.Thread(target=self._sync_worker, name="nds-native-sync", daemon=True)
+        worker.start()
         try:
             while True:
                 msg = read_native_message(self.in_stream)
@@ -487,13 +509,16 @@ class NativeHostBridge:
                     LOG.exception("Error while handling a %r message from the browser", msg.get("type"))
         finally:
             self._connected = False
-            self.engine.set_active_tab(None)
             with self._pending_lock:
                 for ev, holder in self._pending.values():
                     holder["ok"] = False
                     holder["result"] = {"ok": False, "error": "chrome_disconnected"}
                     ev.set()
                 self._pending.clear()
+            # Apply what the browser sent before it went away, then stop the worker.
+            self._sync_queue.put(None)
+            worker.join(timeout=30.0)
+            self.engine.set_active_tab(None)
             try:
                 self.engine.broadcast_sse("chrome_disconnected", self.engine.build_status_payload(refresh=False))
             except Exception as exc:  # e.g. StateFileError: the disconnect itself has been handled
@@ -762,6 +787,51 @@ def run_self_test() -> int:
         except Exception:
             raise
 
+        # 2a. A state_sync that arrives while a tool call holds the mutation lock and waits for
+        #     its command_result must not stall the read loop (it would wait out the timeout).
+        import time
+
+        with tempfile.TemporaryDirectory(prefix="nds-native-host-lock-") as lock_tmp:
+            lock_engine = NdsEngine(state_dir=Path(lock_tmp), runtime_mode="http")
+            l_c2h_r_fd, l_c2h_w_fd = os.pipe()
+            l_h2c_r_fd, l_h2c_w_fd = os.pipe()
+            l_c2h_r = os.fdopen(l_c2h_r_fd, "rb")
+            l_c2h_w = os.fdopen(l_c2h_w_fd, "wb")
+            l_h2c_r = os.fdopen(l_h2c_r_fd, "rb")
+            l_h2c_w = os.fdopen(l_h2c_w_fd, "wb")
+            lock_bridge = NativeHostBridge(lock_engine, l_c2h_r, l_h2c_w, server_url=None)
+            lock_loop = threading.Thread(target=lock_bridge.run_loop, daemon=True)
+            lock_loop.start()
+            chrome_lock = threading.Lock()
+            write_native_message(l_c2h_w, chrome_lock, dict(hello, profileId="dddddddd-profile-d"))
+            assert (read_native_message(l_h2c_r) or {}).get("type") == "hello_ack"
+            synced_cfg = {"enabled": True, "mode": "blocklist", "rules": {"docs.google.com": "light", "lock.example": "dark"}}
+
+            def sync_then_reply() -> None:
+                cmd = read_native_message(l_h2c_r)
+                assert cmd and cmd.get("type") == "command"
+                # The extension's storage.onChanged state_sync usually overtakes the reply.
+                write_native_message(l_c2h_w, chrome_lock, {"type": "state_sync", "config": synced_cfg})
+                write_native_message(
+                    l_c2h_w,
+                    chrome_lock,
+                    {"type": "command_result", "reqId": cmd["reqId"], "ok": True, "result": {"ok": True, "config": synced_cfg}},
+                )
+
+            responder = threading.Thread(target=sync_then_reply, daemon=True)
+            responder.start()
+            started = time.monotonic()
+            ok_l, res_l = lock_engine.execute_tool("nds_set_site_mode", {"site": "lock.example", "rule": "dark"})
+            elapsed = time.monotonic() - started
+            responder.join(timeout=3.0)
+            assert ok_l and res_l.get("chrome_synced") is True and elapsed < 2.0, f"Read loop stalled: {res_l} in {elapsed:.2f}s"
+            l_c2h_w.close()
+            lock_loop.join(timeout=5.0)
+            assert lock_engine.load_state()["rules"] == synced_cfg["rules"], lock_engine.load_state()["rules"]
+            for fh in (l_c2h_r, l_h2c_r, l_h2c_w):
+                fh.close()
+        print("[PASS] A state_sync during a pending tool call is applied after it; the read loop never waits")
+
         # 2b. Caller origin check (argv[1] from Chrome) against the configured extension ID
         good_id, other_id = "a" * 32, "b" * 32
         win_args = [f"chrome-extension://{good_id}/", "--parent-window=0"]
@@ -777,7 +847,6 @@ def run_self_test() -> int:
         print("[PASS] Caller extension origin is checked; mismatches are refused when the launcher pins the ID")
 
         # 3. The long serve_forever poll interval does not delay requests.
-        import time
         import urllib.request
 
         http_server = NdsHttpServer(("127.0.0.1", 0), engine)

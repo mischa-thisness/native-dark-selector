@@ -43,20 +43,26 @@
     return String(err && err.message ? err.message : err || "unknown error");
   }
 
-  /* Returns true once saved. On failure (for example the sync quota) the previous config
+  /* Sends one edit to the service worker, which applies it to the current config in the same
+   * queue as native (agent) commands, so neither side can overwrite the other's change.
+   * `patch` is { enabled }, { mode }, { rules: { host: rule | "auto" } } or { replace: config }.
+   * Returns true once saved. On failure (for example the sync quota) the previous config
    * stays in place and the real error is shown instead of being dropped. */
-  async function saveState(next) {
-    const sanitized = NDS.sanitizeConfig(next);
-    // Adopt the new config only once the write succeeded, so the popup never shows unsaved state.
+  async function saveState(patch) {
+    let resp;
     try {
-      await chrome.storage.sync.set({ [NDS.STORAGE_KEY]: sanitized });
+      resp = await chrome.runtime.sendMessage({ type: "UPDATE_CONFIG", patch });
     } catch (err) {
-      NDS.logDebug("popup saveState", err);
+      resp = { ok: false, error: errorText(err) };
+    }
+    // Adopt the new config only once the write succeeded, so the popup never shows unsaved state.
+    if (!resp || !resp.ok) {
+      NDS.logDebug("popup saveState", resp);
       render();
-      siteNote.textContent = `Could not save: ${errorText(err)}. Nothing was changed.`;
+      siteNote.textContent = `Could not save: ${(resp && resp.error) || "no reply from the extension"}. Nothing was changed.`;
       return false;
     }
-    config = sanitized;
+    config = NDS.sanitizeConfig(resp.config);
     render();
     return true;
   }
@@ -155,9 +161,7 @@
         del.title = `Remove rule for ${host}`;
         del.textContent = "×";
         del.addEventListener("click", () => {
-          const nextRules = { ...config.rules };
-          delete nextRules[host];
-          saveState({ ...config, rules: nextRules });
+          saveState({ rules: { [host]: "auto" } });
         });
 
         right.appendChild(tag);
@@ -170,26 +174,19 @@
   }
 
   masterToggle.addEventListener("change", () => {
-    saveState({ ...config, enabled: masterToggle.checked });
+    saveState({ enabled: masterToggle.checked });
   });
 
   for (const btn of segBtns) {
     btn.addEventListener("click", () => {
       if (!activeHost) return;
-      const rule = btn.dataset.rule;
-      const nextRules = { ...config.rules };
-      if (rule === "auto") {
-        delete nextRules[activeHost];
-      } else {
-        nextRules[activeHost] = rule;
-      }
-      saveState({ ...config, rules: nextRules });
+      saveState({ rules: { [activeHost]: btn.dataset.rule } });
     });
   }
 
   for (const btn of modeBtns) {
     btn.addEventListener("click", () => {
-      saveState({ ...config, mode: btn.dataset.mode });
+      saveState({ mode: btn.dataset.mode });
     });
   }
 
@@ -199,9 +196,8 @@
       manualHost.focus();
       return;
     }
-    const nextRules = { ...config.rules, [host]: manualRule.value };
     manualHost.value = "";
-    saveState({ ...config, rules: nextRules });
+    saveState({ rules: { [host]: manualRule.value } });
   }
 
   addRuleBtn.addEventListener("click", addManualRule);
@@ -250,7 +246,7 @@
         siteNote.textContent = "Import cancelled. Nothing was changed.";
         return;
       }
-      if (!(await saveState(incoming))) {
+      if (!(await saveState({ replace: incoming }))) {
         siteNote.textContent = `Import failed: ${siteNote.textContent}`;
         return;
       }

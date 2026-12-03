@@ -1377,6 +1377,9 @@ class NdsEngine:
         self._bridge_callback = bridge_callback
         self._bridge_connected_fn = bridge_connected_fn
         self._lock = threading.RLock()
+        # Held across a whole read-modify-write of the rules (see mutate()). Always taken
+        # before _lock, never while holding it.
+        self._mutation_lock = threading.RLock()
         self._sse_clients: List[queue.Queue] = []
         self._session_id = f"nds-{uuid.uuid4().hex[:12]}"
         # Set once an HTTP server binds; until then the URL is derived from config.json.
@@ -1407,6 +1410,20 @@ class NdsEngine:
         self.http_listening = listening
         self.http_error = error
 
+    @contextlib.contextmanager
+    def mutate(self) -> Any:
+        """Hold the engine's mutation lock for a whole load -> dispatch to Chrome -> save sequence.
+
+        HTTP requests run on their own threads, and MCP clients issue tool calls in parallel.
+        Without one lock across the sequence, two calls both load the same state, and the
+        second save drops the first call's change. Every writer of state.json takes it: the
+        mutating tools, Chrome's state_sync / hello ingestion and the live refresh. It is
+        reentrant, and may be held while waiting up to the bridge timeout for Chrome; the
+        native host's read loop never takes it, so a reply from Chrome is always read.
+        """
+        with self._mutation_lock:
+            yield
+
     def use_profile(self, profile_id: Optional[str]) -> None:
         """Point state.json at this browser profile's own directory (native host, on hello).
 
@@ -1414,7 +1431,7 @@ class NdsEngine:
         first profile to connect after an upgrade adopts the shared state.json of older
         releases, including any offline agent edits still waiting to be pushed into Chrome.
         """
-        with self._lock:
+        with self.mutate(), self._lock:
             if profile_id is None:
                 self.profile_id = None
                 self.state_path = self.state_dir / "state.json"
@@ -1693,7 +1710,7 @@ class NdsEngine:
         extension_version: Optional[str] = None,
         reason: str = "chrome_sync",
     ) -> Dict[str, Any]:
-        with self._lock:
+        with self.mutate(), self._lock:
             if active_tab is not _ACTIVE_TAB_UNSET:
                 self.set_active_tab(active_tab)
             try:
@@ -1798,15 +1815,18 @@ class NdsEngine:
         """Pull Chrome's live config into state.json; False when the bridge is down or failed."""
         if not self.is_bridge_connected():
             return False
-        ok, resp = self._dispatch_chrome("get_status", {})
-        if not (ok and isinstance(resp, dict) and isinstance(resp.get("config"), dict)):
-            return False
-        self.ingest_chrome_sync(
-            resp["config"],
-            active_tab=resp.get("activeTab", _ACTIVE_TAB_UNSET),
-            extension_version=resp.get("extensionVersion"),
-            reason="chrome_refresh",
-        )
+        # One lock across the round trip, so a reply that is already stale never overwrites a
+        # change another tool saved in between.
+        with self.mutate():
+            ok, resp = self._dispatch_chrome("get_status", {})
+            if not (ok and isinstance(resp, dict) and isinstance(resp.get("config"), dict)):
+                return False
+            self.ingest_chrome_sync(
+                resp["config"],
+                active_tab=resp.get("activeTab", _ACTIVE_TAB_UNSET),
+                extension_version=resp.get("extensionVersion"),
+                reason="chrome_refresh",
+            )
         return True
 
     def build_status_payload(self, *, refresh: bool = False) -> Dict[str, Any]:
@@ -1953,11 +1973,13 @@ class NdsEngine:
         try:
             if name not in MUTATING_TOOLS:
                 return self._execute_tool(name, params)
-            before = self.load_state()
-            ok, payload = self._execute_tool(name, params)
-            if ok and not payload.get("dry_run"):
-                self._audit(name, params, before, payload)
-            return ok, payload
+            # load -> dispatch to Chrome -> save -> audit as one unit (parallel tool calls).
+            with self.mutate():
+                before = self.load_state()
+                ok, payload = self._execute_tool(name, params)
+                if ok and not payload.get("dry_run"):
+                    self._audit(name, params, before, payload)
+                return ok, payload
         except StateFileError as exc:
             return False, exc.payload()
 
@@ -4725,6 +4747,37 @@ def run_self_test() -> int:
                         and chrome_cfg.get("rules") == {"user-popup.example": "light", "agent.example": "dark"}
                         and live_engine.load_state()["rules"] == chrome_cfg["rules"],
                         detail=repr(chrome_cfg),
+                    )
+
+                # Parallel tool calls: load -> dispatch -> save runs as one unit, so neither
+                # change is lost (the slow bridge widens the window a lost update needs).
+                with tempfile.TemporaryDirectory(prefix="nds-selftest-parallel-") as par_tmp:
+                    par_engine = NdsEngine(state_dir=Path(par_tmp), runtime_mode="http")
+
+                    def slow_offline_bridge(command: str, payload: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+                        time.sleep(0.15)
+                        return False, {"ok": False, "error": "chrome_command_timeout"}
+
+                    par_engine.attach_bridge(slow_offline_bridge, lambda: True)
+                    par_results: List[Tuple[bool, Dict[str, Any]]] = []
+                    par_threads = [
+                        threading.Thread(
+                            target=lambda s=site: par_results.append(
+                                par_engine.execute_tool("nds_set_site_mode", {"site": s, "rule": "light"})
+                            )
+                        )
+                        for site in ("parallel-a.example", "parallel-b.example", "parallel-c.example")
+                    ]
+                    for t in par_threads:
+                        t.start()
+                    for t in par_threads:
+                        t.join(timeout=5.0)
+                    check(
+                        "Parallel nds_set_site_mode calls keep every rule (one mutation lock)",
+                        len(par_results) == 3
+                        and all(ok for ok, _ in par_results)
+                        and sorted(par_engine.load_state()["rules"]) == ["parallel-a.example", "parallel-b.example", "parallel-c.example"],
+                        detail=repr(par_engine.load_state()["rules"]),
                     )
 
                 # A corrupt state.json is never read as "no rules"; Chrome's config replaces it.

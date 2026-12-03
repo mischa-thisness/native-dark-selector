@@ -71,3 +71,69 @@ test("a rejected storage write does not swallow the next change either", async (
   assert.strictEqual(syncs.length, 1);
   assert.deepStrictEqual(syncs[0].config.rules, { "b.example": "force" });
 });
+
+const POPUP_SENDER = {
+  id: "abcdefghijklmnopabcdefghijklmnop",
+  url: "chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html"
+};
+
+test("concurrent native commands are applied one at a time and keep every change", async () => {
+  const { bg, port } = await connectedBackground({ enabled: true, mode: "blocklist", rules: {} });
+  // Delivered without waiting, as parallel agent tool calls arrive on the port.
+  await Promise.all([
+    port.deliver({ type: "command", reqId: "a", command: "set_site_mode", payload: { host: "a.com", rule: "light" } }),
+    port.deliver({ type: "command", reqId: "b", command: "set_site_mode", payload: { host: "b.com", rule: "dark" } }),
+    port.deliver({ type: "command", reqId: "c", command: "set_paused", payload: { paused: true } })
+  ]);
+  const results = port.posted.filter((m) => m.type === "command_result");
+  assert.deepStrictEqual(results.map((r) => r.ok), [true, true, true]);
+  assert.deepStrictEqual(bg.stored.sync[STORAGE_KEY], {
+    enabled: false,
+    mode: "blocklist",
+    rules: { "a.com": "light", "b.com": "dark" }
+  });
+});
+
+test("a popup edit and a native command at the same time both survive", async () => {
+  const { bg, port } = await connectedBackground({ enabled: true, mode: "blocklist", rules: {} });
+  const [popupResp] = await Promise.all([
+    bg.send({ type: "UPDATE_CONFIG", patch: { rules: { "figma.com": "light" } } }, POPUP_SENDER),
+    port.deliver({ type: "command", reqId: "x", command: "set_site_mode", payload: { host: "agent.example", rule: "force" } })
+  ]);
+  assert.strictEqual(popupResp.ok, true);
+  assert.deepStrictEqual(bg.stored.sync[STORAGE_KEY].rules, { "figma.com": "light", "agent.example": "force" });
+});
+
+test("UPDATE_CONFIG applies enabled, mode, rule and replace patches to the current config", async () => {
+  const bg = loadBackground();
+  bg.stored.sync[STORAGE_KEY] = { enabled: true, mode: "blocklist", rules: { "keep.example": "dark", "drop.example": "light" } };
+  await bg.send({ type: "UPDATE_CONFIG", patch: { enabled: false } }, POPUP_SENDER);
+  await bg.send({ type: "UPDATE_CONFIG", patch: { mode: "allowlist" } }, POPUP_SENDER);
+  const resp = await bg.send(
+    { type: "UPDATE_CONFIG", patch: { rules: { "drop.example": "auto", "https://New.Example/x": "force", "bad.example": "nope" } } },
+    POPUP_SENDER
+  );
+  assert.deepStrictEqual(resp.config, {
+    enabled: false,
+    mode: "allowlist",
+    rules: { "keep.example": "dark", "new.example": "force" }
+  });
+  const replaced = await bg.send(
+    { type: "UPDATE_CONFIG", patch: { replace: { enabled: true, mode: "blocklist", rules: { "only.example": "light" } } } },
+    POPUP_SENDER
+  );
+  assert.deepStrictEqual(replaced.config.rules, { "only.example": "light" });
+  assert.deepStrictEqual(bg.stored.sync[STORAGE_KEY], replaced.config);
+});
+
+test("UPDATE_CONFIG reports a rejected write and is refused for content scripts", async () => {
+  const bg = loadBackground();
+  bg.control.failSyncSet = true;
+  const failed = await bg.send({ type: "UPDATE_CONFIG", patch: { enabled: false } }, POPUP_SENDER);
+  assert.strictEqual(failed.ok, false);
+  assert.match(failed.error, /quota/i);
+  bg.control.failSyncSet = false;
+  const contentSender = { id: POPUP_SENDER.id, url: "https://example.com/", tab: { id: 4, url: "https://example.com/" } };
+  assert.strictEqual(await bg.send({ type: "UPDATE_CONFIG", patch: { enabled: false } }, contentSender), undefined);
+  assert.strictEqual(bg.stored.sync[STORAGE_KEY], undefined);
+});
