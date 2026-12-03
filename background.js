@@ -69,44 +69,62 @@ async function getActiveTabSnapshot(cfg) {
   }
 }
 
+// At most this many tab reloads are started at once, so a large session is not hit by one burst.
+const RELOAD_CONCURRENCY = 4;
+
+function tabHostMatches(tabHost, targetHosts) {
+  const cleanTab = tabHost.startsWith("www.") ? tabHost.slice(4) : tabHost;
+  for (const th of targetHosts) {
+    const cleanTarget = th.startsWith("www.") ? th.slice(4) : th;
+    if (tabHost === th || cleanTab === cleanTarget || cleanTab.endsWith("." + cleanTarget)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Hosts whose rule differs between two rule maps (added, changed or removed). */
+function changedRuleHosts(beforeRules, afterRules) {
+  const before = beforeRules && typeof beforeRules === "object" ? beforeRules : {};
+  const after = afterRules && typeof afterRules === "object" ? afterRules : {};
+  const hosts = new Set([...Object.keys(before), ...Object.keys(after)]);
+  return [...hosts].filter((h) => before[h] !== after[h]);
+}
+
+/* Reload open tabs whose hostname matches (exactly, via www. or as a subdomain of) one of
+ * `hosts`. An empty or missing list reloads nothing: there is deliberately no "all tabs"
+ * shortcut. Discarded tabs are skipped (they load with the new rules when reopened), the
+ * active tabs go first, and at most RELOAD_CONCURRENCY reloads run at a time. */
 async function reloadMatchingTabs(hosts) {
   const targetHosts = Array.isArray(hosts)
-    ? hosts.map((h) => NDS.normalizeHost(h)).filter(Boolean)
+    ? [...new Set(hosts.map((h) => NDS.normalizeHost(h)).filter(Boolean))]
     : [];
+  if (targetHosts.length === 0) return 0;
   const tabs = await chrome.tabs.query({});
+  const queue = tabs.filter((tab) => {
+    if (!tab || typeof tab.id !== "number" || tab.discarded) return false;
+    const url = tab.url || "";
+    if (NDS.isProtectedUrl(url)) return false;
+    const tabHost = NDS.normalizeHost(url);
+    return Boolean(tabHost) && tabHostMatches(tabHost, targetHosts);
+  });
+  queue.sort((a, b) => Number(Boolean(b.active)) - Number(Boolean(a.active)));
   let count = 0;
+  let next = 0;
+  async function worker() {
+    while (next < queue.length) {
+      const tab = queue[next];
+      next += 1;
+      try {
+        await chrome.tabs.reload(tab.id);
+        count += 1;
+      } catch (err) {
+        NDS.logDebug("reloadMatchingTabs", err);
+      }
+    }
+  }
   await Promise.all(
-    tabs.map(async (tab) => {
-      if (!tab || typeof tab.id !== "number") return;
-      const url = tab.url || "";
-      if (NDS.isProtectedUrl(url)) return;
-      const tabHost = NDS.normalizeHost(url);
-      if (!tabHost) return;
-
-      let matches = targetHosts.length === 0;
-      if (!matches) {
-        const cleanTab = tabHost.startsWith("www.") ? tabHost.slice(4) : tabHost;
-        for (const th of targetHosts) {
-          const cleanTarget = th.startsWith("www.") ? th.slice(4) : th;
-          if (
-            tabHost === th ||
-            cleanTab === cleanTarget ||
-            cleanTab.endsWith("." + cleanTarget)
-          ) {
-            matches = true;
-            break;
-          }
-        }
-      }
-      if (matches) {
-        try {
-          await chrome.tabs.reload(tab.id);
-          count += 1;
-        } catch (err) {
-          NDS.logDebug("reloadMatchingTabs", err);
-        }
-      }
-    })
+    Array.from({ length: Math.min(RELOAD_CONCURRENCY, queue.length) }, () => worker())
   );
   return count;
 }
@@ -397,7 +415,6 @@ async function executeNativeCommand(command, payload) {
       nextRules = strategy === "replace" ? { ...snap.rules } : { ...nextRules, ...snap.rules };
     }
 
-    const touchedHosts = [];
     if (args.rules && typeof args.rules === "object" && !Array.isArray(args.rules)) {
       for (const [k, v] of Object.entries(args.rules)) {
         const host = NDS.normalizeHost(k);
@@ -405,10 +422,8 @@ async function executeNativeCommand(command, payload) {
         if (!host) continue;
         if (val === "auto") {
           delete nextRules[host];
-          touchedHosts.push(host);
         } else if (val === "light" || val === "dark" || val === "force") {
           nextRules[host] = val;
-          touchedHosts.push(host);
         }
       }
     }
@@ -418,15 +433,15 @@ async function executeNativeCommand(command, payload) {
         const host = NDS.normalizeHost(item);
         if (host) {
           delete nextRules[host];
-          touchedHosts.push(host);
         }
       }
     }
 
     const next = await saveConfig({ enabled: nextEnabled, mode: nextMode, rules: nextRules }, { fromNative: true });
     await broadcastAndRefreshAllTabs(next);
+    // Reload only hosts whose rule actually changed, for 'replace' too (never every tab).
     const reloadedTabs = args.reload_tabs
-      ? await reloadMatchingTabs(strategy === "replace" ? [] : touchedHosts)
+      ? await reloadMatchingTabs(changedRuleHosts(cfg.rules, next.rules))
       : 0;
     const activeTab = await getActiveTabSnapshot(next);
     return { ok: true, config: next, activeTab, reloadedTabs };
@@ -442,7 +457,16 @@ async function executeNativeCommand(command, payload) {
   if (command === "apply_config") {
     const next = await saveConfig(args.config || args, { fromNative: true });
     await broadcastAndRefreshAllTabs(next);
-    const reloadedTabs = args.reload_tabs ? await reloadMatchingTabs([]) : 0;
+    // reload_hosts (list): reload those hosts plus any whose rule changed against the live
+    // config. The older reload_tabs flag maps to the changed hosts only. Neither reloads
+    // unrelated tabs.
+    let reloadHosts = [];
+    if (Array.isArray(args.reload_hosts)) {
+      reloadHosts = [...args.reload_hosts, ...changedRuleHosts(cfg.rules, next.rules)];
+    } else if (args.reload_tabs) {
+      reloadHosts = changedRuleHosts(cfg.rules, next.rules);
+    }
+    const reloadedTabs = reloadHosts.length ? await reloadMatchingTabs(reloadHosts) : 0;
     const activeTab = await getActiveTabSnapshot(next);
     return { ok: true, config: next, activeTab, reloadedTabs };
   }

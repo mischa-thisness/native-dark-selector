@@ -791,7 +791,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             },
             "reload_tabs": {
                 "type": "boolean",
-                "description": "Optional: reload affected Chrome tabs after applying. Defaults to auto_reload_on_bulk in config.json (false).",
+                "description": "Optional: after applying, reload the open Chrome tabs whose host rule was added, changed or removed (never unrelated tabs; discarded tabs are skipped). Defaults to auto_reload_on_bulk in config.json (false).",
             },
         },
         read_only=False,
@@ -1664,13 +1664,15 @@ class NdsEngine:
             st["rules"] = next_rules
             chrome_synced = False
             reloaded_tabs = 0
-            ok_br, br_resp = self._dispatch_chrome(
-                "apply_config",
-                {
-                    "config": {"enabled": st["enabled"], "mode": st["mode"], "rules": st["rules"]},
-                    "reload_tabs": reload_tabs,
-                },
-            )
+            apply_payload: Dict[str, Any] = {
+                "config": {"enabled": st["enabled"], "mode": st["mode"], "rules": st["rules"]},
+            }
+            if reload_tabs:
+                # Only the hosts this call changed (Chrome adds any host whose live rule
+                # differs). Never the bare reload_tabs flag: older extensions read that as
+                # "reload every tab".
+                apply_payload["reload_hosts"] = sorted(set(added) | set(updated) | set(removed))
+            ok_br, br_resp = self._dispatch_chrome("apply_config", apply_payload)
             if ok_br and isinstance(br_resp, dict) and br_resp.get("ok"):
                 chrome_synced = True
                 reloaded_tabs = int(br_resp.get("reloadedTabs", 0))
@@ -3668,9 +3670,25 @@ def run_self_test() -> int:
                     engine.execute_tool("nds_bulk_rules", {"remove": ["reload-default.example"]})
                     check(
                         "auto_reload_on_bulk sets the reload_tabs default for nds_bulk_rules",
-                        [c.get("reload_tabs") for c in bulk_calls] == [True, False, False],
-                        detail=repr([c.get("reload_tabs") for c in bulk_calls]),
+                        [c.get("reload_hosts") for c in bulk_calls] == [["reload-default.example"], None, None],
+                        detail=repr([c.get("reload_hosts") for c in bulk_calls]),
                     )
+                    check(
+                        "nds_bulk_rules never sends the bare reload_tabs flag (old extensions reload every tab)",
+                        all("reload_tabs" not in c for c in bulk_calls),
+                    )
+                    bulk_calls.clear()
+                    engine.execute_tool("nds_bulk_rules", {"rules": {"touched-a.example": "dark", "touched-b.example": "light"}})
+                    engine.execute_tool(
+                        "nds_bulk_rules",
+                        {"rules": {"touched-a.example": "dark", "touched-b.example": "force"}, "remove": ["touched-c.example"], "reload_tabs": True},
+                    )
+                    check(
+                        "reload_tabs reloads only the hosts the call changed",
+                        bulk_calls[-1].get("reload_hosts") == ["touched-b.example"],
+                        detail=repr(bulk_calls[-1].get("reload_hosts")),
+                    )
+                    engine.execute_tool("nds_bulk_rules", {"remove": ["touched-a.example", "touched-b.example"]})
                     last_err = engine.build_status_payload()["bridge"]["last_bridge_error"]
                     check(
                         "A failed bridge command is reported as bridge.last_bridge_error",
