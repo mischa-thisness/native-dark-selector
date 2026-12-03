@@ -161,12 +161,16 @@ function ConvertTo-CmdLiteral([string]$Value) {
 $cmdPython = ConvertTo-CmdLiteral $PythonPath
 $cmdHostPy = ConvertTo-CmdLiteral $NativeHostPy
 $pyExecLine = "`"$cmdPython`" -u `"$cmdHostPy`" --extension-id $ExtensionId %*"
-$cmdContent = "@echo off`r`n$pyExecLine`r`n"
+# cmd.exe parses a batch file in the console's OEM code page, so a non-ASCII user or folder
+# name in a UTF-8 file would be mis-decoded. chcp 65001 switches the (private, hidden) console
+# to UTF-8 before the line holding the paths is read; cmd reads the file line by line.
+$cmdContent = "@echo off`r`nchcp 65001 >nul 2>&1`r`n$pyExecLine`r`n"
 [System.IO.File]::WriteAllText($LauncherCmd, $cmdContent, [System.Text.UTF8Encoding]::new($false))
 
 $manifestObj = [ordered]@{
   name            = $HostName
-  description     = 'Native Dark Selector — Local AI Agent & MCP Bridge'
+  # [char]0x2014 is an em dash: the script stays ASCII so Windows PowerShell 5.1 reads it correctly.
+  description     = "Native Dark Selector $([char]0x2014) Local AI Agent & MCP Bridge"
   path            = $LauncherCmd
   type            = 'stdio'
   allowed_origins = @("chrome-extension://$ExtensionId/")

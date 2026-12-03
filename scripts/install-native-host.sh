@@ -156,7 +156,7 @@ import json, sys
 name, path, ext_id = sys.argv[1:4]
 print(json.dumps({
     "name": name,
-    "description": "Native Dark Selector — Local AI Agent & MCP Bridge",
+    "description": "Native Dark Selector \u2014 Local AI Agent & MCP Bridge",
     "path": path,
     "type": "stdio",
     "allowed_origins": ["chrome-extension://%s/" % ext_id],

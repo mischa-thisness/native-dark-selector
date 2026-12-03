@@ -24,6 +24,8 @@ Enables instant live bidirectional sync with open Chrome tabs and starts `http:/
 .\scripts\install-native-host.ps1
 ```
 
+Windows PowerShell 5.1 blocks scripts under its default `Restricted` execution policy ("running scripts is disabled on this system"). In that case run the installer for this one invocation with `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-native-host.ps1` (or `pwsh` instead of `powershell` for PowerShell 7); add `-Uninstall` or other parameters at the end as usual.
+
 ```bash
 # macOS / Linux (Chrome, Chromium, Brave, Edge — user scope)
 ./scripts/install-native-host.sh
