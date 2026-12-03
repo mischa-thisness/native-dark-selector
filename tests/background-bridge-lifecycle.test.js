@@ -111,3 +111,41 @@ test("a missing host registration is reported as not installed without retries",
   assert.strictEqual((await status(bg)).status, "not_installed");
   assert.deepStrictEqual(bg.timers.pending, []);
 });
+
+test("hello announces the protocol version and a host without the field is accepted as protocol 1", async () => {
+  const bg = loadBackground({ grantedPermissions: ["nativeMessaging"], fakeTimers: true });
+  await settle();
+  const hello = bg.ports[0].posted.find((m) => m.type === "hello");
+  assert.ok(hello, "no hello was sent");
+  assert.strictEqual(hello.protocol, 1);
+  await bg.ports[0].deliver({ type: "hello_ack", hostVersion: "1.1.0", serverUrl: null, httpListening: false });
+  const info = await status(bg);
+  assert.strictEqual(info.status, "connected");
+  assert.strictEqual(info.hostProtocol, 1);
+  assert.strictEqual(info.hostVersion, "1.1.0");
+});
+
+test("a host speaking another protocol is dropped, not retried, and gets no commands run", async () => {
+  const bg = loadBackground({ grantedPermissions: ["nativeMessaging"], fakeTimers: true });
+  await settle();
+  const port = bg.ports[0];
+  await port.deliver({ type: "hello_ack", protocol: 2, hostVersion: "9.0.0", serverUrl: null });
+  const info = await status(bg);
+  assert.strictEqual(info.status, "incompatible");
+  assert.match(info.lastError, /9\.0\.0.*protocol 2.*protocol 1/);
+  assert.strictEqual(port.disconnected, true, "the incompatible port was left open");
+  assert.deepStrictEqual(bg.timers.pending, [], "an incompatible host is relaunched");
+  await settle();
+  assert.strictEqual(bg.stored.session.nds_bridge_halt.status, "incompatible");
+
+  port.posted.length = 0;
+  await port.deliver({ type: "command", reqId: "x", command: "set_paused", payload: { paused: true } });
+  assert.deepStrictEqual(port.posted, [], "a command from the dropped port was executed");
+
+  // A host that refused our hello (protocolOk false) is treated the same way after a retry.
+  const reply = bg.send({ type: "RECONNECT_BRIDGE" }, POPUP_SENDER);
+  await settle();
+  assert.strictEqual(bg.ports.length, 2);
+  await bg.ports[1].deliver({ type: "hello_ack", protocol: 1, protocolOk: false, hostVersion: "1.1.0" });
+  assert.strictEqual((await reply).status, "incompatible");
+});

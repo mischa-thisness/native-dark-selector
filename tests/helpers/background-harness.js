@@ -123,7 +123,10 @@ function loadBackground(options) {
           postMessage(msg) {
             port.posted.push(JSON.parse(JSON.stringify(msg)));
           },
-          disconnect() {},
+          disconnected: false,
+          disconnect() {
+            port.disconnected = true;
+          },
           /* Deliver a host -> extension message; resolves when every listener has finished. */
           deliver(msg) {
             return Promise.all(port.onMessage.listeners.map((fn) => fn(msg)));

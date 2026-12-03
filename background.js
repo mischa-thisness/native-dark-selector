@@ -11,11 +11,15 @@ const NATIVE_HOST_NAME = "com.native_dark_selector.host";
 // The bridge is opt-in: nativeMessaging is an optional permission that the popup's MCP chip
 // requests. Without it the worker never launches the native host.
 const BRIDGE_PERMISSION = { permissions: ["nativeMessaging"] };
+// Version of the extension <-> host frames (mcp/PROTOCOL.md), sent in hello and checked against
+// hello_ack. Bump it together with NATIVE_PROTOCOL_VERSION in mcp/native_host.py.
+const NATIVE_PROTOCOL_VERSION = 1;
 
 let nativePort = null;
 // "disabled" (nativeMessaging not granted) | "connecting" (port open, no hello_ack yet) |
 // "connected" | "not_installed" | "disconnected" (a retry is scheduled) |
-// "error" (the host kept exiting at startup; retried only on an MCP click or browser start)
+// "error" (the host kept exiting at startup; retried only on an MCP click or browser start) |
+// "incompatible" (the host speaks another protocol version; not retried until a forced retry)
 let bridgeStatus = "disconnected";
 // Only what the host reported in hello_ack: null until then, and null when the host could
 // not bind its HTTP port (it then runs sync only).
@@ -23,6 +27,8 @@ let bridgeServerUrl = null;
 let bridgeHttpListening = null;
 let bridgeLastError = null;
 let bridgeConfigErrors = [];
+let bridgeHostVersion = null; // hostVersion and protocol from the last hello_ack
+let bridgeHostProtocol = null;
 const bridgeStatusWaiters = [];
 let reconnectTimer = null;
 let reconnectAttempt = 0;
@@ -630,13 +636,14 @@ function clearReconnectTimer() {
 
 /* Stop retrying a host that cannot start; only a forced retry (MCP click, browser start,
  * permission granted) connects again. */
-function haltNativeBridge(reason) {
+function haltNativeBridge(reason, status) {
+  const haltStatus = status || "error";
   clearReconnectTimer();
   bridgeLastError = reason;
-  setBridgeStatus("error");
+  setBridgeStatus(haltStatus);
   const area = chrome.storage && chrome.storage.session;
   if (area) {
-    area.set({ [BRIDGE_HALT_KEY]: { error: reason, at: new Date().toISOString() } }).catch((err) => {
+    area.set({ [BRIDGE_HALT_KEY]: { status: haltStatus, error: reason, at: new Date().toISOString() } }).catch((err) => {
       NDS.logDebug("bridge halt save", err);
     });
   }
@@ -673,7 +680,11 @@ function bridgeStatusInfo() {
     httpListening: bridgeHttpListening,
     lastError: bridgeLastError,
     configErrors: bridgeConfigErrors,
-    hostName: NATIVE_HOST_NAME
+    hostName: NATIVE_HOST_NAME,
+    hostVersion: bridgeHostVersion,
+    hostProtocol: bridgeHostProtocol,
+    extensionVersion: chrome.runtime.getManifest().version,
+    protocol: NATIVE_PROTOCOL_VERSION
   };
 }
 
@@ -709,7 +720,7 @@ function waitForBridgeOutcome(timeoutMs) {
 
 function connectNativeBridge(forceRetry) {
   if (nativePort) return true;
-  if ((bridgeStatus === "not_installed" || bridgeStatus === "error") && !forceRetry) return false;
+  if (["not_installed", "error", "incompatible"].includes(bridgeStatus) && !forceRetry) return false;
   if (forceRetry) {
     // A user or browser action: start a fresh round of retries.
     clearReconnectTimer();
@@ -731,9 +742,34 @@ function connectNativeBridge(forceRetry) {
 
     port.onMessage.addListener(async (msg) => {
       if (!msg || typeof msg !== "object") return;
+      // Nothing from a port this worker dropped (incompatible host, permission revoked) is used.
+      if (nativePort !== port) return;
       if (msg.type === "hello_ack") {
         // The retry counter is reset when this connection has stayed up (see onDisconnect),
         // not here: a host that acks and then dies at once is still failing at startup.
+        bridgeHostVersion = typeof msg.hostVersion === "string" ? msg.hostVersion.slice(0, 32) : null;
+        // A host from before the field existed speaks protocol 1; a malformed value is unknown.
+        bridgeHostProtocol =
+          msg.protocol === undefined ? 1 : Number.isInteger(msg.protocol) ? msg.protocol : null;
+        if (bridgeHostProtocol !== NATIVE_PROTOCOL_VERSION || msg.protocolOk === false) {
+          // Neither side can read the other's frames reliably: drop the port (the host then
+          // exits) and do not relaunch it until the user retries after updating.
+          nativePort = null;
+          lastActiveTabKey = null;
+          try {
+            port.disconnect();
+          } catch (err) {
+            NDS.logDebug("native port disconnect", err);
+          }
+          bridgeServerUrl = null;
+          bridgeHttpListening = null;
+          haltNativeBridge(
+            `native host ${bridgeHostVersion || "?"} speaks protocol ${bridgeHostProtocol === null ? "unknown" : bridgeHostProtocol}, ` +
+              `this extension ${chrome.runtime.getManifest().version} speaks protocol ${NATIVE_PROTOCOL_VERSION}`,
+            "incompatible"
+          );
+          return;
+        }
         bridgeConnectedAt = Date.now();
         applyHostHttpState(msg);
         bridgeConfigErrors = Array.isArray(msg.configErrors) ? msg.configErrors.map(String).slice(0, 10) : [];
@@ -816,6 +852,7 @@ function connectNativeBridge(forceRetry) {
       const [activeTab, profileId] = await Promise.all([getActiveTabSnapshot(cfg), getProfileId()]);
       postToNative({
         type: "hello",
+        protocol: NATIVE_PROTOCOL_VERSION,
         extensionVersion: chrome.runtime.getManifest().version,
         profileId,
         config: cfg,
@@ -860,7 +897,7 @@ async function startNativeBridge(forceRetry) {
       // An earlier worker in this browser session gave up on the host; do not relaunch it.
       clearReconnectTimer();
       bridgeLastError = typeof halt.error === "string" && halt.error ? halt.error : "Native host kept exiting";
-      setBridgeStatus("error");
+      setBridgeStatus(halt.status === "incompatible" ? "incompatible" : "error");
       return false;
     }
   }
@@ -888,6 +925,8 @@ function stopNativeBridge() {
   bridgeHttpListening = null;
   bridgeLastError = null;
   bridgeConfigErrors = [];
+  bridgeHostVersion = null;
+  bridgeHostProtocol = null;
   setBridgeStatus("disabled");
 }
 

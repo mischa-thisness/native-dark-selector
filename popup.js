@@ -298,6 +298,15 @@
           "scripts/install-native-host, then click MCP to retry."
       };
     }
+    if (status === "incompatible") {
+      return {
+        live: false,
+        text:
+          `Native MCP host is incompatible with this extension` +
+          `${info.lastError ? ` (${info.lastError})` : ""}. Reload the extension and re-run ` +
+          "scripts/install-native-host from the same release, then click MCP to retry."
+      };
+    }
     if (status === "not_installed") {
       return {
         live: false,
@@ -316,7 +325,7 @@
     if (!bridgeStatusBtn) return;
     const { live, text } = describeBridge(info);
     const syncOnly = Boolean(info && info.status === "connected" && !live);
-    const failed = Boolean(info && info.status === "error");
+    const failed = Boolean(info && (info.status === "error" || info.status === "incompatible"));
     bridgeStatusBtn.classList.toggle("connected", live);
     bridgeStatusBtn.classList.toggle("error", failed);
     bridgeStatusBtn.textContent = live ? "MCP Live" : syncOnly ? "MCP Sync" : failed ? "MCP Error" : "MCP";

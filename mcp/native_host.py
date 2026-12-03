@@ -141,6 +141,20 @@ from native_dark_mcp import (  # noqa: E402
 MAX_NATIVE_MSG_BYTES = 1024 * 1024
 _DISCARD_CHUNK_BYTES = 64 * 1024
 
+# Version of the extension <-> host frames documented in mcp/PROTOCOL.md. Sent in hello and
+# hello_ack; bump it (here and NATIVE_PROTOCOL_VERSION in background.js) on any change that an
+# older peer would misread. A hello without the field comes from a build that predates the
+# field and speaks protocol 1.
+NATIVE_PROTOCOL_VERSION = 1
+
+
+def hello_protocol(msg: Dict[str, Any]) -> Optional[int]:
+    """The protocol a hello announces; None when the field is malformed."""
+    value = msg.get("protocol", 1)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
 # serve_forever() poll interval for the HTTP bridge thread (socketserver's default is 0.5 s).
 HTTP_POLL_INTERVAL = 5.0
 
@@ -303,6 +317,9 @@ class NativeHostBridge:
         self._http_state_lock = threading.Lock()
         self._hello_acked = False
         self._profile_id: Optional[str] = None
+        # Set when the extension's hello announced a protocol this host does not speak: the
+        # session then carries no commands or syncs, and agents get offline mode.
+        self._protocol_mismatch: Optional[str] = None
         # hello and state_sync write state.json under the engine's mutation lock, which a tool
         # call may hold while it waits for a command_result from this very stream. They are
         # applied in arrival order by a worker thread, so the read loop never waits on that lock.
@@ -315,6 +332,8 @@ class NativeHostBridge:
             self.server_url = server_url
             if not self._hello_acked:
                 return  # hello_ack, still to come, carries it
+            if self._protocol_mismatch is not None:
+                return  # the extension was told this session is unusable
             write_native_message(
                 self.out_stream,
                 self._write_lock,
@@ -329,9 +348,11 @@ class NativeHostBridge:
             )
 
     def is_connected(self) -> bool:
-        return self._connected
+        return self._connected and self._protocol_mismatch is None
 
     def send_command(self, command: str, payload: Dict[str, Any], timeout: float = 2.5) -> Tuple[bool, Dict[str, Any]]:
+        if self._protocol_mismatch is not None:
+            return False, {"ok": False, "error": "protocol_mismatch", "message": self._protocol_mismatch}
         if not self._connected:
             return False, {"ok": False, "error": "chrome_not_connected"}
         req_id = uuid.uuid4().hex[:12]
@@ -420,6 +441,8 @@ class NativeHostBridge:
                 self._write_lock,
                 {
                     "type": "hello_ack",
+                    "protocol": NATIVE_PROTOCOL_VERSION,
+                    "protocolOk": True,
                     "hostVersion": SERVER_VERSION,
                     # null when the HTTP port could not be bound: the host then runs sync only
                     # and sends bridge_status if a background retry binds it later.
@@ -435,8 +458,42 @@ class NativeHostBridge:
             self._hello_acked = True
         self.engine.broadcast_sse("chrome_connected", self.engine.build_status_payload(refresh=False))
 
+    def _refuse_hello(self, msg: Dict[str, Any], protocol: Optional[int]) -> None:
+        """Answer a hello from an incompatible extension without reading its config."""
+        reason = (
+            f"extension {str(msg.get('extensionVersion') or '?')[:32]} speaks native protocol "
+            f"{protocol if protocol is not None else 'unknown'}, this host {SERVER_VERSION} speaks "
+            f"{NATIVE_PROTOCOL_VERSION}; reload the extension and re-run the installer from the same release"
+        )
+        self._protocol_mismatch = reason
+        self.engine.last_bridge_error = {"command": "hello", "error": "protocol_mismatch", "ts_utc": utc_now_iso()}
+        LOG.error("Native protocol mismatch: %s.", reason)
+        with self._http_state_lock:
+            write_native_message(
+                self.out_stream,
+                self._write_lock,
+                {
+                    "type": "hello_ack",
+                    "protocol": NATIVE_PROTOCOL_VERSION,
+                    "protocolOk": False,
+                    "hostVersion": SERVER_VERSION,
+                    "serverUrl": None,
+                    "httpListening": False,
+                    "httpError": "protocol_mismatch",
+                    "ts": utc_now_iso(),
+                },
+            )
+            self._hello_acked = True
+
     def _apply_sync_message(self, msg: Dict[str, Any]) -> None:
         """hello or state_sync, on the sync worker thread, under the engine's mutation lock."""
+        if msg.get("type") == "hello":
+            protocol = hello_protocol(msg)
+            if protocol != NATIVE_PROTOCOL_VERSION:
+                self._refuse_hello(msg, protocol)
+                return
+        if self._protocol_mismatch is not None:
+            return  # frames of an unknown protocol never reach state.json
         with self.engine.mutate():
             if msg.get("type") == "hello":
                 self._reconcile_on_hello(msg)
@@ -467,6 +524,8 @@ class NativeHostBridge:
             return
 
         if mtype == "active_tab_update":
+            if self._protocol_mismatch is not None:
+                return
             self._connected = True
             self.engine.update_active_tab(msg.get("activeTab"))
             return
@@ -564,7 +623,36 @@ def run_self_test() -> int:
         assert ack is not None and ack.get("type") == "hello_ack", f"Bad hello_ack: {ack}"
         assert st["rules"].get("docs.google.com") == "light", f"State did not sync: {st}"
         assert ack.get("configOk") is True and ack.get("configErrors") == [], f"Bad config report: {ack}"
+        # This hello has no "protocol" field (a build from before it existed): accepted as protocol 1.
+        assert ack.get("protocol") == NATIVE_PROTOCOL_VERSION and ack.get("protocolOk") is True, f"Bad protocol: {ack}"
         print("[PASS] Native Messaging 4-byte framing + hello/hello_ack + state sync")
+
+        # 1-proto. An extension speaking another protocol is told so; nothing it sent is applied
+        rules_before = dict(engine.load_state()["rules"])
+        for bad_proto in (NATIVE_PROTOCOL_VERSION + 1, "1"):
+            alien = dict(hello, protocol=bad_proto, config={"enabled": True, "mode": "blocklist", "rules": {"alien.example": "force"}})
+            raw_alien = json.dumps(alien).encode("utf-8")
+            sync_alien = json.dumps({"type": "state_sync", "config": alien["config"]}).encode("utf-8")
+            alien_out = io.BytesIO()
+            alien_bridge = NativeHostBridge(
+                engine,
+                io.BytesIO(b"".join(struct.pack("<I", len(b)) + b for b in (raw_alien, sync_alien))),
+                alien_out,
+                server_url="http://127.0.0.1:18435/mcp",
+            )
+            alien_bridge.run_loop()
+            alien_out.seek(0)
+            alien_ack = read_native_message(alien_out)
+            assert alien_ack is not None and alien_ack.get("type") == "hello_ack", f"No hello_ack: {alien_ack}"
+            assert alien_ack.get("protocolOk") is False and alien_ack.get("protocol") == NATIVE_PROTOCOL_VERSION, alien_ack
+            assert alien_ack.get("serverUrl") is None, f"Incompatible session advertised a URL: {alien_ack}"
+            assert engine.load_state()["rules"] == rules_before, "Frames of an unknown protocol reached state.json"
+            ok_cmd, res_cmd = alien_bridge.send_command("get_config", {})
+            assert not ok_cmd and res_cmd.get("error") == "protocol_mismatch", res_cmd
+            assert not alien_bridge.is_connected()
+        assert engine.build_status_payload()["bridge"]["last_bridge_error"]["error"] == "protocol_mismatch"
+        engine.last_bridge_error = None
+        print("[PASS] hello with another protocol version is refused without touching state")
 
         # 1a. A host that could not bind its HTTP port says so instead of advertising a URL
         engine.set_http_listener(False, "OSError: port in use")
