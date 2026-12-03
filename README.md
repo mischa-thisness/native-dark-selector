@@ -281,7 +281,7 @@ Customize anytime at `chrome://extensions/shortcuts` (or click **Shortcuts** in 
 
 ## Configuration (`~/.config/native-dark-selector/config.json`)
 
-The Chrome extension works with zero configuration. When using the optional MCP / Native Messaging bridge, runtime settings live outside the repository at `~/.config/native-dark-selector/config.json` (schema in [config/config.example.json](config/config.example.json)) and synced rule state at `~/.config/native-dark-selector/state.json`.
+The Chrome extension works with zero configuration. When using the optional MCP / Native Messaging bridge, runtime settings live outside the repository at `~/.config/native-dark-selector/config.json` (schema in [config/config.example.json](config/config.example.json)) and each browser profile's synced rule state at `~/.config/native-dark-selector/profiles/<profile-id>/state.json`.
 
 | Key | Env Override | Default | Description |
 |---|---|---|---|
@@ -303,7 +303,7 @@ The Chrome extension works with zero configuration. When using the optional MCP 
 - An invalid `http_port` (not an integer from 1 to 65535), `http_host`, `extension_id` or `auto_reload_on_bulk` falls back to its default with a warning. Unknown keys are ignored with a warning; the retired `native_host_name` key is ignored silently.
 - `http_host` may be an IPv6 literal such as `"::1"`; URLs are printed with brackets (`http://[::1]:18435/mcp`).
 
-**Several browsers or profiles.** The installer registers the same host for Chrome, Edge, Brave and Chromium, and every browser profile that runs the extension starts its own host. They all share one `state.json` and one HTTP port: the first host to start owns the port, the others run sync-only (`nds_status` shows `bridge.http_listening: false`), and `state.json` mirrors whichever browser synced last. Use a single browser profile with the bridge, or give each its own `NDS_STATE_DIR` and `http_port`.
+**Several browsers or profiles.** The installer registers the same host for Chrome, Edge, Brave and Chromium, and every browser profile that runs the extension starts its own host. Each profile generates a random id (kept in `chrome.storage.local`, never synced) and sends it in `hello`; the host then keeps that profile's rule mirror in `profiles/<profile-id>/state.json`, so profiles never read or overwrite each other's rules. Only one host can own the HTTP port (on Windows the bridge binds with `SO_EXCLUSIVEADDRUSE`): the others run sync-only, report `serverUrl: null` to the extension (the popup shows **MCP Sync**) and `bridge.http_listening: false` in `nds_status`. Agents always act on the profile whose host owns the port (`bridge.profile_id` in `nds_status`); stdio offline mode uses the profile recorded in `profiles/active-profile.json`. On upgrade, the first profile to connect adopts the shared `state.json` of older releases, including offline agent edits not yet pushed into Chrome. To serve several profiles to agents at once, give each its own `NDS_STATE_DIR` and `http_port`.
 
 ---
 

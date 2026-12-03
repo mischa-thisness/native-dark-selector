@@ -309,6 +309,39 @@ def default_state_dir() -> Path:
     return Path.home() / ".config" / "native-dark-selector"
 
 
+# Each browser profile keeps its own rule mirror in <state_dir>/profiles/<profile-id>/state.json.
+# The extension generates the id once (chrome.storage.local) and sends it in hello. The host
+# that owns the HTTP port records its profile in profiles/active-profile.json, which is what
+# stdio offline mode and a standalone --http server read. config.json and audit.log stay shared.
+PROFILES_DIR_NAME = "profiles"
+ACTIVE_PROFILE_FILE = "active-profile.json"
+PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{7,63}$")
+
+
+def clean_profile_id(raw: Any) -> Optional[str]:
+    """The profile id from hello, or None when absent or malformed (never a path component risk)."""
+    if not isinstance(raw, str):
+        return None
+    pid = raw.strip().lower()
+    return pid if PROFILE_ID_RE.match(pid) else None
+
+
+def profile_state_dir(state_dir: Path, profile_id: str) -> Path:
+    return Path(state_dir) / PROFILES_DIR_NAME / profile_id
+
+
+def read_active_profile(state_dir: Path) -> Optional[str]:
+    """The profile whose host last owned the HTTP port, or None (then the legacy shared file is used)."""
+    try:
+        raw = json.loads((Path(state_dir) / PROFILES_DIR_NAME / ACTIVE_PROFILE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    pid = clean_profile_id(raw.get("profile_id")) if isinstance(raw, dict) else None
+    if pid is None or not profile_state_dir(state_dir, pid).is_dir():
+        return None
+    return pid
+
+
 def default_port() -> int:
     raw = os.environ.get("NDS_MCP_PORT", "").strip()
     if raw.isdigit():
@@ -1243,7 +1276,14 @@ class NdsEngine:
         bridge_connected_fn: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.state_dir = Path(state_dir) if state_dir is not None else default_state_dir()
-        self.state_path = self.state_dir / "state.json"
+        # Until a native host learns its own profile from hello: the profile that last owned
+        # the HTTP port, else the shared state.json of releases before per-profile state.
+        self.profile_id: Optional[str] = read_active_profile(self.state_dir)
+        self.state_path = (
+            profile_state_dir(self.state_dir, self.profile_id) / "state.json"
+            if self.profile_id
+            else self.state_dir / "state.json"
+        )
         self.config_path = self.state_dir / "config.json"
         self.runtime_mode = runtime_mode
         self._bridge_callback = bridge_callback
@@ -1278,6 +1318,48 @@ class NdsEngine:
     def set_http_listener(self, listening: bool, error: Optional[str] = None) -> None:
         self.http_listening = listening
         self.http_error = error
+
+    def use_profile(self, profile_id: Optional[str]) -> None:
+        """Point state.json at this browser profile's own directory (native host, on hello).
+
+        None (an extension build that sends no profile id) keeps the legacy shared file. The
+        first profile to connect after an upgrade adopts the shared state.json of older
+        releases, including any offline agent edits still waiting to be pushed into Chrome.
+        """
+        with self._lock:
+            if profile_id is None:
+                self.profile_id = None
+                self.state_path = self.state_dir / "state.json"
+                return
+            pdir = profile_state_dir(self.state_dir, profile_id)
+            target = pdir / "state.json"
+            legacy = self.state_dir / "state.json"
+            if not target.exists() and legacy.exists():
+                try:
+                    ensure_private_dir(pdir)
+                    os.rename(legacy, target)
+                    LOG.info("Moved the shared state.json of an older release to profile %s.", profile_id)
+                except OSError as exc:
+                    LOG.warning("Could not move the shared state.json to profile %s (%s)", profile_id, type(exc).__name__)
+            else:
+                ensure_private_dir(pdir)
+            self.profile_id = profile_id
+            self.state_path = target
+        if self.http_listening:
+            self.mark_active_profile()
+
+    def mark_active_profile(self) -> None:
+        """Record that this process serves HTTP for its profile (read by stdio offline mode)."""
+        pid = self.profile_id
+        if not pid:
+            return
+        try:
+            atomic_write_json(
+                self.state_dir / PROFILES_DIR_NAME / ACTIVE_PROFILE_FILE,
+                {"profile_id": pid, "updated_at": utc_now_iso()},
+            )
+        except OSError as exc:
+            LOG.warning("Could not record the active profile (%s)", type(exc).__name__)
 
     def attach_bridge(
         self,
@@ -1613,6 +1695,8 @@ class NdsEngine:
                 # None when this process does not serve HTTP itself (stdio mode).
                 "http_listening": self.http_listening,
                 "http_error": self.http_error,
+                # Browser profile whose rules this state mirrors (None: legacy shared file).
+                "profile_id": self.profile_id,
                 "last_bridge_error": copy.deepcopy(self.last_bridge_error),
             },
             "active_tab": self.get_active_tab() if connected else None,
@@ -2446,8 +2530,17 @@ class NdsEngine:
 
 
 class NdsHttpServer(http.server.ThreadingHTTPServer):
-    allow_reuse_address = True
+    # On Windows SO_REUSEADDR lets a second socket bind a port that is already listening, so
+    # two browser profiles would both "own" the bridge. Use SO_EXCLUSIVEADDRUSE there instead,
+    # like socket.create_server does; POSIX keeps SO_REUSEADDR (it only skips TIME_WAIT).
+    allow_reuse_address = os.name != "nt"
     daemon_threads = True
+
+    def server_bind(self) -> None:
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if os.name == "nt" and exclusive is not None:
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        super().server_bind()
 
     def __init__(self, server_address: Tuple[str, int], engine: NdsEngine) -> None:
         self.engine = engine
@@ -4038,6 +4131,18 @@ def run_self_test() -> int:
                         alt_server.shutdown()
                         alt_server.server_close()
                 engine.set_bound_url("127.0.0.1", port)  # the second server re-pointed it
+
+                # A second bridge (another browser profile) must fail to bind a listening port,
+                # on Windows too, where SO_REUSEADDR would let both sockets listen.
+                dup_server: Optional[NdsHttpServer] = None
+                try:
+                    dup_server = NdsHttpServer(("127.0.0.1", port), engine)
+                except OSError:
+                    dup_server = None
+                if dup_server is not None:
+                    dup_server.server_close()
+                check("A second bridge cannot bind a port that is already listening", dup_server is None)
+                engine.set_bound_url("127.0.0.1", port)
 
                 check(
                     "Loopback binds always allowed",

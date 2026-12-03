@@ -91,6 +91,12 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
     rm -f "$STATE_FILE"
     echo "Removed bridge state: $STATE_FILE"
   fi
+  # Per-profile rule mirrors (profiles/<profile-id>/state.json) and the active-profile marker.
+  PROFILES_DIR="${STATE_DIR}/profiles"
+  if [[ -d "$PROFILES_DIR" ]]; then
+    rm -rf -- "$PROFILES_DIR"
+    echo "Removed per-profile bridge state: $PROFILES_DIR"
+  fi
   for f in "${STATE_DIR}/config.json" "${STATE_DIR}"/native-host.log* "${STATE_DIR}"/audit.log*; do
     [[ -f "$f" ]] || continue
     if [[ "$PURGE" -eq 1 ]]; then

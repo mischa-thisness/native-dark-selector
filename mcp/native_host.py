@@ -44,10 +44,14 @@ from native_dark_mcp import (  # noqa: E402
     SERVER_VERSION,
     NdsEngine,
     NdsHttpServer,
+    atomic_write_json,
+    clean_profile_id,
     configure_logging,
     default_port,
     default_state_dir,
     http_base_url,
+    profile_state_dir,
+    read_active_profile,
     remote_bind_error,
     sanitize_extension_config,
     utc_now_iso,
@@ -250,6 +254,11 @@ class NativeHostBridge:
         return ok, res
 
     def _reconcile_on_hello(self, msg: Dict[str, Any]) -> None:
+        # Every browser profile has its own state.json; never mix one profile's rules into another's.
+        profile_id = clean_profile_id(msg.get("profileId"))
+        if profile_id is None:
+            LOG.warning("hello carried no valid profileId (older extension build); using the shared state.json.")
+        self.engine.use_profile(profile_id)
         chrome_cfg = sanitize_extension_config(msg.get("config"))
         active_tab = msg.get("activeTab")
         ext_ver = msg.get("extensionVersion")
@@ -309,6 +318,7 @@ class NativeHostBridge:
                 "serverUrl": self.server_url,
                 "httpListening": bool(self.engine.http_listening),
                 "httpError": self.engine.http_error,
+                "profileId": profile_id,
                 "configOk": not checked.errors,
                 "configErrors": list(checked.errors),
                 "ts": utc_now_iso(),
@@ -380,6 +390,7 @@ def run_self_test() -> int:
         hello = {
             "type": "hello",
             "extensionVersion": "1.1.0",
+            "profileId": "0f0e0d0c-test-profile-main",
             "config": {"enabled": True, "mode": "blocklist", "rules": {"docs.google.com": "light"}},
             "activeTab": {
                 "hostname": "docs.google.com",
@@ -481,6 +492,42 @@ def run_self_test() -> int:
             assert sent_types == ["hello_ack"], f"Agent edits were pushed with the kill switch off: {sent_types}"
             assert "agent-edit.example" not in ks_rules and ks_rules.get("docs.google.com") == "light", ks_rules
         print("[PASS] Kill switch off: pending offline agent edits are dropped, Chrome's config is kept")
+
+        # 1d. Each browser profile keeps its own state.json; the HTTP owner is recorded for stdio
+        with tempfile.TemporaryDirectory(prefix="nds-native-host-prof-") as pr_tmp:
+            pr_dir = Path(pr_tmp)
+            atomic_write_json(
+                pr_dir / "state.json",
+                {"enabled": True, "mode": "blocklist", "rules": {"legacy.example": "dark"}, "updated_by": "chrome_hello"},
+            )
+            pid_a, pid_b = "aaaaaaaa-profile-a", "bbbbbbbb-profile-b"
+
+            def hello_for(pid: str, rules: Dict[str, str]) -> bytes:
+                body = dict(hello, profileId=pid, config={"enabled": True, "mode": "blocklist", "rules": rules})
+                return frame(json.dumps(body).encode("utf-8"))
+
+            eng_a = NdsEngine(state_dir=pr_dir, runtime_mode="http")
+            eng_a.set_http_listener(True)  # profile A owns the HTTP port
+            a_out = io.BytesIO()
+            NativeHostBridge(eng_a, io.BytesIO(hello_for(pid_a, {"a.example": "light"})), a_out, server_url=None).run_loop()
+            assert not (pr_dir / "state.json").exists(), "The shared state.json of an older release was not migrated"
+            a_out.seek(0)
+            assert (read_native_message(a_out) or {}).get("profileId") == pid_a, "hello_ack does not echo the profile"
+
+            eng_b = NdsEngine(state_dir=pr_dir, runtime_mode="http")
+            eng_b.set_http_listener(False, "OSError: port in use")  # profile B runs sync only
+            NativeHostBridge(eng_b, io.BytesIO(hello_for(pid_b, {"b.example": "force"})), io.BytesIO(), server_url=None).run_loop()
+
+            a_rules = json.loads((profile_state_dir(pr_dir, pid_a) / "state.json").read_text(encoding="utf-8"))["rules"]
+            b_rules = json.loads((profile_state_dir(pr_dir, pid_b) / "state.json").read_text(encoding="utf-8"))["rules"]
+            assert a_rules == {"a.example": "light"} and b_rules == {"b.example": "force"}, (a_rules, b_rules)
+            assert read_active_profile(pr_dir) == pid_a, "A sync-only host took over the active profile"
+            offline = NdsEngine(state_dir=pr_dir, runtime_mode="stdio")
+            assert offline.load_state()["rules"] == {"a.example": "light"}, "stdio offline mode reads the wrong profile"
+            assert eng_b.build_status_payload()["bridge"]["profile_id"] == pid_b
+            assert clean_profile_id("../../etc/passwd") is None and clean_profile_id("short") is None
+            assert clean_profile_id(" ABCDEF12-x ") == "abcdef12-x"
+        print("[PASS] Per-profile state: profiles never share state.json; legacy file migrates; HTTP owner recorded")
 
         # 2. Verify bidirectional live command dispatch -> Chrome command_result roundtrip using OS pipes
         c2h_r_fd, c2h_w_fd = os.pipe()

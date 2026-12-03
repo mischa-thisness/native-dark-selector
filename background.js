@@ -27,6 +27,33 @@ const ACTIVE_TAB_PUSH_DELAY_MS = 250;
 let activeTabPushTimer = null;
 let lastActiveTabKey = null; // JSON of the last snapshot posted on the current port
 
+/* Random id for this browser profile, kept in chrome.storage.local (never synced). The native
+ * host keeps each profile's state in its own directory, so two profiles or browsers running the
+ * extension never read or overwrite each other's rules. */
+const PROFILE_ID_KEY = "nds_profile_id";
+const PROFILE_ID_RE = /^[a-z0-9][a-z0-9-]{7,63}$/;
+let profileIdPromise = null;
+
+function getProfileId() {
+  if (!profileIdPromise) {
+    profileIdPromise = (async () => {
+      try {
+        const res = await chrome.storage.local.get(PROFILE_ID_KEY);
+        const existing = res && res[PROFILE_ID_KEY];
+        if (typeof existing === "string" && PROFILE_ID_RE.test(existing)) return existing;
+        const id = crypto.randomUUID();
+        await chrome.storage.local.set({ [PROFILE_ID_KEY]: id });
+        return id;
+      } catch (err) {
+        NDS.logDebug("profile id", err);
+        profileIdPromise = null; // try again on the next hello
+        return null;
+      }
+    })();
+  }
+  return profileIdPromise;
+}
+
 async function loadConfig() {
   const res = await chrome.storage.sync.get(NDS.STORAGE_KEY);
   return NDS.sanitizeConfig(res && res[NDS.STORAGE_KEY]);
@@ -602,10 +629,11 @@ function connectNativeBridge(forceRetry) {
 
     // Send initial hello snapshot so the native host reconciles state immediately
     loadConfig().then(async (cfg) => {
-      const activeTab = await getActiveTabSnapshot(cfg);
+      const [activeTab, profileId] = await Promise.all([getActiveTabSnapshot(cfg), getProfileId()]);
       postToNative({
         type: "hello",
         extensionVersion: chrome.runtime.getManifest().version,
+        profileId,
         config: cfg,
         activeTab,
         updatedAt: new Date().toISOString()

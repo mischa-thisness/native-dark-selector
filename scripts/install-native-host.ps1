@@ -55,6 +55,12 @@ if ($Uninstall) {
     Remove-Item -LiteralPath $StateFile -Force
     Write-Host "Removed bridge state: $StateFile"
   }
+  # Per-profile rule mirrors (profiles\<profile-id>\state.json) and the active-profile marker.
+  $ProfilesDir = Join-Path $StateDir 'profiles'
+  if (Test-Path -LiteralPath $ProfilesDir) {
+    Remove-Item -LiteralPath $ProfilesDir -Recurse -Force
+    Write-Host "Removed per-profile bridge state: $ProfilesDir"
+  }
   $Leftovers = @(Join-Path $StateDir 'config.json') + @(
     Get-ChildItem -LiteralPath $StateDir -Filter 'native-host.log*' -File -ErrorAction SilentlyContinue |
       ForEach-Object { $_.FullName }
