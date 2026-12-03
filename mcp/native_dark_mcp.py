@@ -38,6 +38,7 @@ import os
 import queue
 import re
 import secrets
+import select
 import socket
 import sys
 import tempfile
@@ -3248,6 +3249,19 @@ class BridgeNoReply(Exception):
     """The request may have reached the live bridge, but no complete reply came back."""
 
 
+def _connection_dropped(conn: http.client.HTTPConnection) -> bool:
+    """True if an idle kept-alive connection was closed by the server. The bridge never sends
+    unsolicited data, so a readable idle socket means EOF or a reset."""
+    sock = conn.sock
+    if sock is None:
+        return True
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+    except (OSError, ValueError):
+        return True
+    return bool(readable)
+
+
 class BridgeUntrusted(Exception):
     """Something answers at the bridge URL but did not prove it holds the token: nothing was sent."""
 
@@ -3374,8 +3388,11 @@ class LiveBridgeProxy:
         now = time.monotonic()
         if self._conn is None and now < self._offline_until:
             raise BridgeUnreachable("bridge was unreachable moments ago")
-        if self._conn is not None and now - self._last_used > self.idle_reconnect:
-            self.close()  # the server may be about to drop it; never reuse a possibly stale connection
+        if self._conn is not None and (now - self._last_used > self.idle_reconnect or _connection_dropped(self._conn)):
+            # Idle too long (the server may be about to drop it), or the server already closed it
+            # (e.g. the native host restarted): reconnect instead of sending into a dead socket,
+            # which would end as BridgeNoReply although nothing ran.
+            self.close()
         if self._conn is None:
             self._conn = self._connect()
         conn = self._conn
@@ -4773,6 +4790,57 @@ def run_self_test() -> int:
                     detail=repr(outs),
                 )
                 engine.save_server_config({"agent_mcp_enabled": True})
+
+                # A kept-alive connection the server closed (host restart) is replaced before
+                # sending, instead of failing the next call as bridge_no_reply.
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as once_sock:
+                    once_sock.bind(("127.0.0.1", 0))
+                    once_sock.listen(4)
+                    once_sock.settimeout(5.0)
+                    once_conns: List[int] = []
+
+                    def answer_once_then_close() -> None:
+                        for _ in range(2):
+                            try:
+                                conn, _ = once_sock.accept()
+                            except OSError:
+                                return
+                            once_conns.append(1)
+                            with conn:
+                                conn.settimeout(2.0)
+                                data = b""
+                                try:
+                                    while b"\r\n\r\n" not in data:
+                                        chunk = conn.recv(4096)
+                                        if not chunk:
+                                            break
+                                        data += chunk
+                                    reply = b'{"jsonrpc":"2.0","id":1,"result":{}}'
+                                    conn.sendall(
+                                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                                        + str(len(reply)).encode("ascii") + b"\r\n\r\n" + reply
+                                    )
+                                except OSError:
+                                    pass
+                            # closing without Connection: close, like a host that exits
+
+                    once_thread = threading.Thread(target=answer_once_then_close, daemon=True)
+                    once_thread.start()
+                    once = LiveBridgeProxy(f"http://127.0.0.1:{once_sock.getsockname()[1]}", "")
+                    first = once.post(b'{"jsonrpc":"2.0","id":1,"method":"ping"}')
+                    time.sleep(0.3)  # let the server's FIN arrive
+                    try:
+                        second: Any = once.post(b'{"jsonrpc":"2.0","id":1,"method":"ping"}')
+                    except (BridgeNoReply, BridgeUnreachable) as exc:
+                        second = repr(exc)
+                    once.close()
+                    once_thread.join(timeout=5.0)
+                check(
+                    "A kept-alive connection closed by the server is reopened, not reported as bridge_no_reply",
+                    first[0] == 200 and isinstance(second, tuple) and second[0] == 200
+                    and once.connect_attempts == 2 and len(once_conns) == 2,
+                    detail=repr((first, second, once.connect_attempts)),
+                )
 
                 # 12. Stdio is UTF-8 even where pipes default to an ANSI code page (Windows cp1252)
                 sample = "Đ Á é 日本"
