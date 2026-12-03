@@ -69,13 +69,14 @@ Install the optional Native Messaging Host once (`.\scripts\install-native-host.
 {
   "mcpServers": {
     "native-dark-selector": {
-      "url": "http://127.0.0.1:18435/mcp"
+      "url": "http://127.0.0.1:18435/mcp",
+      "headers": { "Authorization": "Bearer <agent_remote_token from config.json>" }
     }
   }
 }
 ```
 
-For **VS Code** (`.vscode/mcp.json`), use `"servers": { "native-dark-selector": { "type": "http", "url": "http://127.0.0.1:18435/mcp" } }`.
+For **VS Code** (`.vscode/mcp.json`), use `"servers": { "native-dark-selector": { "type": "http", "url": "http://127.0.0.1:18435/mcp", "headers": { "Authorization": "Bearer <token>" } } }`. The installer prints both snippets with the real token filled in (`--print-config http` / `vscode` prints them again).
 
 **Option B — Stdio MCP (Claude Desktop / Offline Fallback):**
 Pure Python 3.9+ stdlib (zero pip installs; proxies `:18435/mcp` when Chrome is live and falls back to `~/.config/native-dark-selector/state.json` when closed):
@@ -131,21 +132,24 @@ All tools are also exposed as standard JSON HTTP endpoints on `http://127.0.0.1:
 - **Control (`POST` / `DELETE`):** `POST /api/v1/site`, `DELETE /api/v1/site`, `POST /api/v1/mode`, `POST /api/v1/paused`, `POST /api/v1/rules/bulk`, `POST /api/v1/preset`, `POST /api/v1/tool/<tool_name>`.
 
 ```bash
+# The token from ~/.config/native-dark-selector/config.json (agent_remote_token)
+AUTH="Authorization: Bearer <token>"
+
 # Inspect live status & active tab
-curl -s http://127.0.0.1:18435/api/v1/status
+curl -s -H "$AUTH" http://127.0.0.1:18435/api/v1/status
 
 # Exempt a design/docs site cleanly
 curl -s -X POST http://127.0.0.1:18435/api/v1/site \
-  -H "Content-Type: application/json" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"site":"docs.google.com","rule":"light"}'
 
 # Apply safe Dark Everywhere preset
 curl -s -X POST http://127.0.0.1:18435/api/v1/preset \
-  -H "Content-Type: application/json" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"preset":"dark_everywhere_safe"}'
 
 # Subscribe to real-time state updates (SSE)
-curl -N http://127.0.0.1:18435/api/v1/events
+curl -N -H "$AUTH" http://127.0.0.1:18435/api/v1/events
 ```
 
 See [mcp/README.md](mcp/README.md) for complete setup instructions, remote Bearer auth, and self-test commands (`python3 mcp/native_dark_mcp.py --self-test`).

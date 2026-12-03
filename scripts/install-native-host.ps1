@@ -139,7 +139,9 @@ if ($LASTEXITCODE -ne 0) {
   Write-Warning "Could not create the Bearer token. Fix config.json, then run: python `"$McpServerPy`" --init-token"
 } else {
   # config.json holds the token: restrict it to the current user (no inherited ACEs).
-  $ConfigJson = Join-Path $ConfigDir 'config.json'
+  # --init-token writes to NDS_STATE_DIR when it is set, like the uninstaller's state file.
+  $TokenDir = if ($env:NDS_STATE_DIR) { $env:NDS_STATE_DIR } else { $ConfigDir }
+  $ConfigJson = Join-Path $TokenDir 'config.json'
   try {
     $acl = Get-Acl -LiteralPath $ConfigJson
     $acl.SetAccessRuleProtection($true, $false)
