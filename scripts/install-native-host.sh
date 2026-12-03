@@ -112,6 +112,13 @@ if [[ ! -f "$NATIVE_HOST_PY" ]]; then
   exit 1
 fi
 
+# Chrome extension IDs are 32 characters a-p. The ID is written into the launcher, which
+# passes it to the host so a caller with any other ID is refused.
+if [[ ! "$EXTENSION_ID" =~ ^[a-p]{32}$ ]]; then
+  echo "Error: invalid --extension-id '$EXTENSION_ID': expected 32 lowercase letters a-p." >&2
+  exit 2
+fi
+
 if [[ -z "$PYTHON_BIN" ]]; then
   PYTHON_BIN="$(command -v python3 || true)"
 fi
@@ -123,7 +130,7 @@ fi
 mkdir -p "$CONFIG_DIR"
 cat > "$LAUNCHER_SH" <<EOF
 #!/usr/bin/env bash
-exec "${PYTHON_BIN}" -u "${NATIVE_HOST_PY}" "\$@"
+exec "${PYTHON_BIN}" -u "${NATIVE_HOST_PY}" --extension-id ${EXTENSION_ID} "\$@"
 EOF
 chmod +x "$LAUNCHER_SH"
 chmod +x "$NATIVE_HOST_PY"

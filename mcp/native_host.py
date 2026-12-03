@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import logging
 import os
 import struct
 import sys
@@ -29,7 +30,7 @@ import tempfile
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, Optional, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 # Ensure sibling module import works regardless of browser CWD
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -38,6 +39,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 from native_dark_mcp import (  # noqa: E402
     DEFAULT_HOST,
+    EXTENSION_ID_RE,
     LOG,
     SERVER_VERSION,
     NdsEngine,
@@ -58,6 +60,40 @@ _DISCARD_CHUNK_BYTES = 64 * 1024
 
 # serve_forever() poll interval for the HTTP bridge thread (socketserver's default is 0.5 s).
 HTTP_POLL_INTERVAL = 5.0
+
+_ORIGIN_PREFIX = "chrome-extension://"
+
+
+def find_caller_origin(extra_args: List[str]) -> Optional[str]:
+    """The caller origin Chrome passes as a positional argument (chrome-extension://<id>/), if any."""
+    for arg in extra_args:
+        if arg.lower().startswith(_ORIGIN_PREFIX):
+            return arg
+    return None
+
+
+def check_caller_origin(origin: Optional[str], expected_ids: List[str], *, enforce: bool) -> Tuple[str, str]:
+    """Decide whether the extension that launched the host may use it.
+
+    Returns (verdict, message) with verdict "ok", "warn" (allowed, but logged) or "refuse".
+
+    Chrome already refuses origins missing from the manifest's allowed_origins; this is defence
+    in depth against a manifest edited to allow more. With `enforce` (the installer's launcher
+    passes --extension-id) a mismatch is refused. Without it (a launcher from an older release)
+    a mismatch is only logged, so custom-ID installs keep working until the installer is re-run.
+    No origin at all means a manual start from a terminal, which is allowed.
+    """
+    if origin is None:
+        return "ok", "no caller origin argument (started by hand, not by the browser)"
+    rest = origin[len(_ORIGIN_PREFIX):] if origin.lower().startswith(_ORIGIN_PREFIX) else ""
+    caller_id = rest[:-1] if rest.endswith("/") else rest
+    if EXTENSION_ID_RE.match(caller_id) and caller_id in expected_ids:
+        return "ok", f"caller {caller_id} is an allowed extension"
+    shown = caller_id if EXTENSION_ID_RE.match(caller_id) else "a malformed origin"
+    msg = f"caller {shown} is not the configured extension ({', '.join(expected_ids)})"
+    if enforce:
+        return "refuse", msg
+    return "warn", msg + "; allowed because the launcher predates origin checks. Re-run the installer to enforce it."
 
 
 def _configure_binary_stdio() -> None:
@@ -476,6 +512,20 @@ def run_self_test() -> int:
         except Exception:
             raise
 
+        # 2b. Caller origin check (argv[1] from Chrome) against the configured extension ID
+        good_id, other_id = "a" * 32, "b" * 32
+        win_args = [f"chrome-extension://{good_id}/", "--parent-window=0"]
+        assert find_caller_origin(win_args) == f"chrome-extension://{good_id}/"
+        assert find_caller_origin(["--parent-window=0"]) is None
+        assert check_caller_origin(win_args[0], [good_id], enforce=True)[0] == "ok"
+        assert check_caller_origin(f"chrome-extension://{other_id}/", [good_id, other_id], enforce=True)[0] == "ok"
+        assert check_caller_origin(f"chrome-extension://{other_id}/", [good_id], enforce=True)[0] == "refuse"
+        assert check_caller_origin("chrome-extension://not-an-id/", [good_id], enforce=True)[0] == "refuse"
+        assert check_caller_origin(f"chrome-extension://{good_id}x/", [good_id], enforce=True)[0] == "refuse"
+        assert check_caller_origin(f"chrome-extension://{other_id}/", [good_id], enforce=False)[0] == "warn"
+        assert check_caller_origin(None, [good_id], enforce=True)[0] == "ok"
+        print("[PASS] Caller extension origin is checked; mismatches are refused when the launcher pins the ID")
+
         # 3. The long serve_forever poll interval does not delay requests.
         import time
         import urllib.request
@@ -535,8 +585,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Native Dark Selector Chrome Native Messaging Host")
     parser.add_argument("--self-test", action="store_true", help="Verify Native Messaging binary framing in isolation")
     parser.add_argument("--state-dir", default=None, help="Override config/state directory")
+    parser.add_argument(
+        "--extension-id",
+        action="append",
+        default=None,
+        help="Extension ID allowed to launch the host (repeatable). The installer's launcher sets it; "
+        "a caller with another ID is refused.",
+    )
     # Chrome passes the caller extension origin (and on Windows a window handle) as positional args
-    args, _unknown = parser.parse_known_args()
+    args, unknown = parser.parse_known_args()
 
     if args.self_test:
         sys.exit(run_self_test())
@@ -546,6 +603,19 @@ def main() -> None:
     # stderr goes to the browser's own log; the file keeps a copy users can attach to reports.
     configure_logging(log_file=sdir / "native-host.log")
     engine = NdsEngine(state_dir=sdir, runtime_mode="http")
+
+    flag_ids = [i.strip() for i in (args.extension_id or [])]
+    bad_ids = [i for i in flag_ids if not EXTENSION_ID_RE.match(i)]
+    if bad_ids:
+        LOG.error("Invalid --extension-id value(s) %s; refusing to start. Re-run the installer.", bad_ids)
+        sys.exit(1)
+    expected_ids = flag_ids or [str(engine.load_server_config().get("extension_id"))]
+    verdict, origin_msg = check_caller_origin(find_caller_origin(unknown), expected_ids, enforce=bool(flag_ids))
+    if verdict == "refuse":
+        LOG.error("Refusing native messaging connection: %s.", origin_msg)
+        sys.exit(1)
+    LOG.log(logging.WARNING if verdict == "warn" else logging.DEBUG, "Native messaging origin: %s", origin_msg)
+
     http_server, server_url = start_http_bridge(engine)
 
     bridge = NativeHostBridge(engine, sys.stdin.buffer, sys.stdout.buffer, server_url=server_url)

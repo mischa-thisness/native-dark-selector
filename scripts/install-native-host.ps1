@@ -80,6 +80,12 @@ if (-not (Test-Path $NativeHostPy)) {
   throw "Could not find $NativeHostPy"
 }
 
+# Chrome extension IDs are 32 characters a-p. The ID is written into the launcher, which
+# passes it to the host so a caller with any other ID is refused.
+if ($ExtensionId -cnotmatch '^[a-p]{32}$') {
+  throw "Invalid -ExtensionId '$ExtensionId': expected 32 lowercase letters a-p."
+}
+
 if (-not $PythonPath) {
   $pyCmd = Get-Command python -ErrorAction SilentlyContinue
   if (-not $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
@@ -94,9 +100,9 @@ New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
 
 # Windows Chrome requires a .exe / .cmd / .bat executable in the native messaging manifest
 $pyExecLine = if ([System.IO.Path]::GetFileNameWithoutExtension($PythonPath).ToLower() -eq 'py') {
-  "`"$PythonPath`" -3 -u `"$NativeHostPy`" %*"
+  "`"$PythonPath`" -3 -u `"$NativeHostPy`" --extension-id $ExtensionId %*"
 } else {
-  "`"$PythonPath`" -u `"$NativeHostPy`" %*"
+  "`"$PythonPath`" -u `"$NativeHostPy`" --extension-id $ExtensionId %*"
 }
 $cmdContent = "@echo off`r`n$pyExecLine`r`n"
 [System.IO.File]::WriteAllText($LauncherCmd, $cmdContent, [System.Text.UTF8Encoding]::new($false))
