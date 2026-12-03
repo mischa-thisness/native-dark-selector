@@ -2289,6 +2289,14 @@ class NdsEngine:
         if not has_id or method.startswith("notifications/"):
             return None
 
+        # Kill switch, enforced here too so every transport (HTTP, stdio offline, direct) honours it.
+        if method in ("tools/call", "resources/read") and not self.is_agent_mcp_enabled():
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {"code": JSONRPC_SERVER_ERROR, "message": "agent_mcp_disabled", "data": {"error": "agent_mcp_disabled"}},
+            }
+
         if method == "initialize":
             req_ver = str(params.get("protocolVersion", "2025-11-25"))
             negotiated = req_ver if req_ver in SUPPORTED_PROTOCOLS else "2025-11-25"
@@ -4348,6 +4356,17 @@ def run_self_test() -> int:
                 engine.save_server_config({"agent_remote_token": "", "require_token_on_loopback": None})
 
                 # 10. Stdio standalone fallback direct dispatch
+                engine.save_server_config({"agent_mcp_enabled": False})
+                off_call = engine.handle_rpc({"jsonrpc": "2.0", "id": 76, "method": "tools/call", "params": {"name": "nds_set_paused", "arguments": {}}})
+                off_read = engine.handle_rpc({"jsonrpc": "2.0", "id": 75, "method": "resources/read", "params": {"uri": "nds://state"}})
+                off_list = engine.handle_rpc({"jsonrpc": "2.0", "id": 74, "method": "tools/list"})
+                check(
+                    "handle_rpc refuses tools/call and resources/read while the kill switch is off",
+                    off_call is not None and off_call["id"] == 76 and off_call["error"]["message"] == "agent_mcp_disabled"
+                    and off_read is not None and off_read["error"]["message"] == "agent_mcp_disabled"
+                    and off_list is not None and "result" in off_list,
+                    detail=repr((off_call, off_read)),
+                )
                 engine.save_server_config({"agent_mcp_enabled": True})
                 rpc_resp = engine.handle_rpc({"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "nds_status", "arguments": {}}})
                 check("Direct stdio RPC dispatch", rpc_resp is not None and rpc_resp["result"]["structuredContent"]["ok"] is True)

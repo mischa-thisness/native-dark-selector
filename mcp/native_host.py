@@ -265,6 +265,12 @@ class NativeHostBridge:
             and (not last_sync or str(local_updated) > str(last_sync))
         )
 
+        if has_pending_local_edits and not self.engine.is_agent_mcp_enabled():
+            # Agent control is switched off: never push agent edits into Chrome. Chrome's
+            # config wins and replaces them in state.json.
+            LOG.warning("agent_mcp_enabled is false: discarding offline MCP edits from %s; keeping Chrome's config.", local_updated)
+            has_pending_local_edits = False
+
         if has_pending_local_edits:
             # Offline MCP mutations happened while Chrome was closed: push them into Chrome
             desired = {
@@ -451,6 +457,30 @@ def run_self_test() -> int:
         assert skip_ack is not None and skip_ack.get("type") == "hello_ack", f"Host died on bad frames: {skip_ack}"
         assert "oversized" in skipped_log and "malformed" in skipped_log, f"Skips were not logged: {skipped_log!r}"
         print("[PASS] Oversized and malformed frames are skipped; the host keeps running")
+
+        # 1c. With the kill switch off, offline agent edits are not pushed into Chrome on hello
+        with tempfile.TemporaryDirectory(prefix="nds-native-host-ks-") as ks_tmp:
+            ks_engine = NdsEngine(state_dir=Path(ks_tmp), runtime_mode="http")
+            ok_edit, _ = ks_engine.execute_tool("nds_set_site_mode", {"site": "agent-edit.example", "rule": "force"})
+            assert ok_edit and ks_engine.load_state().get("updated_by") == "mcp", "Offline edit was not recorded"
+            ks_engine.save_server_config({"agent_mcp_enabled": False})
+            ks_out = io.BytesIO()
+            saved_stderr, sys.stderr = sys.stderr, io.StringIO()
+            try:
+                NativeHostBridge(ks_engine, io.BytesIO(frame(raw_hello)), ks_out, server_url=None).run_loop()
+            finally:
+                sys.stderr = saved_stderr
+            ks_out.seek(0)
+            sent_types = []
+            while True:
+                m = read_native_message(ks_out)
+                if m is None:
+                    break
+                sent_types.append(m.get("type"))
+            ks_rules = ks_engine.load_state()["rules"]
+            assert sent_types == ["hello_ack"], f"Agent edits were pushed with the kill switch off: {sent_types}"
+            assert "agent-edit.example" not in ks_rules and ks_rules.get("docs.google.com") == "light", ks_rules
+        print("[PASS] Kill switch off: pending offline agent edits are dropped, Chrome's config is kept")
 
         # 2. Verify bidirectional live command dispatch -> Chrome command_result roundtrip using OS pipes
         c2h_r_fd, c2h_w_fd = os.pipe()

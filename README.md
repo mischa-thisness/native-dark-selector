@@ -285,7 +285,7 @@ The Chrome extension works with zero configuration. When using the optional MCP 
 
 | Key | Env Override | Default | Description |
 |---|---|---|---|
-| `agent_mcp_enabled` | `NDS_MCP_ENABLED` | `true` | Master kill switch for `/mcp` and `/api/v1/*` (`false` returns `503`) |
+| `agent_mcp_enabled` | `NDS_MCP_ENABLED` | `true` | Master kill switch for `/mcp`, `/api/v1/*` and stdio tool calls, including offline ones (`false` returns `503` / a JSON-RPC error; offline agent edits are not pushed into Chrome) |
 | `agent_remote_token` | `NDS_MCP_TOKEN` | `""` (the installer generates one) | Bearer token checked in constant time. `--init-token` creates a random 256-bit token if none is set |
 | `require_token_on_loopback` | *(`true` if `NDS_MCP_TOKEN` set)* | `"auto"` | Require the token from `127.0.0.1` clients too. `"auto"` (or `null`) means on whenever a token is set; `false` opts loopback clients out. `true` with an empty token refuses every request (`500 auth_misconfigured`) |
 | `http_host` | `NDS_MCP_HOST` | `"127.0.0.1"` | HTTP bridge bind host. A non-loopback value is refused unless `allow_remote` is on and a token is set |
