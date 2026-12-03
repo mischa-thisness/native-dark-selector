@@ -50,6 +50,9 @@ function loadBackground(options) {
   const tabMessages = []; // { tabId, msg } for every chrome.tabs.sendMessage
   const actionCalls = []; // { method, details } for every chrome.action call
   const injections = []; // details of every chrome.scripting.executeScript call
+  // Dynamically registered content scripts by id, and a log of register/unregister calls.
+  const registeredScripts = new Map();
+  const registrationCalls = [];
   const control = { failSyncSet: Boolean(opts.failSyncSet) };
 
   function storageArea(name) {
@@ -181,6 +184,20 @@ function loadBackground(options) {
       async executeScript(details) {
         injections.push(JSON.parse(JSON.stringify(details)));
         return [];
+      },
+      async registerContentScripts(scripts) {
+        registrationCalls.push({ method: "register", ids: scripts.map((s) => s.id) });
+        for (const s of scripts) {
+          if (registeredScripts.has(s.id)) throw new Error(`Duplicate script ID '${s.id}'`);
+        }
+        for (const s of scripts) registeredScripts.set(s.id, JSON.parse(JSON.stringify(s)));
+      },
+      async unregisterContentScripts(filter) {
+        registrationCalls.push({ method: "unregister", ids: filter.ids });
+        for (const id of filter.ids) registeredScripts.delete(id);
+      },
+      async getRegisteredContentScripts() {
+        return [...registeredScripts.values()].map((s) => JSON.parse(JSON.stringify(s)));
       }
     },
     action: Object.fromEntries(
@@ -248,6 +265,8 @@ function loadBackground(options) {
     tabMessages,
     actionCalls,
     injections,
+    registeredScripts,
+    registrationCalls,
     granted,
     control,
     syncConnectNative,

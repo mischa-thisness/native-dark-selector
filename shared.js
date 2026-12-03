@@ -241,6 +241,90 @@
     return { ...cfg, rules: nextRules };
   }
 
+  /* Static stylesheets the service worker registers with chrome.scripting.registerContentScripts
+   * so that Chrome applies them to a matching top-level page before its first paint, with no
+   * storage read. Both put their rule in the cascade layer that content.js also writes to, so
+   * content.js can override or neutralize a sheet that went stale after a live config change. */
+  const STATIC_STYLE_FILES = Object.freeze({
+    "opt-out": "styles/opt-out.css",
+    "force-dark": "styles/force-dark.css"
+  });
+  const STATIC_STYLE_ID_PREFIX = "nds-static-";
+  // A rule key that can be written as a match-pattern host: DNS-style labels only. IPv6
+  // literals and "local-file" (file:// pages) stay with content.js alone.
+  const PATTERN_HOST_RE = /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/;
+  const IPV4_RE = /^\d+\.\d+\.\d+\.\d+$/;
+
+  /* The hosts findMatchingRule resolves to ruleHost, before more specific rules are taken out:
+   * the host itself, every subdomain when the parent walk reaches it (two or more labels),
+   * "www." + host, and for a "www." rule the bare host when that has no rule of its own. */
+  function staticMatchPatterns(ruleHost, rules) {
+    const has = (key) => Object.prototype.hasOwnProperty.call(rules, key);
+    const patterns = [];
+    if (ruleHost.includes(".") && !IPV4_RE.test(ruleHost)) {
+      patterns.push(`*://*.${ruleHost}/*`);
+    } else {
+      patterns.push(`*://${ruleHost}/*`);
+      if (!IPV4_RE.test(ruleHost)) patterns.push(`*://www.${ruleHost}/*`);
+    }
+    if (ruleHost.startsWith("www.")) {
+      const bare = ruleHost.slice(4);
+      // findMatchingRule only adds "www." to a host that does not already start with it.
+      if (bare && !bare.startsWith("www.") && !has(bare)) patterns.push(`*://${bare}/*`);
+    }
+    return patterns;
+  }
+
+  /**
+   * Compiles the rule set into registered-content-script entries for the explicit Light and
+   * Force rules: [{ action: "opt-out" | "force-dark", css, matches, excludeMatches }].
+   * A page matches an entry exactly when resolveEffectiveAction gives it that action through
+   * that rule: every more specific rule below the rule's host (any value, Dark included) is
+   * excluded, and the most specific rule has its own entry. Nothing is compiled while paused
+   * (every page is smart-opt-out then) or for Auto pages in allowlist mode: smart-opt-out
+   * depends on what the page itself declares, which a static sheet cannot know.
+   */
+  function compileStaticStyleScripts(config) {
+    const cfg = sanitizeConfig(config);
+    if (!cfg.enabled) return [];
+    const ruleHosts = Object.keys(cfg.rules).filter((h) => h !== "local-file" && PATTERN_HOST_RE.test(h));
+    const grouped = { "opt-out": [], "force-dark": [] };
+    const entries = [];
+    for (const host of ruleHosts.sort()) {
+      const rule = cfg.rules[host];
+      const action = rule === "light" ? "opt-out" : rule === "force" ? "force-dark" : null;
+      if (!action) continue;
+      const matches = staticMatchPatterns(host, cfg.rules);
+      const excludeMatches = [];
+      // Only a host with two or more labels reaches its subdomains (see findMatchingRule).
+      const reachesSubdomains = host.includes(".") && !IPV4_RE.test(host);
+      for (const other of ruleHosts) {
+        if (other === host) continue;
+        const below = reachesSubdomains ? other.endsWith("." + host) : other === "www." + host;
+        if (!below) continue;
+        excludeMatches.push(`*://*.${other}/*`);
+        // A "www." rule also owns its bare host when that has no rule of its own.
+        if (other.startsWith("www.")) {
+          const bare = other.slice(4);
+          if (bare !== host && !bare.startsWith("www.") && !Object.prototype.hasOwnProperty.call(cfg.rules, bare)) {
+            excludeMatches.push(`*://${bare}/*`);
+          }
+        }
+      }
+      if (excludeMatches.length) {
+        entries.push({ action, css: STATIC_STYLE_FILES[action], matches, excludeMatches });
+      } else {
+        grouped[action].push(...matches);
+      }
+    }
+    for (const action of ["opt-out", "force-dark"]) {
+      if (grouped[action].length) {
+        entries.unshift({ action, css: STATIC_STYLE_FILES[action], matches: grouped[action], excludeMatches: [] });
+      }
+    }
+    return entries;
+  }
+
   const api = {
     STORAGE_KEY,
     DEFAULT_CONFIG,
@@ -252,6 +336,9 @@
     findMatchingRule,
     resolveEffectiveAction,
     computeToggledRule,
+    STATIC_STYLE_FILES,
+    STATIC_STYLE_ID_PREFIX,
+    compileStaticStyleScripts,
     logDebug
   };
 

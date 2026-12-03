@@ -48,6 +48,7 @@ Licensed under the [MIT License](LICENSE).
   - **`Dark`**: Runs Chrome's native `WebContentsForceDark` filter with zero CSS/JS injection overhead.
   - **`Force`**: Strips `<meta name="color-scheme" content="only light">` and enforces `color-scheme: normal !important` so Chrome's native filter darkens even pages that explicitly opt out.
   - **`Light`**: Injects `color-scheme: only light !important` at `document_start` (instant live toggle, zero reload) to cleanly exempt canvas/design/office apps or broken pages.
+  - **No dark flash for `Light` / `Force`:** the service worker compiles explicit `Light` and `Force` rules into registered content-script stylesheets (`styles/opt-out.css`, `styles/force-dark.css`, via `chrome.scripting.registerContentScripts`), which Chrome applies to the top-level page before its first paint. `content.js` still handles metas, `smart-opt-out` (allowlist `Auto` sites and global pause, which depend on what the page declares), iframes (which follow the top-level site) and live changes on open pages: it writes into the same `nds` cascade layer with higher specificity, and neutralizes a registered sheet with `revert-layer` when a rule changes while the page is open.
 - **Two Global Modes:**
   - **Dark Everywhere (`blocklist`)**: Native dark on all sites except your `Light` list.
   - **Selected Only (`allowlist`)**: Keeps sites light by default (using `smart-opt-out` to preserve native `color-scheme: dark` sites' dark scrollbars and controls) while darkening only your `Dark` / `Force` list.
@@ -200,6 +201,7 @@ native-dark-selector/
 ├── popup.html                      # Dark toolbar popup UI
 ├── popup.js                        # Popup state controller, JSON import/export, MCP indicator
 ├── popup.css                       # Popup styles
+├── styles/                         # Registered before-first-paint CSS for Light / Force rules
 ├── icons/                          # Active & inactive toolbar/extension icons (16..128 px)
 ├── mcp/
 │   ├── native_dark_mcp.py          # Universal zero-dep Python 3.11+ MCP / REST / OpenAPI / SSE server

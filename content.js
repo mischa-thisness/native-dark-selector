@@ -30,8 +30,22 @@
   let retired = false;
   const instanceToken = {};
 
-  const OPTOUT_CSS = ":root, html, body, *, *::before, *::after { color-scheme: only light !important; }";
-  const FORCE_DARK_CSS = ":root, html, body, *, *::before, *::after { color-scheme: normal !important; }";
+  /* The service worker also registers styles/opt-out.css and styles/force-dark.css for top-level
+   * pages with an explicit Light or Force rule, so Chrome applies them before first paint. Those
+   * sheets cannot be withdrawn from a loaded page, so this script writes into the same "nds"
+   * cascade layer with a higher specificity (:is(*, #id) counts as an id but matches every
+   * element) and always wins over them. Important declarations in a layer also beat the page's
+   * unlayered !important ones. NEUTRAL_CSS rolls the layer back (revert-layer) to the page's own
+   * value, which is how a stale registered sheet is undone after a live rule change. */
+  const BOOSTED_SELECTOR = ":is(*, #nds-boost), :is(*, #nds-boost)::before, :is(*, #nds-boost)::after";
+  const layeredCss = (value) => `@layer nds { ${BOOSTED_SELECTOR} { color-scheme: ${value} !important; } }`;
+  const OPTOUT_CSS = layeredCss("only light");
+  const FORCE_DARK_CSS = layeredCss("normal");
+  const NEUTRAL_CSS = layeredCss("revert-layer");
+  // True in a top-level page whose first config resolved to opt-out or force-dark, i.e. one the
+  // registered sheet was most likely applied to. Such a page keeps NEUTRAL_CSS instead of
+  // removing the override entirely.
+  let staticSheetPossible = false;
 
   function getHostForResolution() {
     if (topHostname) return topHostname;
@@ -93,6 +107,16 @@
         document.documentElement.appendChild(el);
       }
     }, { once: true });
+  }
+
+  /* Drops this script's override. Where a registered sheet may be applied, the layer is
+   * neutralized instead so the page falls back to its own color-scheme. */
+  function clearInjectedStyle() {
+    if (staticSheetPossible) {
+      setInjectedStyle(NEUTRAL_CSS);
+    } else {
+      removeInjectedStyle();
+    }
   }
 
   function removeInjectedMeta() {
@@ -211,10 +235,16 @@
       if (/\bdark\b/.test(val)) return true;
     }
 
-    // Temporarily inspect computed :root color-scheme without our override
+    // Temporarily inspect computed :root color-scheme without our override (and without a
+    // registered sheet, which only NEUTRAL_CSS can mask)
     const styleEl = getInjectedStyle();
     const prevDisabled = styleEl ? styleEl.disabled : false;
-    if (styleEl) styleEl.disabled = true;
+    const prevText = styleEl ? styleEl.textContent : "";
+    if (styleEl && staticSheetPossible) {
+      styleEl.textContent = NEUTRAL_CSS;
+    } else if (styleEl) {
+      styleEl.disabled = true;
+    }
     let isNativeDark = false;
     try {
       if (document.documentElement) {
@@ -227,7 +257,11 @@
       // Ignore early layout errors
       NDS.logDebug("content: color-scheme probe", err);
     } finally {
-      if (styleEl) styleEl.disabled = prevDisabled;
+      if (styleEl && staticSheetPossible) {
+        if (styleEl.textContent !== prevText) styleEl.textContent = prevText;
+      } else if (styleEl) {
+        styleEl.disabled = prevDisabled;
+      }
     }
     return isNativeDark;
   }
@@ -239,7 +273,7 @@
     stopSmartRechecks();
 
     if (action === "native-dark") {
-      removeInjectedStyle();
+      clearInjectedStyle();
       removeInjectedMeta();
       restoreSuppressedSiteMetas();
       return;
@@ -278,7 +312,7 @@
     // to preserve the site's native dark scrollbars and form controls.
     smartDarkFound = true;
     stopSmartRechecks();
-    removeInjectedStyle();
+    clearInjectedStyle();
     removeInjectedMeta();
   }
 
@@ -372,6 +406,11 @@
   chrome.storage.sync.get(NDS.STORAGE_KEY, (res) => {
     if (chrome.runtime.lastError || !isLive()) return;
     const cfg = NDS.sanitizeConfig(res && res[NDS.STORAGE_KEY]);
+    if (window.top === window) {
+      // Registered sheets go to top-level pages only, matched on this page's own host.
+      const { action } = NDS.resolveEffectiveAction(cfg, NDS.normalizeHost(location.href));
+      staticSheetPossible = action === "opt-out" || action === "force-dark";
+    }
     applyFromConfig(cfg);
   });
 

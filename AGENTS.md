@@ -9,6 +9,7 @@ Read `README.md` and `mcp/README.md` for architecture, Chrome Native Messaging b
     - `manifest.json`: MV3 manifest (deterministic RSA **public** key -> Extension ID `gahpeifhefgehkjjbnjhflncnoonkhkl` for cross-device `chrome.storage.sync` & Native Messaging `allowed_origins`).
     - `shared.js`: Pure domain normalization (`normalizeHost`), protected URL filtering (`isProtectedUrl`), rule inheritance (`findMatchingRule`: exact -> `www.` alias -> parent domain), and action resolution (`resolveEffectiveAction`).
     - `content.js`: `document_start` (`all_frames: true`) injector controlling Blink `WebContentsForceDark` via CSS `color-scheme` and `<meta name="color-scheme">` (`native-dark`, `force-dark`, `opt-out`, `smart-opt-out`) with zero page reload.
+    - `styles/opt-out.css`, `styles/force-dark.css`: registered by `background.js` from `compileStaticStyleScripts` (shared.js) for explicit Light/Force rules so they apply before first paint; `content.js` overrides them from the same `nds` cascade layer on live changes.
     - `background.js`: MV3 service worker managing `chrome.storage.sync`, instant tab broadcasts/fallback injection, toolbar icon/badge updates, `Alt+Shift+N` / `Alt+Shift+M` commands, and optional bidirectional Chrome Native Messaging bridge (`com.native_dark_selector.host`).
     - `popup.html`, `popup.js`, `popup.css`: Dark toolbar popup UI with 4-way per-site control (`Auto`/`Dark`/`Force`/`Light`), global mode cards, rule manager, JSON Import/Export, and MCP bridge indicator.
   - **AI / MCP Bridge (`mcp/`, `skills/`, `llms.txt`):**

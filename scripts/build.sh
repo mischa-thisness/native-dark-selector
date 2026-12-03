@@ -8,6 +8,6 @@ OUT="$ROOT/dist/native-dark-selector-v${VER}-chrome.zip"
 rm -f "$OUT"
 (
   cd "$ROOT"
-  zip -qr "$OUT" manifest.json background.js content.js shared.js popup.html popup.js popup.css icons
+  zip -qr "$OUT" manifest.json background.js content.js shared.js popup.html popup.js popup.css icons styles
 )
 ls -lh "$OUT"

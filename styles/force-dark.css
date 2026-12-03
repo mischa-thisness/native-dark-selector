@@ -1,0 +1,6 @@
+/* Native Dark Selector: registered for top-level pages whose Force rule applies (see
+ * compileStaticStyleScripts in shared.js). Chrome applies it before first paint; content.js
+ * suppresses opt-out metas and overrides it from the same "nds" layer if the rule changes. */
+@layer nds {
+  :root, html, body, *, *::before, *::after { color-scheme: normal !important; }
+}

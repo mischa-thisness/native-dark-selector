@@ -388,6 +388,69 @@ async function broadcastAndRefreshAllTabs(cfg) {
   await Promise.all(tabs.map((tab) => applyToTab(tab, cfg)));
 }
 
+/* Registered content-script CSS for explicit Light and Force rules (NDS.compileStaticStyleScripts).
+ * Chrome applies it to matching top-level pages before first paint, without waiting for
+ * content.js to read chrome.storage.sync, so a Light page no longer flashes dark first. The
+ * registrations persist across browser sessions and are rebuilt on install/update, at startup
+ * and on every config change; content.js still handles metas, smart-opt-out, frames and live
+ * changes on pages that are already open. Syncs run one at a time, newest config last. */
+let staticStyleQueue = Promise.resolve();
+let staticStyleKey = null; // JSON of the entries last registered by this worker
+
+function syncStaticStyles(cfg) {
+  const run = staticStyleQueue.then(() => registerStaticStyles(cfg));
+  staticStyleQueue = run.catch((err) => NDS.logDebug("syncStaticStyles", err));
+  return staticStyleQueue;
+}
+
+async function registerStaticStyles(cfg) {
+  const scripting = chrome.scripting;
+  if (!scripting || typeof scripting.registerContentScripts !== "function") return;
+  const entries = NDS.compileStaticStyleScripts(cfg);
+  const key = JSON.stringify(entries);
+  if (key === staticStyleKey) return;
+  const scripts = entries.map((entry, i) => ({
+    id: `${NDS.STATIC_STYLE_ID_PREFIX}${i}`,
+    css: [entry.css],
+    matches: entry.matches,
+    ...(entry.excludeMatches.length ? { excludeMatches: entry.excludeMatches } : {}),
+    runAt: "document_start",
+    allFrames: false,
+    persistAcrossSessions: true
+  }));
+  const registered = (await scripting.getRegisteredContentScripts()).filter((s) =>
+    s.id.startsWith(NDS.STATIC_STYLE_ID_PREFIX)
+  );
+  // A fresh worker (browser start, wake-up) usually finds the persisted set already right;
+  // leave it in place rather than open a gap while session restore loads tabs.
+  const comparable = (list) =>
+    JSON.stringify(
+      list.map((s) => [s.id, s.css || [], s.matches || [], s.excludeMatches || []]).sort()
+    );
+  if (comparable(registered) === comparable(scripts)) {
+    staticStyleKey = key;
+    return;
+  }
+  staticStyleKey = null;
+  if (registered.length) await scripting.unregisterContentScripts({ ids: registered.map((s) => s.id) });
+  if (scripts.length) {
+    try {
+      await scripting.registerContentScripts(scripts);
+    } catch (err) {
+      // One pattern Chrome refuses fails the whole batch; register the others one by one.
+      NDS.logDebug("registerContentScripts", err);
+      for (const script of scripts) {
+        try {
+          await scripting.registerContentScripts([script]);
+        } catch (oneErr) {
+          NDS.logDebug(`registerContentScripts ${script.matches.join(" ")}`, oneErr);
+        }
+      }
+    }
+  }
+  staticStyleKey = key;
+}
+
 /* Re-badges the active tab of each window. A background tab is re-badged by onActivated when
  * it gains focus, so a config change costs one badge update per window, not one per tab. */
 async function refreshActiveTabBadges(cfg) {
@@ -959,13 +1022,15 @@ chrome.permissions.onRemoved.addListener((perms) => {
 
 chrome.runtime.onInstalled.addListener(async () => {
   const cfg = await enqueueConfigTask(async () => saveConfig(await loadConfig()));
-  await broadcastAndRefreshAllTabs(cfg);
+  await Promise.all([syncStaticStyles(cfg), broadcastAndRefreshAllTabs(cfg)]);
   startNativeBridge(true);
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   // Tabs restored at startup load the content script themselves; only the badges need setting.
-  await refreshActiveTabBadges(await loadConfig());
+  // The static style registrations persist, but are re-checked in case Chrome dropped them.
+  const cfg = await loadConfig();
+  await Promise.all([syncStaticStyles(cfg), refreshActiveTabBadges(cfg)]);
   startNativeBridge(true);
 });
 
@@ -977,7 +1042,11 @@ chrome.storage.onChanged.addListener(async (changes, areaName) => {
   // an identical config harmlessly, and Chrome fires no event for a write that changed nothing,
   // so there is no echo to suppress. Content scripts apply the change from their own
   // storage.onChanged listener, so no APPLY_CONFIG broadcast is sent here.
-  await Promise.all([pushStateSync(cfg, "storage_sync_changed"), refreshActiveTabBadges(cfg)]);
+  await Promise.all([
+    syncStaticStyles(cfg),
+    pushStateSync(cfg, "storage_sync_changed"),
+    refreshActiveTabBadges(cfg)
+  ]);
 });
 
 chrome.tabs.onActivated.addListener(async ({ tabId }) => {

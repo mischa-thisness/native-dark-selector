@@ -252,8 +252,62 @@ test("force-dark rewrites site metas without stamping the original, and native-d
 
   ctx.apply("native-dark");
   assert.strictEqual(site.getAttribute("content"), "only light");
-  assert.strictEqual(dom.document.querySelectorAll("style").length, 0);
+  // The page loaded under a Light rule, so the registered opt-out sheet may be applied: the
+  // override stays as a revert-layer neutralizer instead of being removed.
+  const styles = dom.document.querySelectorAll("style");
+  assert.strictEqual(styles.length, 1);
+  assert.match(styles[0].textContent, /@layer nds \{.*color-scheme: revert-layer !important/);
   assert.deepStrictEqual(dom.document.querySelectorAll("meta"), [site]);
+});
+
+test("overrides share the registered sheets' layer and outrank them", () => {
+  const sheet = (file) => fs.readFileSync(path.join(ROOT, file), "utf8");
+  const shared = require(path.join(ROOT, "shared.js"));
+  assert.match(sheet(shared.STATIC_STYLE_FILES["opt-out"]), /@layer nds \{[^}]*color-scheme: only light !important/);
+  assert.match(sheet(shared.STATIC_STYLE_FILES["force-dark"]), /@layer nds \{[^}]*color-scheme: normal !important/);
+  const dom = makeDom();
+  const ctx = makeContext(dom, LIGHT_CFG, "https://example.com/");
+  ctx.inject();
+  const css = dom.document.querySelectorAll("style")[0].textContent;
+  assert.match(css, /^@layer nds \{ :is\(\*, #nds-boost\)/, "id-level specificity inside the same layer");
+});
+
+test("a page that loaded without a Light or Force rule removes its override entirely", () => {
+  const dom = makeDom();
+  const ctx = makeContext(dom, AUTO_CFG, "https://example.com/");
+  ctx.inject();
+  ctx.storageChange(LIGHT_CFG);
+  assert.strictEqual(dom.document.querySelectorAll("style").length, 1);
+  ctx.storageChange(AUTO_CFG);
+  assert.strictEqual(dom.document.querySelectorAll("style").length, 0);
+});
+
+test("a cross-origin frame never assumes a registered sheet (top-level pages only)", () => {
+  const dom = makeDom();
+  const ctx = makeContext(dom, LIGHT_CFG, "https://example.com/");
+  ctx.context.top = {};
+  ctx.inject();
+  assert.strictEqual(dom.document.querySelectorAll("style").length, 1);
+  ctx.storageChange(AUTO_CFG);
+  assert.strictEqual(dom.document.querySelectorAll("style").length, 0);
+});
+
+test("smart-opt-out probes through the neutralizer when a registered sheet may apply", () => {
+  const dom = makeDom();
+  dom.document.readyState = "interactive";
+  const ctx = makeContext(dom, LIGHT_CFG, "https://example.com/");
+  ctx.inject();
+  const style = dom.document.querySelectorAll("style")[0];
+  const seen = [];
+  ctx.context.getComputedStyle = () => {
+    seen.push(style.textContent);
+    return { colorScheme: "light dark" };
+  };
+  // Paused while open: smart-opt-out finds the page's own dark support behind the layer.
+  ctx.storageChange({ ...LIGHT_CFG, enabled: false });
+  assert.ok(seen.length > 0 && seen.every((t) => /revert-layer/.test(t)), "probe ran with NEUTRAL_CSS");
+  assert.match(dom.document.querySelectorAll("style")[0].textContent, /revert-layer/);
+  assert.strictEqual(dom.document.querySelectorAll("meta").length, 0);
 });
 
 test("a re-injected copy reuses the earlier copy's elements", () => {

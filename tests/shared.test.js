@@ -150,3 +150,74 @@ test("fixture: resolveEffectiveAction", () => {
     );
   }
 });
+
+/* Chrome match-pattern semantics for the patterns compileStaticStyleScripts emits:
+ * "*://*.h/*" matches h and its subdomains, "*://h/*" matches h only. */
+function patternMatchesHost(pattern, host) {
+  const m = /^\*:\/\/(\*\.)?([^/]+)\/\*$/.exec(pattern);
+  assert.ok(m, `unexpected pattern ${pattern}`);
+  return m[2] === host || (Boolean(m[1]) && host.endsWith("." + m[2]));
+}
+
+function staticActionFor(entries, host) {
+  const hits = entries.filter(
+    (e) => e.matches.some((p) => patternMatchesHost(p, host)) && !e.excludeMatches.some((p) => patternMatchesHost(p, host))
+  );
+  assert.ok(new Set(hits.map((e) => e.action)).size <= 1, `${host} matches conflicting static sheets`);
+  return hits.length ? hits[0].action : null;
+}
+
+test("compileStaticStyleScripts matches exactly the pages resolveEffectiveAction gives Light or Force", () => {
+  const ruleSets = [
+    { "example.com": "light" },
+    { "example.com": "light", "docs.example.com": "dark", "a.docs.example.com": "light" },
+    { "example.com": "force", "www.example.com": "light" },
+    { "www.example.com": "light", "test.org": "force", "example.com": "dark" },
+    { "www.example.com": "light" },
+    { "example.com": "light", "www.a.example.com": "dark" },
+    { "www.www.example.com": "force", "example.com": "light" },
+    { localhost: "light", "www.localhost": "force", "app.localhost": "dark" },
+    { "a.example.com": "light", "b.a.example.com": "force", "www.b.a.example.com": "dark" },
+    { "[::1]": "light", "local-file": "light", "example.com": "dark" }
+  ];
+  const hosts = [];
+  for (const base of ["example.com", "test.org", "localhost"]) {
+    for (const prefix of ["", "www.", "www.www.", "a.", "docs.", "a.docs.", "x.a.docs.", "b.a.", "www.b.a.", "c.b.a.", "www.a.", "app.", "www.app."]) {
+      hosts.push(prefix + base);
+    }
+  }
+  hosts.push("com", "org", "other.net", "notexample.com");
+  for (const rules of ruleSets) {
+    for (const mode of ["blocklist", "allowlist"]) {
+      const cfg = { enabled: true, mode, rules };
+      const entries = NDS.compileStaticStyleScripts(cfg);
+      for (const entry of entries) {
+        assert.strictEqual(entry.css, NDS.STATIC_STYLE_FILES[entry.action]);
+      }
+      for (const host of hosts) {
+        const { action } = NDS.resolveEffectiveAction(cfg, host);
+        const expected = action === "opt-out" || action === "force-dark" ? action : null;
+        assert.strictEqual(staticActionFor(entries, host), expected, `${JSON.stringify(rules)} ${mode} ${host}`);
+      }
+    }
+  }
+});
+
+test("compileStaticStyleScripts registers nothing while paused and skips non-pattern hosts", () => {
+  const rules = { "example.com": "light", "test.org": "force" };
+  assert.deepStrictEqual(NDS.compileStaticStyleScripts({ enabled: false, mode: "blocklist", rules }), []);
+  assert.deepStrictEqual(NDS.compileStaticStyleScripts({ enabled: true, mode: "blocklist", rules: {} }), []);
+  assert.deepStrictEqual(
+    NDS.compileStaticStyleScripts({ enabled: true, mode: "blocklist", rules: { "[::1]": "light", "local-file": "force" } }),
+    []
+  );
+  // Rules with no more specific rule below them share one entry per action.
+  const entries = NDS.compileStaticStyleScripts({ enabled: true, mode: "blocklist", rules: { "a.com": "light", "b.com": "light", "c.com": "force" } });
+  assert.deepStrictEqual(
+    entries.map((e) => [e.action, e.matches, e.excludeMatches]).sort(),
+    [
+      ["force-dark", ["*://*.c.com/*"], []],
+      ["opt-out", ["*://*.a.com/*", "*://*.b.com/*"], []]
+    ]
+  );
+});
