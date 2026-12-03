@@ -27,7 +27,9 @@ import copy
 import datetime
 import difflib
 import hmac
+import http.client
 import http.server
+import io
 import ipaddress
 import json
 import logging
@@ -70,6 +72,14 @@ MAX_HTTP_CONNECTIONS = 32  # concurrent connections; more are answered 503 and c
 MAX_SSE_CLIENTS = 8  # concurrent /api/v1/events streams
 SSE_MAX_LIFETIME = 30 * 60.0  # seconds before an SSE stream is closed (EventSource reconnects)
 MAX_RPC_BATCH = 20  # entries in one JSON-RPC batch
+
+# Stdio proxy to the live HTTP bridge. Windows reports a refused loopback connect only after
+# ~2 s of SYN retries, so the connect timeout is short and a failed connect is remembered.
+STDIO_PROXY_CONNECT_TIMEOUT = 0.5  # seconds to open the TCP connection
+STDIO_PROXY_READ_TIMEOUT = 30.0  # seconds to wait for a reply (tool calls may wait on Chrome)
+STDIO_PROXY_REPROBE_SECONDS = 15.0  # after a failed connect, run offline this long before retrying
+STDIO_PROXY_IDLE_SECONDS = 10.0  # reconnect before the server's HTTP_SOCKET_TIMEOUT drops an idle connection
+JSONRPC_SERVER_ERROR = -32001  # JSON-RPC implementation-defined server error (refusals, bridge failures)
 
 # audit.log (state dir, owner-only): one JSON line per applied mutation. Rotated to
 # audit.log.1 once it passes this size, so at most twice this is kept.
@@ -3087,66 +3097,258 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 
-def proxy_to_live_http(raw_line: str, base_url: Optional[str] = None, token: Optional[str] = None) -> Optional[Tuple[int, str]]:
-    url_root = (base_url or os.environ.get("NDS_MCP_URL") or f"http://{DEFAULT_HOST}:{default_port()}").rstrip("/")
-    tok = (token if token is not None else os.environ.get("NDS_MCP_TOKEN", "")).strip()
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if tok:
-        headers["Authorization"] = f"Bearer {tok}"
-    req = urllib.request.Request(
-        f"{url_root}/mcp",
-        data=raw_line.encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
+class BridgeUnreachable(Exception):
+    """No connection to the live bridge could be opened, so nothing was sent: safe to run offline."""
+
+
+class BridgeNoReply(Exception):
+    """The request may have reached the live bridge, but no complete reply came back."""
+
+
+class LiveBridgeProxy:
+    """Forwards stdio JSON-RPC lines to the live HTTP bridge over one kept-alive connection.
+
+    A failed connect is remembered for STDIO_PROXY_REPROBE_SECONDS, so offline mode costs one
+    short connect attempt per interval instead of one per message. http.client is used
+    directly: loopback traffic never goes through urllib's proxy discovery.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str = "",
+        *,
+        connect_timeout: float = STDIO_PROXY_CONNECT_TIMEOUT,
+        read_timeout: float = STDIO_PROXY_READ_TIMEOUT,
+        reprobe_after: float = STDIO_PROXY_REPROBE_SECONDS,
+        idle_reconnect: float = STDIO_PROXY_IDLE_SECONDS,
+    ) -> None:
+        parts = urllib.parse.urlsplit(base_url.strip().rstrip("/"))
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(f"bridge URL must be http(s)://host[:port], got {base_url!r}")
+        self._https = parts.scheme == "https"
+        self._host = parts.hostname
+        self._port = parts.port or (443 if self._https else 80)
+        self._path = parts.path.rstrip("/") + "/mcp"
+        self._headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if token:
+            self._headers["Authorization"] = f"Bearer {token}"
+        self.connect_timeout = connect_timeout
+        self.read_timeout = read_timeout
+        self.reprobe_after = reprobe_after
+        self.idle_reconnect = idle_reconnect
+        self._conn: Optional[http.client.HTTPConnection] = None
+        self._last_used = 0.0
+        self._offline_until = 0.0
+        self.online: Optional[bool] = None  # None until the first attempt
+        self.connect_attempts = 0
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def _set_online(self, online: bool, detail: str = "") -> None:
+        if online != self.online:
+            if online:
+                LOG.info("Stdio: proxying to the live bridge at %s:%s.", self._host, self._port)
+            else:
+                LOG.warning(
+                    "Stdio: live bridge %s:%s not reachable (%s); using local state.json. Retrying every %g s.",
+                    self._host, self._port, detail, self.reprobe_after,
+                )
+        self.online = online
+
+    def _connect(self) -> http.client.HTTPConnection:
+        self.connect_attempts += 1
+        cls = http.client.HTTPSConnection if self._https else http.client.HTTPConnection
+        conn = cls(self._host, self._port, timeout=self.connect_timeout)
+        try:
+            conn.connect()
+        except OSError as exc:  # refused, connect timeout, unreachable, TLS failure: nothing was sent
+            conn.close()
+            self._offline_until = time.monotonic() + self.reprobe_after
+            self._set_online(False, type(exc).__name__)
+            raise BridgeUnreachable(str(exc)) from exc
+        if conn.sock is not None:
+            conn.sock.settimeout(self.read_timeout)
+        self._set_online(True)
+        return conn
+
+    def post(self, body: bytes) -> Tuple[int, str]:
+        """POST one message. Raises BridgeUnreachable (nothing sent) or BridgeNoReply (outcome unknown)."""
+        now = time.monotonic()
+        if self._conn is None and now < self._offline_until:
+            raise BridgeUnreachable("bridge was unreachable moments ago")
+        if self._conn is not None and now - self._last_used > self.idle_reconnect:
+            self.close()  # the server may be about to drop it; never reuse a possibly stale connection
+        if self._conn is None:
+            self._conn = self._connect()
+        conn = self._conn
+        try:
+            conn.request("POST", self._path, body=body, headers=self._headers)
+            resp = conn.getresponse()
+            data = resp.read()
+        except (http.client.HTTPException, OSError) as exc:
+            # Timeout, reset or close after the request went out: it may already have run.
+            # Never retry or fall back offline, or a tool could run twice.
+            self.close()
+            raise BridgeNoReply(f"{type(exc).__name__}: {exc}") from exc
+        self._last_used = time.monotonic()
+        if resp.will_close:
+            self.close()  # error replies close the connection; reconnect next time with our timeouts
+        return resp.status, data.decode("utf-8", errors="replace")
+
+
+def _rpc_error_reply(req: Any, code: int, message: str, data: Any = None) -> Any:
+    """JSON-RPC error response(s) for a parsed message, one per entry that expects a reply.
+
+    Returns None when the message holds only notifications (they never get a response).
+    """
+
+    def one(rid: Any) -> Dict[str, Any]:
+        err: Dict[str, Any] = {"code": code, "message": message}
+        if data is not None:
+            err["data"] = data
+        return {"jsonrpc": "2.0", "id": rid, "error": err}
+
+    if isinstance(req, list):
+        if not req:
+            return one(None)
+        out = [one(item.get("id") if isinstance(item, dict) else None) for item in req if not isinstance(item, dict) or "id" in item]
+        return out or None
+    if isinstance(req, dict):
+        return one(req.get("id")) if "id" in req else None
+    return one(None)
+
+
+def _is_jsonrpc_reply(obj: Any) -> bool:
+    if isinstance(obj, list):
+        return bool(obj) and all(isinstance(o, dict) and o.get("jsonrpc") == "2.0" for o in obj)
+    return isinstance(obj, dict) and obj.get("jsonrpc") == "2.0"
+
+
+def _live_reply_to_rpc(req: Any, status: int, body: str) -> Any:
+    """Turn the bridge's HTTP reply into what stdio writes: JSON-RPC, or None for nothing."""
+    text = body.strip()
+    if 200 <= status < 300 and (status == 202 or not text):
+        return None
     try:
-        with urllib.request.urlopen(req, timeout=4.0) as resp:
-            return resp.status, resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        # Pass refusals through (500 = auth_misconfigured) instead of falling back offline.
-        if e.code in (400, 401, 403, 500, 503):
-            return e.code, body
-        return None
-    except Exception:
-        return None
+        parsed: Any = json.loads(text) if text else None
+    except (ValueError, RecursionError):
+        parsed = None
+    if _is_jsonrpc_reply(parsed):
+        return parsed
+    # REST-style refusal (401 unauthorized, 503 agent_mcp_disabled, ...) or an unexpected body.
+    if isinstance(parsed, dict):
+        data: Dict[str, Any] = dict(parsed)
+        reason = str(parsed.get("error") or f"http_{status}")
+    else:
+        data = {"body": text[:500]}
+        reason = f"http_{status}"
+    data["http_status"] = status
+    return _rpc_error_reply(req, JSONRPC_SERVER_ERROR, f"Live bridge refused the request: {reason} (HTTP {status})", data)
 
 
-def serve_stdio(engine: NdsEngine, *, disable_proxy: bool = False) -> int:
-    srv_cfg = engine.load_server_config()
-    cfg_token = str(srv_cfg.get("agent_remote_token") or "").strip()
-    cfg_url = http_base_url(srv_cfg["http_host"], srv_cfg["http_port"])
-    base_url = os.environ.get("NDS_MCP_URL", "").strip() or cfg_url
-    token = os.environ.get("NDS_MCP_TOKEN", "").strip() or cfg_token
+def _handle_offline_message(engine: NdsEngine, req: Any) -> Any:
+    """Run one parsed message (single or batch) against local state.json, like POST /mcp does."""
+    if not engine.is_agent_mcp_enabled():
+        return _rpc_error_reply(
+            req,
+            JSONRPC_SERVER_ERROR,
+            "agent_mcp_disabled",
+            {
+                "error": "agent_mcp_disabled",
+                "hint": "Set agent_mcp_enabled=true in ~/.config/native-dark-selector/config.json (or unset NDS_MCP_ENABLED=false).",
+            },
+        )
+    if isinstance(req, list):
+        if not req:
+            return dict(_JSONRPC_INVALID_REQUEST)
+        if len(req) > MAX_RPC_BATCH:
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": f"Invalid Request: batch has {len(req)} entries (max {MAX_RPC_BATCH})"},
+            }
+        return [r for r in (engine.handle_rpc(item) for item in req) if r is not None] or None
+    return engine.handle_rpc(req)
 
-    for raw in sys.stdin:
-        line = raw.strip()
-        if not line:
-            continue
 
-        if not disable_proxy:
-            proxied = proxy_to_live_http(line, base_url=base_url, token=token)
-            if proxied is not None:
-                status, body = proxied
-                if status == 202 or not body.strip():
-                    continue
-                sys.stdout.write(body.strip() + "\n")
-                sys.stdout.flush()
+def serve_stdio(
+    engine: NdsEngine,
+    *,
+    disable_proxy: bool = False,
+    in_stream: Optional[Any] = None,
+    out_stream: Optional[Any] = None,
+    proxy: Optional[LiveBridgeProxy] = None,
+) -> int:
+    """Newline-delimited JSON-RPC on stdin/stdout.
+
+    Each line is parsed first, so every reply carries the request's id. With a live bridge the
+    line is proxied and any refusal comes back as a JSON-RPC error. The message runs against
+    local state.json only when no connection to the bridge could be opened (nothing was sent);
+    a timeout or reset after sending is reported as an error, never re-run locally.
+    """
+    src = in_stream if in_stream is not None else sys.stdin
+    dst = out_stream if out_stream is not None else sys.stdout
+
+    if proxy is None and not disable_proxy:
+        srv_cfg = engine.load_server_config()
+        cfg_token = str(srv_cfg.get("agent_remote_token") or "").strip()
+        cfg_url = http_base_url(srv_cfg["http_host"], srv_cfg["http_port"])
+        base_url = os.environ.get("NDS_MCP_URL", "").strip() or cfg_url
+        token = os.environ.get("NDS_MCP_TOKEN", "").strip() or cfg_token
+        try:
+            proxy = LiveBridgeProxy(base_url, token)
+        except ValueError as exc:
+            LOG.error("Stdio: %s; running offline against local state.json.", exc)
+
+    def emit(obj: Any) -> None:
+        if obj is None:
+            return
+        dst.write(json.dumps(obj) + "\n")
+        dst.flush()
+
+    try:
+        for raw in src:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except (ValueError, RecursionError) as exc:
+                emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
                 continue
 
-        try:
-            req = json.loads(line)
-        except Exception as exc:
-            err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
-            sys.stdout.write(json.dumps(err) + "\n")
-            sys.stdout.flush()
-            continue
+            if proxy is not None and not disable_proxy:
+                try:
+                    status, body = proxy.post(line.encode("utf-8"))
+                except BridgeUnreachable:
+                    pass  # nothing reached the bridge: handle it locally below
+                except BridgeNoReply as exc:
+                    emit(
+                        _rpc_error_reply(
+                            req,
+                            JSONRPC_SERVER_ERROR,
+                            "The live bridge did not answer; the call may or may not have been applied. "
+                            "Check nds_status before retrying.",
+                            {"error": "bridge_no_reply", "detail": str(exc)},
+                        )
+                    )
+                    continue
+                else:
+                    emit(_live_reply_to_rpc(req, status, body))
+                    continue
 
-        with engine.caller("stdio-offline"):
-            resp = engine.handle_rpc(req)
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            with engine.caller("stdio-offline"):
+                emit(_handle_offline_message(engine, req))
+    finally:
+        if proxy is not None:
+            proxy.close()
     return 0
 
 
@@ -4149,6 +4351,94 @@ def run_self_test() -> int:
                 engine.save_server_config({"agent_mcp_enabled": True})
                 rpc_resp = engine.handle_rpc({"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "nds_status", "arguments": {}}})
                 check("Direct stdio RPC dispatch", rpc_resp is not None and rpc_resp["result"]["structuredContent"]["ok"] is True)
+
+                # 11. Stdio loop: parse first, JSON-RPC errors for refusals, offline only when unreachable
+                def run_stdio(lines: List[str], proxy: Optional[LiveBridgeProxy]) -> List[Any]:
+                    out = io.StringIO()
+                    src = io.StringIO("".join(ln + "\n" for ln in lines))
+                    serve_stdio(engine, in_stream=src, out_stream=out, proxy=proxy, disable_proxy=proxy is None)
+                    return [json.loads(x) for x in out.getvalue().splitlines() if x.strip()]
+
+                def rpc(rid: Any, method: str, params: Optional[Dict[str, Any]] = None) -> str:
+                    msg: Dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+                    if rid is not None:
+                        msg["id"] = rid
+                    return json.dumps(msg)
+
+                def set_site(rid: Any, site: str) -> str:
+                    return rpc(rid, "tools/call", {"name": "nds_set_site_mode", "arguments": {"site": site, "rule": "light"}})
+
+                engine.save_server_config({"agent_remote_token": "stdio-test-token", "require_token_on_loopback": True})
+                live = LiveBridgeProxy(base, "stdio-test-token")
+                outs = run_stdio(
+                    [rpc(1, "initialize"), rpc(None, "notifications/initialized"), rpc(2, "tools/list"), "{not json", rpc(3, "ping")],
+                    live,
+                )
+                check(
+                    "Stdio proxy answers every request with its id over one kept-alive connection",
+                    [o.get("id") for o in outs] == [1, 2, None, 3]
+                    and outs[2]["error"]["code"] == -32700
+                    and "result" in outs[0] and "result" in outs[3]
+                    and live.connect_attempts == 1,
+                    detail=repr((outs, live.connect_attempts)),
+                )
+
+                outs = run_stdio([set_site(5, "wrong-token.example"), set_site(None, "wrong-token.example")], LiveBridgeProxy(base, "wrong-token"))
+                check(
+                    "Stdio proxy wraps a 401 in a JSON-RPC error with the request id; notifications get nothing",
+                    len(outs) == 1 and outs[0]["id"] == 5 and outs[0]["error"]["code"] == JSONRPC_SERVER_ERROR
+                    and outs[0]["error"]["data"]["http_status"] == 401
+                    and "wrong-token.example" not in engine.load_state()["rules"],
+                    detail=repr(outs),
+                )
+
+                engine.save_server_config({"agent_remote_token": "stdio-test-token", "require_token_on_loopback": True, "agent_mcp_enabled": False})
+                outs = run_stdio([set_site(6, "disabled-live.example")], LiveBridgeProxy(base, "stdio-test-token"))
+                check(
+                    "Stdio proxy reports the kill switch (503) as a JSON-RPC error",
+                    len(outs) == 1 and outs[0]["id"] == 6 and outs[0]["error"]["data"]["error"] == "agent_mcp_disabled",
+                    detail=repr(outs),
+                )
+
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+                    probe_sock.bind(("127.0.0.1", 0))
+                    dead_port = probe_sock.getsockname()[1]
+                dead = LiveBridgeProxy(f"http://127.0.0.1:{dead_port}", "", reprobe_after=60.0)
+                outs = run_stdio([set_site(7, "disabled-offline.example")], dead)
+                check(
+                    "Kill switch also blocks the offline stdio path",
+                    len(outs) == 1 and outs[0]["id"] == 7 and outs[0]["error"]["message"] == "agent_mcp_disabled"
+                    and "disabled-offline.example" not in engine.load_state()["rules"],
+                    detail=repr(outs),
+                )
+
+                engine.save_server_config({"agent_mcp_enabled": True})
+                outs = run_stdio(
+                    [set_site(8, "offline-a.example"), set_site(9, "offline-b.example"), json.dumps([json.loads(rpc(10, "ping")), json.loads(rpc(None, "notifications/x"))])],
+                    dead,
+                )
+                rules_now = engine.load_state()["rules"]
+                check(
+                    "Unreachable bridge: stdio runs locally and remembers the failed connect",
+                    [o.get("id") if isinstance(o, dict) else [i.get("id") for i in o] for o in outs] == [8, 9, [10]]
+                    and outs[0]["result"]["isError"] is False
+                    and "offline-a.example" in rules_now and "offline-b.example" in rules_now
+                    and dead.connect_attempts == 1 and dead.online is False,
+                    detail=repr((outs, dead.connect_attempts)),
+                )
+
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as silent:
+                    silent.bind(("127.0.0.1", 0))
+                    silent.listen(4)  # completes the TCP handshake but never answers
+                    mute = LiveBridgeProxy(f"http://127.0.0.1:{silent.getsockname()[1]}", "", read_timeout=0.3)
+                    outs = run_stdio([set_site(11, "no-reply.example")], mute)
+                check(
+                    "No reply after sending: JSON-RPC error, and the call is not re-run offline",
+                    len(outs) == 1 and outs[0]["id"] == 11 and outs[0]["error"]["data"]["error"] == "bridge_no_reply"
+                    and "no-reply.example" not in engine.load_state()["rules"],
+                    detail=repr(outs),
+                )
+                engine.save_server_config({"agent_mcp_enabled": True})
 
             finally:
                 server.shutdown()

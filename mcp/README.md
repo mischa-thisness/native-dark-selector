@@ -68,6 +68,14 @@ Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SD
 
 Works even when Chrome is closed (auto-proxies to `:18435/mcp` when live, falls back to `~/.config/native-dark-selector/state.json` when offline):
 
+How the stdio server routes each message:
+
+- It parses every line first, so each reply carries the request's `id`. A line that is not JSON gets a `-32700 Parse error`.
+- While the bridge accepts connections, messages go to it over one kept-alive loopback connection. A refusal from the bridge (`401 unauthorized`, `503 agent_mcp_disabled`, ...) comes back as a JSON-RPC error with code `-32001` and the HTTP body under `error.data`; notifications never get a reply.
+- Only when no connection to the bridge can be opened (nothing was sent) does the message run against `state.json`. A failed connect is remembered for 15 s, so offline mode does not retry the port on every message.
+- If the bridge accepted the request but did not answer (timeout or reset), the reply is a `-32001` error with `error.data.error = "bridge_no_reply"`. The call is never re-run offline, because it may already have been applied; check `nds_status` before retrying.
+- `--no-proxy` skips the bridge and always uses `state.json`.
+
 ```json
 {
   "mcpServers": {
