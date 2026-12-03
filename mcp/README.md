@@ -74,6 +74,8 @@ How the stdio server routes each message:
 - While the bridge accepts connections, messages go to it over one kept-alive loopback connection. A refusal from the bridge (`401 unauthorized`, `503 agent_mcp_disabled`, ...) comes back as a JSON-RPC error with code `-32001` and the HTTP body under `error.data`; notifications never get a reply.
 - Only when no connection to the bridge can be opened (nothing was sent) does the message run against `state.json`. A failed connect is remembered for 15 s, so offline mode does not retry the port on every message.
 - If the bridge accepted the request but did not answer (timeout or reset), the reply is a `-32001` error with `error.data.error = "bridge_no_reply"`. The call is never re-run offline, because it may already have been applied; check `nds_status` before retrying.
+- With a token configured (the installer always sets one), every new connection first proves the server's identity: the proxy sends a fresh random nonce to `GET /.well-known/nds-identity`, which the bridge answers with `HMAC-SHA256(token, nonce)` without needing the token itself. Only if the proof matches is the `Authorization: Bearer` header sent. A process squatting the port (for example another local account that bound it before Chrome started) never receives the token or the request; the agent gets a `-32001` error with `error.data.error = "bridge_identity_unverified"`, which also appears when `NDS_MCP_TOKEN` does not match `config.json`. The proxy uses `http.client` directly, so `HTTP(S)_PROXY` settings are never consulted.
+- `NDS_MCP_URL` may point at another bridge, but with a token set it must be a loopback address or `https://`; a plain `http://` URL to any other host is refused (the stdio server then runs offline) so the token never crosses the network unencrypted.
 - `--no-proxy` skips the bridge and always uses `state.json`.
 - Offline mode reads and writes the state of the browser profile whose native host last owned the HTTP port (`profiles/active-profile.json` in the state directory; each profile keeps its own `profiles/<profile-id>/state.json`), so offline edits reach that profile when its browser next connects.
 
@@ -150,6 +152,7 @@ Supports MCP JSON-RPC 2.0 protocol versions `2024-11-05` through `2026-01-26`, t
 |---|---|---|
 | `GET` | `/.well-known/agent.json` | Machine-readable AI agent discovery manifest |
 | `GET` | `/openapi.json` | Full OpenAPI 3.1.0 specification |
+| `GET` | `/.well-known/nds-identity?nonce=<hex>` | Server identity proof: `HMAC-SHA256(token, nonce)` for a client nonce, answered without the token so the stdio proxy can verify the bridge before sending it |
 | `GET/POST/DELETE` | `/mcp` | Streamable HTTP MCP JSON-RPC 2.0 endpoint |
 | `GET` | `/api/v1/status` | Live status snapshot (`?refresh=true` pulls fresh Chrome state) |
 | `GET` | `/api/v1/rules` | List/filter rules (`?rule=light&query=google&sort=host`) |

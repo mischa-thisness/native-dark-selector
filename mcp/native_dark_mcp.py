@@ -81,6 +81,17 @@ STDIO_PROXY_REPROBE_SECONDS = 15.0  # after a failed connect, run offline this l
 STDIO_PROXY_IDLE_SECONDS = 10.0  # reconnect before the server's HTTP_SOCKET_TIMEOUT drops an idle connection
 JSONRPC_SERVER_ERROR = -32001  # JSON-RPC implementation-defined server error (refusals, bridge failures)
 
+# Server identity proof. Port 18435 is unprivileged, so whatever listens there may not be the
+# bridge. Before the stdio proxy sends the token, the server must answer a fresh client nonce
+# with HMAC-SHA256(token, IDENTITY_PROOF_LABEL + nonce): only a holder of the token can.
+IDENTITY_PATH = "/.well-known/nds-identity"
+IDENTITY_PROOF_LABEL = b"native-dark-selector/bridge-identity/v1:"
+IDENTITY_NONCE_RE = re.compile(r"^[0-9a-f]{32,128}$")
+
+
+def identity_proof(token: str, nonce: str) -> str:
+    return hmac.new(token.encode("utf-8"), IDENTITY_PROOF_LABEL + nonce.encode("ascii"), "sha256").hexdigest()
+
 # audit.log (state dir, owner-only): one JSON line per applied mutation. Rotated to
 # audit.log.1 once it passes this size, so at most twice this is kept.
 AUDIT_LOG_NAME = "audit.log"
@@ -1058,6 +1069,12 @@ ROUTES: Tuple[Route, ...] = (
           responses=(("200", "Agent manifest JSON"),), discovery=True),
     Route("GET", "/openapi.json", "OpenAPI 3.1.0 specification", "Full OpenAPI 3.1.0 specification",
           special="openapi", responses=(("200", "OpenAPI JSON"),), discovery=True),
+    Route("GET", IDENTITY_PATH, "Prove the bridge holds the configured token (HMAC over a client nonce)",
+          "Server identity proof: `HMAC-SHA256(token, nonce)` for a client nonce, answered without the token "
+          "so the stdio proxy can verify the bridge before sending it",
+          special="identity", query=(("nonce", {"type": "string", "pattern": "^[0-9a-f]{32,128}$"}, True),),
+          responses=(("200", "Identity proof"), ("400", "Missing or malformed nonce")),
+          doc_path=f"{IDENTITY_PATH}?nonce=<hex>", discovery=True),
     Route("GET", "/mcp", "MCP Streamable HTTP transport metadata", "Streamable HTTP MCP JSON-RPC 2.0 endpoint",
           special="mcp", responses=(("200", "Transport info"),)),
     Route("POST", "/mcp", "MCP JSON-RPC 2.0 endpoint (tools, resources, prompts)", "Streamable HTTP MCP JSON-RPC 2.0 endpoint",
@@ -2822,7 +2839,9 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
             return f"{base}:proxied"
         return f"{base}:loopback"
 
-    def _check_security(self) -> bool:
+    def _check_security(self, *, auth: bool = True) -> bool:
+        """Host, Origin and browser checks always; the Bearer token check unless `auth` is False
+        (only the identity proof route, which must answer before a client sends its token)."""
         cfg = self.engine.load_server_config()
 
         # 0. Host allowlist (DNS-rebinding defense). After a rebind the page's requests are
@@ -2867,6 +2886,9 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
                 },
             )
             return False
+
+        if not auth:
+            return True
 
         # 2. Loopback + constant-time Bearer token enforcement
         remote_ip = self.client_address[0] if self.client_address else ""
@@ -3045,12 +3067,30 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
         except Exception:
             pass
 
-    def _route(self) -> None:
-        if not self._check_security():
+    def _send_identity_proof(self, qs: Dict[str, List[str]]) -> None:
+        nonce = (qs.get("nonce") or [""])[0].strip().lower()
+        if not IDENTITY_NONCE_RE.match(nonce):
+            self._send_json(400, {"ok": False, "error": "bad_nonce", "message": "nonce must be 32-128 hex characters."})
             return
+        token = str(self.engine.load_server_config().get("agent_remote_token") or "").strip()
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "name": SERVER_NAME,
+                "nonce": nonce,
+                "alg": "HMAC-SHA256",
+                # null when no token is configured: there is then no secret to prove.
+                "proof": identity_proof(token, nonce) if token else None,
+            },
+        )
 
+    def _route(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         route = parsed.path.rstrip("/") or "/"
+        if not self._check_security(auth=route != IDENTITY_PATH):
+            return
+
         qs = urllib.parse.parse_qs(parsed.query)
         # ROUTES is the single route table: it drives this dispatch, /openapi.json and the docs.
         spec, path_tool = match_route(self.command, route)
@@ -3061,6 +3101,8 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(405, {"ok": False, "error": "method_not_allowed"})
             elif spec.special == "agent_manifest":
                 self._send_json(200, self.engine.build_agent_manifest())
+            elif spec.special == "identity":
+                self._send_identity_proof(qs)
             else:
                 self._send_json(200, self.engine.build_openapi_schema())
             return
@@ -3206,12 +3248,20 @@ class BridgeNoReply(Exception):
     """The request may have reached the live bridge, but no complete reply came back."""
 
 
+class BridgeUntrusted(Exception):
+    """Something answers at the bridge URL but did not prove it holds the token: nothing was sent."""
+
+
 class LiveBridgeProxy:
     """Forwards stdio JSON-RPC lines to the live HTTP bridge over one kept-alive connection.
 
     A failed connect is remembered for STDIO_PROXY_REPROBE_SECONDS, so offline mode costs one
     short connect attempt per interval instead of one per message. http.client is used
-    directly: loopback traffic never goes through urllib's proxy discovery.
+    directly: traffic never goes through urllib's proxy discovery (HTTP(S)_PROXY).
+
+    With a token, every new connection first asks IDENTITY_PATH to answer a fresh nonce and
+    sends the token only if the HMAC proof matches, so a process squatting the port never
+    receives it. A token is never sent over plain http to a non-loopback host.
     """
 
     def __init__(
@@ -3230,7 +3280,14 @@ class LiveBridgeProxy:
         self._https = parts.scheme == "https"
         self._host = parts.hostname
         self._port = parts.port or (443 if self._https else 80)
+        if token and not self._https and not is_loopback_bind_host(self._host):
+            raise ValueError(
+                f"refusing to send the bridge token over plain http to non-loopback host {self._host!r}; "
+                "use an https:// URL (TLS proxy) or a loopback address"
+            )
         self._path = parts.path.rstrip("/") + "/mcp"
+        self._identity_path = parts.path.rstrip("/") + IDENTITY_PATH
+        self._token = token
         self._headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if token:
             self._headers["Authorization"] = f"Bearer {token}"
@@ -3276,8 +3333,41 @@ class LiveBridgeProxy:
             raise BridgeUnreachable(str(exc)) from exc
         if conn.sock is not None:
             conn.sock.settimeout(self.read_timeout)
+        if self._token:
+            self._verify_identity(conn)
         self._set_online(True)
         return conn
+
+    def _verify_identity(self, conn: http.client.HTTPConnection) -> None:
+        """Have the server prove it holds the token before the token is sent on this connection."""
+        nonce = secrets.token_hex(32)
+        reason = ""
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(max(self.connect_timeout, 2.0))
+            conn.request("GET", f"{self._identity_path}?nonce={nonce}", headers={"Accept": "application/json"})
+            resp = conn.getresponse()
+            raw = resp.read(64 * 1024)
+            body = json.loads(raw.decode("utf-8")) if resp.status == 200 and len(raw) < 64 * 1024 else None
+            proof = body.get("proof") if isinstance(body, dict) else None
+            if not isinstance(proof, str) or not hmac.compare_digest(
+                proof.encode("utf-8"), identity_proof(self._token, nonce).encode("ascii")
+            ):
+                reason = f"HTTP {resp.status}, no valid proof"
+            elif resp.will_close:
+                reason = "server closed the connection after the proof"
+        except (http.client.HTTPException, OSError, ValueError) as exc:
+            reason = type(exc).__name__
+        if reason:
+            conn.close()
+            LOG.error(
+                "Stdio: %s:%s did not prove it is the Native Dark Selector bridge holding this token (%s); "
+                "the token was not sent. Another process may own the port, or the token differs from config.json.",
+                self._host, self._port, reason,
+            )
+            raise BridgeUntrusted(reason)
+        if conn.sock is not None:
+            conn.sock.settimeout(self.read_timeout)
 
     def post(self, body: bytes) -> Tuple[int, str]:
         """POST one message. Raises BridgeUnreachable (nothing sent) or BridgeNoReply (outcome unknown)."""
@@ -3447,6 +3537,20 @@ def serve_stdio(
                     status, body = proxy.post(line.encode("utf-8"))
                 except BridgeUnreachable:
                     pass  # nothing reached the bridge: handle it locally below
+                except BridgeUntrusted as exc:
+                    # Something holds the port but is not our bridge (or the token is wrong): never
+                    # send it the token, and do not silently diverge into offline state either.
+                    emit(
+                        _rpc_error_reply(
+                            req,
+                            JSONRPC_SERVER_ERROR,
+                            "The service at the bridge URL did not prove it holds the configured token; "
+                            "the request was not sent. Check which process owns the port and that "
+                            "NDS_MCP_TOKEN matches config.json.",
+                            {"error": "bridge_identity_unverified", "detail": str(exc)},
+                        )
+                    )
+                    continue
                 except BridgeNoReply as exc:
                     emit(
                         _rpc_error_reply(
@@ -4524,14 +4628,103 @@ def run_self_test() -> int:
                     detail=repr((outs, live.connect_attempts)),
                 )
 
-                outs = run_stdio([set_site(5, "wrong-token.example"), set_site(None, "wrong-token.example")], LiveBridgeProxy(base, "wrong-token"))
+                outs = run_stdio([set_site(5, "no-token.example"), set_site(None, "no-token.example")], LiveBridgeProxy(base, ""))
                 check(
                     "Stdio proxy wraps a 401 in a JSON-RPC error with the request id; notifications get nothing",
                     len(outs) == 1 and outs[0]["id"] == 5 and outs[0]["error"]["code"] == JSONRPC_SERVER_ERROR
                     and outs[0]["error"]["data"]["http_status"] == 401
+                    and "no-token.example" not in engine.load_state()["rules"],
+                    detail=repr(outs),
+                )
+
+                # Server identity: the bridge proves it holds the token before the proxy sends it
+                id_nonce = "ab" * 16
+                st, _, body = _http_call(base, "GET", f"{IDENTITY_PATH}?nonce={id_nonce}")
+                id_body = json.loads(body) if st == 200 else {}
+                check(
+                    "Identity proof is answered without the token and matches HMAC(token, nonce)",
+                    id_body.get("proof") == identity_proof("stdio-test-token", id_nonce),
+                    detail=repr((st, body)),
+                )
+                st, _, _ = _http_call(base, "GET", f"{IDENTITY_PATH}?nonce=xyz")
+                check("Identity proof refuses a malformed nonce (400)", st == 400)
+                st, _, _ = _http_call(base, "GET", f"{IDENTITY_PATH}?nonce={id_nonce}", headers={"Host": f"rebound.example:{port}"})
+                check("Identity proof still enforces the Host allowlist (421)", st == 421)
+
+                outs = run_stdio([set_site(5, "wrong-token.example"), set_site(None, "wrong-token.example")], LiveBridgeProxy(base, "wrong-token"))
+                check(
+                    "Stdio proxy refuses a bridge that cannot prove the token: JSON-RPC error, nothing sent",
+                    len(outs) == 1 and outs[0]["id"] == 5
+                    and outs[0]["error"]["data"]["error"] == "bridge_identity_unverified"
                     and "wrong-token.example" not in engine.load_state()["rules"],
                     detail=repr(outs),
                 )
+
+                # An impostor squatting the port never receives the token or the request
+                imp_seen: List[bytes] = []
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as imp_sock:
+                    imp_sock.bind(("127.0.0.1", 0))
+                    imp_sock.listen(4)
+                    imp_sock.settimeout(5.0)
+
+                    def impostor() -> None:
+                        try:
+                            conn, _ = imp_sock.accept()
+                        except OSError:
+                            return
+                        with conn:
+                            conn.settimeout(2.0)
+                            data = b""
+                            try:
+                                while b"\r\n\r\n" not in data:
+                                    chunk = conn.recv(4096)
+                                    if not chunk:
+                                        break
+                                    data += chunk
+                                reply = json.dumps({"ok": True, "proof": "0" * 64}).encode("utf-8")
+                                conn.sendall(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                                    + str(len(reply)).encode("ascii") + b"\r\n\r\n" + reply
+                                )
+                                conn.settimeout(0.5)
+                                while True:
+                                    chunk = conn.recv(4096)
+                                    if not chunk:
+                                        break
+                                    data += chunk
+                            except OSError:
+                                pass
+                            imp_seen.append(data)
+
+                    imp_thread = threading.Thread(target=impostor, daemon=True)
+                    imp_thread.start()
+                    outs = run_stdio(
+                        [set_site(12, "impostor.example")],
+                        LiveBridgeProxy(f"http://127.0.0.1:{imp_sock.getsockname()[1]}", "stdio-test-token"),
+                    )
+                    imp_thread.join(timeout=5.0)
+                imp_bytes = b"".join(imp_seen)
+                check(
+                    "Port squatter gets neither the token nor the request; the agent gets a JSON-RPC error",
+                    len(outs) == 1 and outs[0]["id"] == 12
+                    and outs[0]["error"]["data"]["error"] == "bridge_identity_unverified"
+                    and IDENTITY_PATH.encode("ascii") in imp_bytes
+                    and b"stdio-test-token" not in imp_bytes and b"Authorization" not in imp_bytes
+                    and b"impostor.example" not in imp_bytes
+                    and "impostor.example" not in engine.load_state()["rules"],
+                    detail=repr((outs, imp_bytes[:300])),
+                )
+
+                url_refusals = []
+                for bad_url in ("http://192.0.2.10:18435", "http://bridge.example:18435"):
+                    try:
+                        LiveBridgeProxy(bad_url, "stdio-test-token")
+                    except ValueError:
+                        url_refusals.append(bad_url)
+                LiveBridgeProxy("https://bridge.example", "stdio-test-token")  # TLS: allowed
+                LiveBridgeProxy("http://192.0.2.10:18435", "")  # no token to leak: allowed
+                LiveBridgeProxy("http://localhost:18435", "stdio-test-token")
+                check("Token is never sent over plain http to a non-loopback NDS_MCP_URL", len(url_refusals) == 2)
 
                 engine.save_server_config({"agent_remote_token": "stdio-test-token", "require_token_on_loopback": True, "agent_mcp_enabled": False})
                 outs = run_stdio([set_site(6, "disabled-live.example")], LiveBridgeProxy(base, "stdio-test-token"))

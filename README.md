@@ -135,6 +135,7 @@ All tools are also exposed as standard JSON HTTP endpoints on `http://127.0.0.1:
 |---|---|---|
 | `GET` | `/.well-known/agent.json` | Machine-readable AI agent discovery manifest |
 | `GET` | `/openapi.json` | Full OpenAPI 3.1.0 specification |
+| `GET` | `/.well-known/nds-identity?nonce=<hex>` | Server identity proof: `HMAC-SHA256(token, nonce)` for a client nonce, answered without the token so the stdio proxy can verify the bridge before sending it |
 | `GET/POST/DELETE` | `/mcp` | Streamable HTTP MCP JSON-RPC 2.0 endpoint |
 | `GET` | `/api/v1/status` | Live status snapshot (`?refresh=true` pulls fresh Chrome state) |
 | `GET` | `/api/v1/rules` | List/filter rules (`?rule=light&query=google&sort=host`) |
