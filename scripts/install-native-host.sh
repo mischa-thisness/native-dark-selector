@@ -6,7 +6,7 @@
 #   ./scripts/install-native-host.sh
 #   ./scripts/install-native-host.sh --extension-id gahpeifhefgehkjjbnjhflncnoonkhkl
 #   ./scripts/install-native-host.sh --uninstall
-#   ./scripts/install-native-host.sh --uninstall --purge   # also deletes config.json (token) and logs
+#   ./scripts/install-native-host.sh --uninstall --purge   # also deletes config.json (token), logs and audit.log
 set -euo pipefail
 
 HOST_NAME="com.native_dark_selector.host"
@@ -84,14 +84,14 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
     echo "Removed launcher: $LAUNCHER_SH"
   fi
   # state.json mirrors the rule set (older versions also recorded the active tab's URL and title).
-  # config.json (bridge settings and the Bearer token) and the host log are kept unless --purge.
+  # config.json (bridge settings and the Bearer token), the host log and audit.log are kept unless --purge.
   STATE_DIR="${NDS_STATE_DIR:-$CONFIG_DIR}"
   STATE_FILE="${STATE_DIR}/state.json"
   if [[ -f "$STATE_FILE" ]]; then
     rm -f "$STATE_FILE"
     echo "Removed bridge state: $STATE_FILE"
   fi
-  for f in "${STATE_DIR}/config.json" "${STATE_DIR}"/native-host.log*; do
+  for f in "${STATE_DIR}/config.json" "${STATE_DIR}"/native-host.log* "${STATE_DIR}"/audit.log*; do
     [[ -f "$f" ]] || continue
     if [[ "$PURGE" -eq 1 ]]; then
       rm -f "$f"

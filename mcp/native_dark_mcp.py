@@ -22,6 +22,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import datetime
 import difflib
@@ -69,6 +70,11 @@ MAX_HTTP_CONNECTIONS = 32  # concurrent connections; more are answered 503 and c
 MAX_SSE_CLIENTS = 8  # concurrent /api/v1/events streams
 SSE_MAX_LIFETIME = 30 * 60.0  # seconds before an SSE stream is closed (EventSource reconnects)
 MAX_RPC_BATCH = 20  # entries in one JSON-RPC batch
+
+# audit.log (state dir, owner-only): one JSON line per applied mutation. Rotated to
+# audit.log.1 once it passes this size, so at most twice this is kept.
+AUDIT_LOG_NAME = "audit.log"
+AUDIT_LOG_MAX_BYTES = 1024 * 1024
 
 SUPPORTED_PROTOCOLS = {
     "2024-11-05",
@@ -589,6 +595,54 @@ def atomic_write_json(path: Path, data: Dict[str, Any], *, mode: int = 0o600) ->
         raise
 
 
+def append_audit_record(path: Path, record: Dict[str, Any]) -> None:
+    """Append one JSON line to the owner-only audit log, rotating it at AUDIT_LOG_MAX_BYTES."""
+    ensure_private_dir(path.parent)
+    try:
+        if path.stat().st_size >= AUDIT_LOG_MAX_BYTES:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except FileNotFoundError:
+        pass
+    line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        fh.write(line)
+
+
+def config_diff(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, Any]:
+    """What changed between two { enabled, mode, rules } states (for previews and audit.log)."""
+    old_rules = before.get("rules") or {}
+    new_rules = after.get("rules") or {}
+    diff: Dict[str, Any] = {
+        "added": {h: new_rules[h] for h in sorted(new_rules) if h not in old_rules},
+        "updated": {h: [old_rules[h], new_rules[h]] for h in sorted(new_rules) if h in old_rules and old_rules[h] != new_rules[h]},
+        "removed": {h: old_rules[h] for h in sorted(old_rules) if h not in new_rules},
+    }
+    for key in ("enabled", "mode"):
+        if before.get(key) != after.get(key):
+            diff[key] = [before.get(key), after.get(key)]
+    return diff
+
+
+def _audit_args(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Tool arguments as recorded in audit.log: scalars kept (sites reduced to their
+    hostname), bulk payloads reduced to counts. The rule-level effect is in the diff."""
+    out: Dict[str, Any] = {}
+    for key, value in params.items():
+        if key == "site":
+            out[key] = normalize_host(value)
+        elif isinstance(value, (bool, int, float)) or value is None:
+            out[key] = value
+        elif isinstance(value, str):
+            out[key] = value[:200]
+        elif isinstance(value, dict):
+            rules = unwrap_rules_snapshot(value).get("rules") if key == "snapshot" else value
+            out[key] = {"entries": len(rules) if isinstance(rules, dict) else 0}
+        elif isinstance(value, list):
+            out[key] = {"entries": len(value)}
+    return out
+
+
 def unwrap_rules_snapshot(snapshot: Dict[str, Any]) -> Dict[str, Any]:
     """Return the { enabled, mode, rules } object of a rules backup.
 
@@ -768,7 +822,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool_spec(
         "nds_bulk_rules",
         "Batch Upsert, Remove, or Import Site Rules",
-        "Apply multiple rule changes in one atomic operation or import an exported rules JSON snapshot using 'merge' (default) or 'replace' strategy. 'replace' discards every existing rule that is not in the supplied snapshot or rules object.",
+        "Apply multiple rule changes in one atomic operation or import an exported rules JSON snapshot using 'merge' (default) or 'replace' strategy. 'replace' discards every existing rule that is not in the supplied snapshot or rules object and needs confirm=true; call with dry_run=true first to show the user the diff.",
         {
             "strategy": {
                 "type": "string",
@@ -791,7 +845,15 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             },
             "reload_tabs": {
                 "type": "boolean",
-                "description": "Optional: after applying, reload the open Chrome tabs whose host rule was added, changed or removed (never unrelated tabs; discarded tabs are skipped). Defaults to auto_reload_on_bulk in config.json (false).",
+                "description": "Optional: after applying, reload the open Chrome tabs whose host rule was added, changed or removed (never unrelated tabs; discarded tabs are skipped). Defaults to auto_reload_on_bulk in config.json (false). Passing true needs confirm=true.",
+            },
+            "confirm": {
+                "type": "boolean",
+                "description": "Required (true) for strategy 'replace' and for reload_tabs=true. Without it the call changes nothing and returns error 'confirmation_required' with the preview.",
+            },
+            "dry_run": {
+                "type": "boolean",
+                "description": "Return the preview (added, updated, removed, mode/paused changes, hosts to reload) without applying anything.",
             },
         },
         read_only=False,
@@ -814,7 +876,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool_spec(
         "nds_preset",
         "Apply 1-Call Dark Mode Preset",
-        "Apply a curated 1-call preset: 'dark_everywhere_safe' (blocklist + common canvas/office Light exceptions), 'allowlist_minimal' (selected sites only), 'pause_all', 'resume_all', or 'reset_defaults' (clears all site rules).",
+        "Apply a curated 1-call preset: 'dark_everywhere_safe' (blocklist + common canvas/office Light exceptions), 'allowlist_minimal' (selected sites only), 'pause_all', 'resume_all', or 'reset_defaults' (clears all site rules; needs confirm=true).",
         {
             "preset": {
                 "type": "string",
@@ -826,7 +888,15 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                     "reset_defaults",
                 ],
                 "description": "Preset macro to execute.",
-            }
+            },
+            "confirm": {
+                "type": "boolean",
+                "description": "Required (true) for 'reset_defaults'. Without it the call changes nothing and returns error 'confirmation_required' with the preview.",
+            },
+            "dry_run": {
+                "type": "boolean",
+                "description": "Return the preview (rule, mode and paused changes) without applying anything.",
+            },
         },
         required=["preset"],
         read_only=False,
@@ -834,6 +904,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         idempotent=True,
     ),
 ]
+
+MUTATING_TOOLS = frozenset(t["name"] for t in TOOLS_SPEC if not t["annotations"]["readOnlyHint"])
 
 RESOURCES_SPEC: List[Dict[str, Any]] = [
     {
@@ -930,6 +1002,9 @@ class NdsEngine:
         self._last_config_report: Optional[Tuple[Tuple[str, ...], Tuple[str, ...]]] = None
         # Last active-tab snapshot from the extension. Memory only: never written to state.json.
         self._active_tab: Optional[Dict[str, Any]] = None
+        self.audit_path = self.state_dir / AUDIT_LOG_NAME
+        # Transport of the request being served on this thread (recorded in audit.log).
+        self._caller = threading.local()
 
     @property
     def _bound_url(self) -> str:
@@ -1354,9 +1429,45 @@ class NdsEngine:
 
     # -- Tool Execution --
 
+    @contextlib.contextmanager
+    def caller(self, transport: str) -> Any:
+        """Label the tool calls made on this thread (e.g. 'http-mcp', 'stdio') for audit.log."""
+        previous = getattr(self._caller, "transport", None)
+        self._caller.transport = transport
+        try:
+            yield
+        finally:
+            self._caller.transport = previous
+
+    def _audit(self, tool: str, params: Dict[str, Any], before: Dict[str, Any], payload: Dict[str, Any]) -> None:
+        record = {
+            "time": utc_now_iso(),
+            "transport": getattr(self._caller, "transport", None) or "direct",
+            "runtime": self.runtime_mode,
+            "tool": tool,
+            "args": _audit_args(params),
+            "diff": config_diff(before, self.load_state()),
+            "chrome_synced": payload.get("chrome_synced"),
+        }
+        if payload.get("reloaded_tabs"):
+            record["reloaded_tabs"] = payload["reloaded_tabs"]
+        try:
+            with self._lock:
+                append_audit_record(self.audit_path, record)
+        except OSError as exc:
+            LOG.warning("Could not append to %s (%s)", AUDIT_LOG_NAME, exc.strerror or type(exc).__name__)
+
     def execute_tool(self, name: str, args: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any]]:
         params = args if isinstance(args, dict) else {}
+        if name not in MUTATING_TOOLS:
+            return self._execute_tool(name, params)
+        before = self.load_state()
+        ok, payload = self._execute_tool(name, params)
+        if ok and not payload.get("dry_run"):
+            self._audit(name, params, before, payload)
+        return ok, payload
 
+    def _execute_tool(self, name: str, params: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
         if name == "nds_status":
             return True, self.build_status_payload(refresh=bool(params.get("refresh", False)))
 
@@ -1596,6 +1707,7 @@ class NdsEngine:
             else:
                 reload_tabs = bool(self.load_server_config().get("auto_reload_on_bulk", False))
             st = self.load_state()
+            before = {"enabled": st["enabled"], "mode": st["mode"], "rules": dict(st["rules"])}
             old_rules = dict(st["rules"])
             next_rules: Dict[str, str] = {} if strategy == "replace" else dict(old_rules)
             invalid_entries: List[Dict[str, Any]] = []
@@ -1660,6 +1772,35 @@ class NdsEngine:
             added = sorted(h for h in next_rules if h not in old_rules)
             updated = sorted(h for h in next_rules if h in old_rules and old_rules[h] != next_rules[h])
             removed = sorted(h for h in old_rules if h not in next_rules)
+            reload_hosts = sorted(set(added) | set(updated) | set(removed)) if reload_tabs else []
+
+            # Destructive or disruptive requests need an explicit confirm. auto_reload_on_bulk
+            # in config.json is the owner's own opt-in, so only an explicit reload_tabs counts.
+            needs_confirm = []
+            if strategy == "replace":
+                needs_confirm.append("strategy=replace")
+            if params.get("reload_tabs") is True:
+                needs_confirm.append("reload_tabs=true")
+            preview = {
+                "strategy": strategy,
+                "added": added,
+                "updated": updated,
+                "removed": removed,
+                "invalid": invalid_entries,
+                "diff": config_diff(before, {"enabled": st["enabled"], "mode": st["mode"], "rules": next_rules}),
+                "reload_hosts": reload_hosts,
+            }
+            if params.get("dry_run") is True:
+                return True, {"ok": True, "dry_run": True, "requires_confirm": needs_confirm, **preview}
+            if needs_confirm and params.get("confirm") is not True:
+                return False, {
+                    "ok": False,
+                    "error": "confirmation_required",
+                    "requires_confirm": needs_confirm,
+                    "message": "Nothing was changed. Show the user this preview and repeat the call with confirm=true "
+                    "only if they agree (export a backup with nds_export_rules first).",
+                    **preview,
+                }
 
             st["rules"] = next_rules
             chrome_synced = False
@@ -1671,7 +1812,7 @@ class NdsEngine:
                 # Only the hosts this call changed (Chrome adds any host whose live rule
                 # differs). Never the bare reload_tabs flag: older extensions read that as
                 # "reload every tab".
-                apply_payload["reload_hosts"] = sorted(set(added) | set(updated) | set(removed))
+                apply_payload["reload_hosts"] = reload_hosts
             ok_br, br_resp = self._dispatch_chrome("apply_config", apply_payload)
             if ok_br and isinstance(br_resp, dict) and br_resp.get("ok"):
                 chrome_synced = True
@@ -1733,6 +1874,7 @@ class NdsEngine:
                 }
 
             st = self.load_state()
+            before = {"enabled": st["enabled"], "mode": st["mode"], "rules": dict(st["rules"])}
             applied_desc = ""
             if preset == "dark_everywhere_safe":
                 st["enabled"] = True
@@ -1756,6 +1898,20 @@ class NdsEngine:
                 st["mode"] = "blocklist"
                 st["rules"] = {}
                 applied_desc = "Reset to clean defaults (enabled=true, mode=blocklist, rules={})."
+
+            needs_confirm = ["preset=reset_defaults"] if preset == "reset_defaults" else []
+            preview = {"preset": preset, "summary": applied_desc, "diff": config_diff(before, st)}
+            if params.get("dry_run") is True:
+                return True, {"ok": True, "dry_run": True, "requires_confirm": needs_confirm, **preview}
+            if needs_confirm and params.get("confirm") is not True:
+                return False, {
+                    "ok": False,
+                    "error": "confirmation_required",
+                    "requires_confirm": needs_confirm,
+                    "message": "Nothing was changed. Show the user this preview and repeat the call with confirm=true "
+                    "only if they agree (export a backup with nds_export_rules first).",
+                    **preview,
+                }
 
             chrome_synced = False
             ok_br, br_resp = self._dispatch_chrome(
@@ -2395,6 +2551,15 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
             return "remote"
         return None
 
+    def _audit_transport(self, base: str) -> str:
+        """audit.log label: the endpoint family plus how the request reached the bridge."""
+        remote_ip = self.client_address[0] if self.client_address else ""
+        if remote_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            return f"{base}:remote"
+        if any(self.headers.get(h) is not None for h in FORWARDING_HEADERS):
+            return f"{base}:proxied"
+        return f"{base}:loopback"
+
     def _check_security(self) -> bool:
         cfg = self.engine.load_server_config()
 
@@ -2703,13 +2868,15 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
                         extra_headers=extra,
                     )
                     return
-                responses = [r for r in (self.engine.handle_rpc(item) for item in req_obj) if r is not None]
+                with self.engine.caller(self._audit_transport("http-mcp")):
+                    responses = [r for r in (self.engine.handle_rpc(item) for item in req_obj) if r is not None]
                 if not responses:
                     self._send_empty(202, extra_headers=extra)
                 else:
                     self._send_json(200, responses, extra_headers=extra)
                 return
-            resp = self.engine.handle_rpc(req_obj)
+            with self.engine.caller(self._audit_transport("http-mcp")):
+                resp = self.engine.handle_rpc(req_obj)
             if resp is None:
                 self._send_empty(202, extra_headers=extra)
             else:
@@ -2779,7 +2946,8 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
             # Allow ?site=... query param for DELETE /api/v1/site?site=example.com
             if mapped_tool == "nds_remove_site_rule" and "site" not in body_obj and qs.get("site"):
                 body_obj["site"] = qs["site"][0]
-            ok, payload = self.engine.execute_tool(mapped_tool, body_obj)
+            with self.engine.caller(self._audit_transport("http-rest")):
+                ok, payload = self.engine.execute_tool(mapped_tool, body_obj)
             self._send_json(200 if ok else 400, payload)
             return
 
@@ -2858,7 +3026,8 @@ def serve_stdio(engine: NdsEngine, *, disable_proxy: bool = False) -> int:
             sys.stdout.flush()
             continue
 
-        resp = engine.handle_rpc(req)
+        with engine.caller("stdio-offline"):
+            resp = engine.handle_rpc(req)
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
@@ -3248,17 +3417,55 @@ def run_self_test() -> int:
                 r = call_tool("nds_preset", {"preset": "dark_everywhere_safe"})
                 check("Tool nds_preset (dark_everywhere_safe)", r["structuredContent"]["mode"] == "blocklist" and r["structuredContent"]["total_rules"] >= 6)
 
+                rules_before_gate = dict(engine.load_state()["rules"])
                 r = call_tool("nds_preset", {"preset": "reset_defaults"})
+                check(
+                    "reset_defaults without confirm is refused with a preview and changes nothing",
+                    r["isError"]
+                    and r["structuredContent"].get("error") == "confirmation_required"
+                    and set(r["structuredContent"]["diff"]["removed"]) == set(rules_before_gate)
+                    and engine.load_state()["rules"] == rules_before_gate,
+                )
+                r = call_tool("nds_preset", {"preset": "reset_defaults", "dry_run": True})
+                check(
+                    "reset_defaults dry_run returns the diff and changes nothing",
+                    not r["isError"] and r["structuredContent"].get("dry_run") is True
+                    and r["structuredContent"]["requires_confirm"] == ["preset=reset_defaults"]
+                    and engine.load_state()["rules"] == rules_before_gate,
+                )
+                r = call_tool("nds_preset", {"preset": "reset_defaults", "confirm": True})
                 check("Tool nds_preset (reset_defaults)", r["structuredContent"]["total_rules"] == 0 and r["structuredContent"]["enabled"] is True)
 
                 # 6. Bulk replace restore from exported snapshot
                 r = call_tool("nds_bulk_rules", {"strategy": "replace", "snapshot": exp})
+                check(
+                    "Bulk replace without confirm is refused with a preview and changes nothing",
+                    r["isError"]
+                    and r["structuredContent"].get("error") == "confirmation_required"
+                    and r["structuredContent"]["requires_confirm"] == ["strategy=replace"]
+                    and sorted(r["structuredContent"]["added"]) == sorted(exp["rules"])
+                    and engine.load_state()["rules"] == {},
+                )
+                r = call_tool("nds_bulk_rules", {"strategy": "merge", "rules": {"preview.example": "dark"}, "reload_tabs": True})
+                check(
+                    "Explicit reload_tabs=true needs confirm",
+                    r["isError"] and r["structuredContent"]["requires_confirm"] == ["reload_tabs=true"]
+                    and "preview.example" not in engine.load_state()["rules"],
+                )
+                r = call_tool("nds_bulk_rules", {"strategy": "replace", "snapshot": exp, "dry_run": True})
+                check(
+                    "Bulk replace dry_run returns the diff and changes nothing",
+                    not r["isError"] and r["structuredContent"].get("dry_run") is True
+                    and r["structuredContent"]["diff"]["mode"] == ["blocklist", "allowlist"]
+                    and engine.load_state()["rules"] == {},
+                )
+                r = call_tool("nds_bulk_rules", {"strategy": "replace", "snapshot": exp, "confirm": True})
                 check("Tool nds_bulk_rules (replace snapshot)", r["structuredContent"]["mode"] == "allowlist" and r["structuredContent"]["total_rules"] == 2)
 
                 # 6b. Restoring the include_metadata export must not wipe the rules
                 exp_meta = call_tool("nds_export_rules", {"include_metadata": True})["structuredContent"]
-                call_tool("nds_preset", {"preset": "reset_defaults"})
-                r = call_tool("nds_bulk_rules", {"strategy": "replace", "snapshot": exp_meta})
+                call_tool("nds_preset", {"preset": "reset_defaults", "confirm": True})
+                r = call_tool("nds_bulk_rules", {"strategy": "replace", "snapshot": exp_meta, "confirm": True})
                 sc = r["structuredContent"]
                 check(
                     "Tool nds_bulk_rules (replace with include_metadata export)",
@@ -3284,8 +3491,27 @@ def run_self_test() -> int:
                     "Merge unwraps the metadata wrapper and keeps existing rules",
                     not r["isError"] and merged_rules.get("merged.example") == "force" and len(merged_rules) == 3,
                 )
-                r = call_tool("nds_bulk_rules", {"strategy": "replace", "snapshot": exp})
+                r = call_tool("nds_bulk_rules", {"strategy": "replace", "snapshot": exp, "confirm": True})
                 check("Explicit replace restores the plain export", not r["isError"] and engine.load_state()["rules"] == exp["rules"])
+
+                audit_lines = [json.loads(x) for x in engine.audit_path.read_text(encoding="utf-8").splitlines() if x.strip()]
+                last_audit = audit_lines[-1]
+                check(
+                    "audit.log records each applied mutation with transport, tool and diff",
+                    last_audit["tool"] == "nds_bulk_rules"
+                    and last_audit["transport"] == "http-mcp:loopback"
+                    and last_audit["args"].get("snapshot") == {"entries": len(exp["rules"])}
+                    and "merged.example" in last_audit["diff"]["removed"]
+                    and not any(a.get("args", {}).get("dry_run") for a in audit_lines)
+                    and sum(1 for a in audit_lines if a["tool"] == "nds_preset" and a["args"].get("preset") == "reset_defaults") == 2,
+                    detail=repr(last_audit),
+                )
+                check(
+                    "audit.log never stores a full URL from 'site'",
+                    all("/document/" not in json.dumps(a) for a in audit_lines),
+                )
+                if os.name != "nt":
+                    check("audit.log is owner-only (0600)", (engine.audit_path.stat().st_mode & 0o777) == 0o600)
 
                 bulk_spec = next(t for t in TOOLS_SPEC if t["name"] == "nds_bulk_rules")
                 check("nds_bulk_rules is annotated destructive", bulk_spec["annotations"]["destructiveHint"] is True)
@@ -3681,7 +3907,7 @@ def run_self_test() -> int:
                     engine.execute_tool("nds_bulk_rules", {"rules": {"touched-a.example": "dark", "touched-b.example": "light"}})
                     engine.execute_tool(
                         "nds_bulk_rules",
-                        {"rules": {"touched-a.example": "dark", "touched-b.example": "force"}, "remove": ["touched-c.example"], "reload_tabs": True},
+                        {"rules": {"touched-a.example": "dark", "touched-b.example": "force"}, "remove": ["touched-c.example"], "reload_tabs": True, "confirm": True},
                     )
                     check(
                         "reload_tabs reloads only the hosts the call changed",

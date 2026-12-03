@@ -7,7 +7,7 @@
   .\scripts\install-native-host.ps1
   .\scripts\install-native-host.ps1 -ExtensionId gahpeifhefgehkjjbnjhflncnoonkhkl
   .\scripts\install-native-host.ps1 -Uninstall
-  .\scripts\install-native-host.ps1 -Uninstall -Purge   # also deletes config.json (token) and logs
+  .\scripts\install-native-host.ps1 -Uninstall -Purge   # also deletes config.json (token), logs and audit.log
 #>
 [CmdletBinding()]
 param(
@@ -48,7 +48,7 @@ if ($Uninstall) {
     }
   }
   # state.json mirrors the rule set (older versions also recorded the active tab's URL and title).
-  # config.json (bridge settings and the Bearer token) and the host log are kept unless -Purge.
+  # config.json (bridge settings and the Bearer token), the host log and audit.log are kept unless -Purge.
   $StateDir = if ($env:NDS_STATE_DIR) { $env:NDS_STATE_DIR } else { $ConfigDir }
   $StateFile = Join-Path $StateDir 'state.json'
   if (Test-Path -LiteralPath $StateFile) {
@@ -57,6 +57,9 @@ if ($Uninstall) {
   }
   $Leftovers = @(Join-Path $StateDir 'config.json') + @(
     Get-ChildItem -LiteralPath $StateDir -Filter 'native-host.log*' -File -ErrorAction SilentlyContinue |
+      ForEach-Object { $_.FullName }
+  ) + @(
+    Get-ChildItem -LiteralPath $StateDir -Filter 'audit.log*' -File -ErrorAction SilentlyContinue |
       ForEach-Object { $_.FullName }
   )
   foreach ($f in $Leftovers) {
