@@ -38,7 +38,7 @@ Licensed under the [MIT License](LICENSE).
   - **Universal Stdio MCP (`mcp/native_dark_mcp.py`):** Zero pip installs across Windows, macOS, and Linux — proxies live `:18435/mcp` when Chrome is open and falls back to `~/.config/native-dark-selector/state.json` when Chrome is closed (auto-reconciling offline edits into `chrome.storage.sync` on next launch).
   - **10 Intent-Shaped Tools + 3 Live Resources + 3 Prompts:** Inspect active tab & effective inheritance, set per-site `auto`/`dark`/`force`/`light` rules, switch `blocklist`/`allowlist`, pause/resume globally, bulk upsert/import/export JSON snapshots, or trigger 1-call presets (`dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults`).
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt) and portable [skills/native-dark-selector/SKILL.md](skills/native-dark-selector/SKILL.md).
-  - **Built-In Security Guardrails:** Loopback-only default (`127.0.0.1`), `Host` allowlist against DNS rebinding (`421`), browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, optional constant-time Bearer token (`NDS_MCP_TOKEN` / `agent_remote_token`), master kill switch (`agent_mcp_enabled`), and automatic secret redaction.
+  - **Built-In Security Guardrails:** Loopback-only default (`127.0.0.1`), `Host` allowlist against DNS rebinding (`421`), browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, installer-generated constant-time Bearer token required on loopback too (`agent_remote_token` / `NDS_MCP_TOKEN`), master kill switch (`agent_mcp_enabled`), and automatic secret redaction.
 
 - **Zero-Overhead Blink Native Dark Engine:**
   - Chrome's native `WebContentsForceDark` flag renders dark pages directly inside Blink/Skia without heavy JavaScript DOM rewriting — Native Dark Selector gives you instant, zero-reload per-site and global control via `color-scheme` and `<meta name="color-scheme">` at `document_start` across all frames.
@@ -121,7 +121,7 @@ python3 mcp/native_dark_mcp.py --print-config [http|stdio|claude|cursor|antigrav
 - **Fix a broken web app immediately without reload (Write):** *"Keep `figma.com` and `docs.google.com` in clean `light` mode, and `force` dark mode on `news.ycombinator.com`."* → calls `nds_set_site_mode` (or `nds_bulk_rules` for batch updates), applying live over Native Messaging or reconciling automatically when Chrome reopens.
 - **Apply a 1-call preset or pause globally (Write):** *"Switch to Dark Everywhere with safe canvas/office exemptions, or pause dark mode across all tabs while I check color accuracy."* → calls `nds_preset(preset="dark_everywhere_safe")` or `nds_set_paused(paused=true)`.
 - **Audit, back up & migrate rules across profiles (Read + Write):** *"Export all my site rules as a portable JSON snapshot, find redundant subdomain overrides, and clean them up."* → calls `nds_list_rules`, `nds_export_rules`, and `nds_remove_site_rule`.
-- **Loopback-hardened browser bridge (Guardrail):** Every mutation stays on `127.0.0.1:18435` (or constant-time Bearer auth), rejects browser `Origin:` headers (`403`), honors `agent_mcp_enabled: false` (`503`), and redacts tokens in `nds://config`.
+- **Loopback-hardened browser bridge (Guardrail):** Every mutation stays on `127.0.0.1:18435` behind the installer-generated Bearer token, rejects browser `Origin:` headers (`403`), honors `agent_mcp_enabled: false` (`503`), and redacts tokens in `nds://config`.
 
 ### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
 
@@ -232,7 +232,11 @@ Install the user-level Chrome Native Messaging Host (requires Python 3.9+, zero 
 ./scripts/install-native-host.sh
 ```
 
-Reload the extension (or click the **MCP** chip in the extension popup) — it turns green (**MCP Live**) and `http://127.0.0.1:18435/mcp` is immediately active. *(The extension works 100% standalone even if you never install the native host.)*
+The installer also generates a random 256-bit Bearer token in `~/.config/native-dark-selector/config.json` (owner-only; an existing token is kept) and prints the MCP URL plus a client config with the `Authorization: Bearer <token>` header filled in. Every HTTP client, including ones on `127.0.0.1`, must send that header; stdio clients read the token from `config.json` themselves. Print the snippet again any time with `python3 mcp/native_dark_mcp.py --print-config http` (or `vscode`, `cursor`, ...).
+
+Reload the extension (or click the **MCP** chip in the extension popup) — it turns green (**MCP Live**) once the host has answered and its HTTP bridge is listening. *(The extension works 100% standalone even if you never install the native host.)*
+
+**Upgrading from 1.1.0 or earlier:** re-run the installer (or `python3 mcp/native_dark_mcp.py --init-token`) to create the token, then add the printed header to each HTTP MCP / REST client. Until a token exists, loopback clients are still accepted without one.
 
 ### 4. Package a Release Archive (Optional)
 
@@ -257,8 +261,8 @@ The Chrome extension works with zero configuration. When using the optional MCP 
 | Key | Env Override | Default | Description |
 |---|---|---|---|
 | `agent_mcp_enabled` | `NDS_MCP_ENABLED` | `true` | Master kill switch for `/mcp` and `/api/v1/*` (`false` returns `503`) |
-| `agent_remote_token` | `NDS_MCP_TOKEN` | `""` | Optional Bearer token for constant-time auth (leave blank for loopback-only) |
-| `require_token_on_loopback` | *(auto `true` if `NDS_MCP_TOKEN` set)* | `false` | Require Bearer auth even for `127.0.0.1` clients |
+| `agent_remote_token` | `NDS_MCP_TOKEN` | `""` (the installer generates one) | Bearer token checked in constant time. `--init-token` creates a random 256-bit token if none is set |
+| `require_token_on_loopback` | *(`true` if `NDS_MCP_TOKEN` set)* | `"auto"` | Require the token from `127.0.0.1` clients too. `"auto"` (or `null`) means on whenever a token is set; `false` opts loopback clients out. `true` with an empty token refuses every request (`500 auth_misconfigured`) |
 | `http_host` | `NDS_MCP_HOST` | `"127.0.0.1"` | HTTP bridge bind host. A non-loopback value is refused unless `allow_remote` is on and a token is set |
 | `allow_remote` | `NDS_MCP_ALLOW_REMOTE` (or `--allow-remote`) | `false` | Explicit opt-in for binding a non-loopback `http_host`. Transport is plain HTTP: use a TLS-terminating proxy or tunnel |
 | `http_port` | `NDS_MCP_PORT` | `18435` | HTTP bridge bind port |
@@ -283,7 +287,7 @@ The Chrome extension works with zero configuration. When using the optional MCP 
 - **Zero Cloud & Zero Telemetry:** Everything runs locally inside Chrome and on `127.0.0.1`; cross-device sync uses only Chrome's built-in `chrome.storage.sync`.
 - **DNS-Rebinding Defense:** Every HTTP endpoint on `:18435` rejects requests whose `Host` header is not `127.0.0.1`, `localhost` or `[::1]` with the bridge port (`421 host_not_allowed`), unless the value is listed in `http_allowed_hosts` and a valid Bearer token is sent.
 - **Browser CSRF Defense:** Every HTTP endpoint rejects any request carrying a browser `Origin:` header (`403 browser_origin_forbidden`) or a page-initiated `Sec-Fetch-Site` header, requires `Content-Type: application/json` on request bodies (`415`), closes the connection after every error reply, and returns `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-- **Constant-Time Auth & Secret Redaction:** Remote requests are denied unless `agent_remote_token` is configured and verified via `hmac.compare_digest`. "Remote" means a non-loopback peer, a non-loopback `Host`, or any request carrying `Forwarded` / `X-Forwarded-*` / `X-Real-IP` headers, because a local reverse proxy or tunnel (`tailscale serve`, `ngrok`, `cloudflared`, `ssh -R`) connects from `127.0.0.1` on behalf of remote users. The server refuses to bind a non-loopback address unless `allow_remote` is enabled and a token is set, and it speaks plain HTTP only, so remote use requires TLS in front of it. `nds://config` and `GET /api/v1/config` automatically mask secret tokens as `***REDACTED***`.
+- **Constant-Time Auth & Secret Redaction:** The installer generates `agent_remote_token`, and once it is set every request, loopback included, needs `Authorization: Bearer <token>`, verified via `hmac.compare_digest` (other local accounts on a shared machine can reach `127.0.0.1` too). `"require_token_on_loopback": true` without a token fails closed. Remote requests are always denied unless the token is configured and matches. "Remote" means a non-loopback peer, a non-loopback `Host`, or any request carrying `Forwarded` / `X-Forwarded-*` / `X-Real-IP` headers, because a local reverse proxy or tunnel (`tailscale serve`, `ngrok`, `cloudflared`, `ssh -R`) connects from `127.0.0.1` on behalf of remote users. The server refuses to bind a non-loopback address unless `allow_remote` is enabled and a token is set, and it speaks plain HTTP only, so remote use requires TLS in front of it. `nds://config` and `GET /api/v1/config` automatically mask secret tokens as `***REDACTED***`.
 - **Origin-Locked Native Messaging:** Only the configured extension origin (`chrome-extension://gahpeifhefgehkjjbnjhflncnoonkhkl/`) may launch `com.native_dark_selector.host`.
 
 See [SECURITY.md](SECURITY.md) for the complete threat model and disclosure process.

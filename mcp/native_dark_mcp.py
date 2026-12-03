@@ -33,6 +33,7 @@ import logging.handlers
 import os
 import queue
 import re
+import secrets
 import socket
 import sys
 import tempfile
@@ -113,6 +114,15 @@ def _cfg_bool(value: Any) -> Tuple[bool, Any, str]:
     return False, None, f"expected true or false, got {type(value).__name__}"
 
 
+def _cfg_bool_or_auto(value: Any) -> Tuple[bool, Any, str]:
+    # None / "auto": decided by whether a token is configured (see token_required_on_loopback).
+    if value is None or (isinstance(value, str) and value.strip().lower() == "auto"):
+        return True, None, ""
+    if isinstance(value, bool):
+        return True, value, ""
+    return False, None, f'expected true, false or "auto", got {type(value).__name__}'
+
+
 def _cfg_token(value: Any) -> Tuple[bool, Any, str]:
     if value is None:
         return True, "", ""
@@ -167,7 +177,7 @@ def _cfg_extension_id(value: Any) -> Tuple[bool, Any, str]:
 _SERVER_CONFIG_PARSERS: Dict[str, Callable[[Any], Tuple[bool, Any, str]]] = {
     "agent_mcp_enabled": _cfg_bool,
     "agent_remote_token": _cfg_token,
-    "require_token_on_loopback": _cfg_bool,
+    "require_token_on_loopback": _cfg_bool_or_auto,
     "http_host": _cfg_host,
     "http_port": _cfg_port,
     "http_allowed_hosts": _cfg_host_list,
@@ -188,7 +198,8 @@ class ServerConfig:
 
     agent_mcp_enabled: bool = True
     agent_remote_token: str = ""
-    require_token_on_loopback: bool = False
+    # None = auto: loopback clients need the token whenever one is configured.
+    require_token_on_loopback: Optional[bool] = None
     http_host: str = DEFAULT_HOST
     http_port: int = DEFAULT_PORT
     http_allowed_hosts: List[str] = field(default_factory=list)
@@ -222,6 +233,11 @@ class ServerConfig:
             cfg.agent_mcp_enabled = False
         return cfg
 
+    def check_auth(self) -> None:
+        """Fail closed when loopback auth is demanded but there is no token to check against."""
+        if self.require_token_on_loopback is True and not self.agent_remote_token:
+            self.fail(AUTH_MISCONFIGURED_MESSAGE)
+
     def fail(self, message: str) -> None:
         self.errors.append(message)
         self.agent_mcp_enabled = False
@@ -231,6 +247,19 @@ class ServerConfig:
 
 
 DEFAULT_SERVER_CONFIG: Dict[str, Any] = ServerConfig().to_dict()
+
+AUTH_MISCONFIGURED_MESSAGE = (
+    "require_token_on_loopback is true but agent_remote_token is empty: every request is refused "
+    "until a token is set (re-run the installer or `native_dark_mcp.py --init-token`)"
+)
+
+
+def token_required_on_loopback(cfg: Dict[str, Any]) -> bool:
+    """Effective require_token_on_loopback: an explicit true/false wins, otherwise on when a token is set."""
+    setting = cfg.get("require_token_on_loopback")
+    if setting is None:
+        return bool(str(cfg.get("agent_remote_token") or "").strip())
+    return bool(setting)
 
 
 def utc_now_iso() -> str:
@@ -509,11 +538,17 @@ def redact_secrets(obj: Any) -> Any:
     return obj
 
 
-def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+def atomic_write_json(path: Path, data: Dict[str, Any], *, mode: Optional[int] = None) -> None:
+    """Write JSON via a temp file and rename. `mode` (e.g. 0o600) is applied from creation on POSIX."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     text = json.dumps(data, indent=2, sort_keys=True) + "\n"
-    tmp_path.write_text(text, encoding="utf-8")
+    if mode is None:
+        tmp_path.write_text(text, encoding="utf-8")
+    else:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
     os.replace(tmp_path, path)
 
 
@@ -927,6 +962,7 @@ class NdsEngine:
             if env_token:
                 sc.agent_remote_token = env_token
                 sc.require_token_on_loopback = True
+            sc.check_auth()
 
             env_host = os.environ.get("NDS_MCP_HOST", "").strip()
             if env_host:
@@ -971,8 +1007,36 @@ class NdsEngine:
         with self._lock:
             merged = copy.deepcopy(DEFAULT_SERVER_CONFIG)
             merged.update(cfg)
-            atomic_write_json(self.config_path, merged)
+            atomic_write_json(self.config_path, merged, mode=0o600)  # holds the Bearer token
             return merged
+
+    def ensure_agent_token(self) -> Tuple[str, bool]:
+        """Make sure config.json holds a Bearer token; returns (token, created).
+
+        Generates a random 256-bit token when none is set and leaves every other key as the
+        user wrote it. With require_token_on_loopback unset ("auto"), loopback clients then
+        need the token too. Raises ValueError instead of overwriting an unreadable file.
+        """
+        with self._lock:
+            raw: Dict[str, Any] = {}
+            if self.config_path.exists():
+                try:
+                    loaded = json.loads(self.config_path.read_text(encoding="utf-8-sig"))
+                except (ValueError, RecursionError) as exc:
+                    raise ValueError(f"config.json is not valid JSON ({exc}); fix or delete it first") from None
+                if not isinstance(loaded, dict):
+                    raise ValueError("config.json must hold a JSON object; fix or delete it first")
+                raw = loaded
+            current = raw.get("agent_remote_token")
+            if isinstance(current, str) and current.strip():
+                token, created = current.strip(), False
+            else:
+                token, created = secrets.token_urlsafe(32), True  # 32 bytes = 256 bits
+                raw["agent_remote_token"] = token
+                atomic_write_json(self.config_path, raw, mode=0o600)
+            if os.name != "nt":
+                os.chmod(self.config_path, 0o600)  # also tightens files from older releases
+            return token, created
 
     def is_agent_mcp_enabled(self) -> bool:
         return bool(self.load_server_config().get("agent_mcp_enabled", True))
@@ -1181,7 +1245,9 @@ class NdsEngine:
             "agent_safety": {
                 "agent_mcp_enabled": bool(srv_cfg.get("agent_mcp_enabled", True)),
                 "auth_configured": token_set,
-                "require_token_on_loopback": bool(srv_cfg.get("require_token_on_loopback", False)),
+                # Effective value; the raw setting may be "auto" (null), true or false.
+                "require_token_on_loopback": token_required_on_loopback(srv_cfg),
+                "auth_misconfigured": srv_cfg.get("require_token_on_loopback") is True and not token_set,
                 "loopback_only": is_loopback_bind_host(srv_cfg.get("http_host", DEFAULT_HOST)),
                 "config_ok": not checked.errors,
                 "config_errors": list(checked.errors),
@@ -1890,6 +1956,7 @@ class NdsEngine:
                 "validates_host_header": True,
                 "cache_control": "no-store",
                 "bearer_auth_configured": bool(str(srv_cfg.get("agent_remote_token") or "").strip()),
+                "bearer_auth_required_on_loopback": token_required_on_loopback(srv_cfg),
             },
         }
 
@@ -2275,7 +2342,15 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
         remote_ip = self.client_address[0] if self.client_address else ""
         is_loopback = remote_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
         expected_token = str(cfg.get("agent_remote_token") or "").strip()
-        require_loopback = bool(cfg.get("require_token_on_loopback", False))
+        require_loopback = token_required_on_loopback(cfg)
+        if require_loopback and not expected_token:
+            # Fail closed: auth was demanded but there is nothing to check against. (Logged
+            # once by load_server_config_checked and reported in nds_status.)
+            self._send_json(
+                500,
+                {"ok": False, "error": "auth_misconfigured", "message": AUTH_MISCONFIGURED_MESSAGE},
+            )
+            return False
         # A loopback peer is only trusted without a token when it also addressed the
         # bridge by a loopback name and nothing shows the request was relayed: a local
         # reverse proxy or tunnel connects from 127.0.0.1 on behalf of remote callers.
@@ -2293,7 +2368,7 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return False
 
-        if needs_token or (require_loopback and expected_token):
+        if needs_token or require_loopback:
             auth_hdr = (self.headers.get("Authorization") or "").strip()
             provided = ""
             if auth_hdr.lower().startswith("bearer "):
@@ -2610,7 +2685,8 @@ def proxy_to_live_http(raw_line: str, base_url: Optional[str] = None, token: Opt
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
-        if e.code in (400, 401, 403, 503):
+        # Pass refusals through (500 = auth_misconfigured) instead of falling back offline.
+        if e.code in (400, 401, 403, 500, 503):
             return e.code, body
         return None
     except Exception:
@@ -2659,13 +2735,19 @@ def serve_stdio(engine: NdsEngine, *, disable_proxy: bool = False) -> int:
 # ---------------------------------------------------------------------------
 
 
-def format_client_config(client: str, port: int = DEFAULT_PORT) -> Dict[str, Any]:
+def format_client_config(client: str, port: int = DEFAULT_PORT, token: str = "", host: str = DEFAULT_HOST) -> Dict[str, Any]:
+    """MCP client snippet. HTTP clients get the Authorization header when a token is set;
+    stdio clients need none, because the stdio server reads the token from config.json."""
     script_path = str(Path(__file__).resolve())
     c = client.lower().strip()
-    http_url = f"http://{DEFAULT_HOST}:{port}/mcp"
+    http_url = f"{http_base_url(host, port)}/mcp"
+    headers = {"Authorization": f"Bearer {token}"} if token else None
 
     if c == "vscode":
-        return {"servers": {SERVER_NAME: {"type": "http", "url": http_url}}}
+        entry: Dict[str, Any] = {"type": "http", "url": http_url}
+        if headers:
+            entry["headers"] = headers
+        return {"servers": {SERVER_NAME: entry}}
     if c in ("stdio", "claude"):
         return {
             "mcpServers": {
@@ -2676,7 +2758,10 @@ def format_client_config(client: str, port: int = DEFAULT_PORT) -> Dict[str, Any
             }
         }
     # http, cursor, antigravity, codex
-    return {"mcpServers": {SERVER_NAME: {"url": http_url}}}
+    http_entry: Dict[str, Any] = {"url": http_url}
+    if headers:
+        http_entry["headers"] = headers
+    return {"mcpServers": {SERVER_NAME: http_entry}}
 
 
 # ---------------------------------------------------------------------------
@@ -3393,6 +3478,67 @@ def run_self_test() -> int:
                         v6_server.server_close()
                 engine.set_bound_url("127.0.0.1", port)
 
+                # 9d. Loopback auth: on by default once a token exists, fail closed without one
+                tok_hdr = {"Authorization": "Bearer super-secret-test-token"}
+                engine.save_server_config({"agent_remote_token": "super-secret-test-token"})  # require_token_on_loopback: auto
+                st, _, _ = _http_call(base, "GET", "/api/v1/status")
+                st_ok, _, body = _http_call(base, "GET", "/api/v1/status", headers=tok_hdr)
+                check(
+                    "Token set + require_token_on_loopback auto -> loopback needs the token",
+                    st == 401 and st_ok == 200 and json.loads(body)["agent_safety"]["require_token_on_loopback"] is True,
+                )
+                engine.save_server_config({"agent_remote_token": "super-secret-test-token", "require_token_on_loopback": "auto"})
+                check('"auto" string accepted for require_token_on_loopback', engine.load_server_config_checked().errors == [])
+                saved_log_level = LOG.level
+                LOG.setLevel(logging.CRITICAL)
+                try:
+                    engine.save_server_config({"agent_remote_token": "", "require_token_on_loopback": True})
+                    statuses = [_http_call(base, "GET", p)[0] for p in ("/api/v1/status", "/.well-known/agent.json", "/mcp")]
+                    st, _, body = _http_call(base, "GET", "/api/v1/status", headers=tok_hdr)
+                    safety = engine.build_status_payload()["agent_safety"]
+                    check(
+                        "require_token_on_loopback=true without a token refuses every request (500)",
+                        statuses == [500, 500, 500]
+                        and st == 500
+                        and json.loads(body).get("error") == "auth_misconfigured"
+                        and safety["auth_misconfigured"] is True
+                        and safety["agent_mcp_enabled"] is False
+                        and safety["config_ok"] is False,
+                        detail=repr(statuses),
+                    )
+                finally:
+                    LOG.setLevel(saved_log_level)
+
+                engine.config_path.write_text(json.dumps({"http_port": 18999, "allow_remote": False}), encoding="utf-8")
+                tok1, created1 = engine.ensure_agent_token()
+                tok2, created2 = engine.ensure_agent_token()
+                kept = json.loads(engine.config_path.read_text(encoding="utf-8"))
+                check(
+                    "ensure_agent_token generates a 256-bit token once and keeps other keys",
+                    created1 and not created2 and tok1 == tok2 and len(tok1) >= 43
+                    and kept.get("http_port") == 18999 and kept.get("agent_remote_token") == tok1
+                    and token_required_on_loopback(engine.load_server_config()),
+                )
+                if os.name != "nt":
+                    check("config.json holding the token is owner-only (0600)", (engine.config_path.stat().st_mode & 0o777) == 0o600)
+                engine.config_path.write_text("{broken", encoding="utf-8")
+                try:
+                    engine.ensure_agent_token()
+                    refused = False
+                except ValueError:
+                    refused = True
+                check("ensure_agent_token refuses to overwrite an unreadable config.json", refused and engine.config_path.read_text(encoding="utf-8") == "{broken")
+                cc = format_client_config("http", port=18999, token="placeholder-token")
+                vc = format_client_config("vscode", port=18999, token="placeholder-token")
+                check(
+                    "Client config carries the Authorization header when a token is set",
+                    cc["mcpServers"][SERVER_NAME]["headers"] == {"Authorization": "Bearer placeholder-token"}
+                    and vc["servers"][SERVER_NAME]["headers"]["Authorization"] == "Bearer placeholder-token"
+                    and "headers" not in format_client_config("http", port=18999)["mcpServers"][SERVER_NAME]
+                    and "headers" not in format_client_config("stdio", token="placeholder-token")["mcpServers"][SERVER_NAME],
+                )
+                engine.save_server_config({"agent_remote_token": "", "require_token_on_loopback": None})
+
                 # 10. Stdio standalone fallback direct dispatch
                 engine.save_server_config({"agent_mcp_enabled": True})
                 rpc_resp = engine.handle_rpc({"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "nds_status", "arguments": {}}})
@@ -3465,6 +3611,11 @@ def main() -> None:
         help="Print ready-to-paste MCP client JSON config snippet and exit",
     )
     parser.add_argument("--self-test", action="store_true", help="Run isolated end-to-end MCP/REST/SSE/security self-test")
+    parser.add_argument(
+        "--init-token",
+        action="store_true",
+        help="Generate agent_remote_token in config.json if none is set (owner-only file) and print the client config",
+    )
     args = parser.parse_args()
 
     if args.self_test:
@@ -3477,9 +3628,29 @@ def main() -> None:
 
     sdir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
 
+    if args.init_token:
+        engine = NdsEngine(state_dir=sdir)
+        try:
+            token, created = engine.ensure_agent_token()
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"[native-dark-selector] Error: could not set up the Bearer token: {exc}\n")
+            sys.exit(1)
+        cfg = engine.load_server_config()
+        where = display_path(engine.config_path)
+        print(f"Bearer token {'generated in' if created else 'already set in'} {where}")
+        if not token_required_on_loopback(cfg):
+            print('Note: "require_token_on_loopback": false in config.json lets loopback clients skip the token.')
+        print("HTTP MCP / REST clients must send:  Authorization: Bearer <agent_remote_token from config.json>")
+        print("Client config with the token filled in (keep it private):")
+        print(json.dumps(format_client_config("http", port=cfg["http_port"], token=token, host=cfg["http_host"]), indent=2))
+        print("Stdio clients (--print-config stdio) read the token from config.json and need no header.")
+        return
+
     if args.print_config:
-        port = args.port if args.port is not None else NdsEngine(state_dir=sdir).load_server_config()["http_port"]
-        print(json.dumps(format_client_config(args.print_config, port=port), indent=2))
+        cfg = NdsEngine(state_dir=sdir).load_server_config()
+        port = args.port if args.port is not None else cfg["http_port"]
+        token = os.environ.get("NDS_MCP_TOKEN", "").strip() or str(cfg.get("agent_remote_token") or "")
+        print(json.dumps(format_client_config(args.print_config, port=port, token=token, host=cfg["http_host"]), indent=2))
         return
 
     if args.http:

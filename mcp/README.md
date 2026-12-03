@@ -29,6 +29,8 @@ Enables instant live bidirectional sync with open Chrome tabs and starts `http:/
 ./scripts/install-native-host.sh
 ```
 
+The installer also generates a random Bearer token in `~/.config/native-dark-selector/config.json` (kept if one exists) and prints the client config below with the header filled in. Every HTTP client, loopback included, must send it. Run `python3 mcp/native_dark_mcp.py --init-token` to create it by hand.
+
 *(You can also run the HTTP server standalone without installing the native host: `python3 mcp/native_dark_mcp.py --http --port 18435`.)*
 
 ### Option A — Streamable HTTP MCP (Recommended)
@@ -39,7 +41,8 @@ Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SD
 {
   "mcpServers": {
     "native-dark-selector": {
-      "url": "http://127.0.0.1:18435/mcp"
+      "url": "http://127.0.0.1:18435/mcp",
+      "headers": { "Authorization": "Bearer <agent_remote_token from config.json>" }
     }
   }
 }
@@ -52,11 +55,14 @@ Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SD
   "servers": {
     "native-dark-selector": {
       "type": "http",
-      "url": "http://127.0.0.1:18435/mcp"
+      "url": "http://127.0.0.1:18435/mcp",
+      "headers": { "Authorization": "Bearer <agent_remote_token from config.json>" }
     }
   }
 }
 ```
+
+`--print-config` fills in the real port and token; keep the output private.
 
 ### Option B — Stdio MCP (Claude Desktop / Offline Fallback)
 
@@ -146,16 +152,19 @@ Supports MCP JSON-RPC 2.0 protocol versions `2024-11-05` through `2026-01-26`, t
 | `POST` | `/api/v1/tool/<name>` | Direct JSON call to any MCP tool |
 
 ```bash
+# The token from ~/.config/native-dark-selector/config.json (agent_remote_token)
+AUTH="Authorization: Bearer <token>"
+
 # Check live status
-curl -s http://127.0.0.1:18435/api/v1/status
+curl -s -H "$AUTH" http://127.0.0.1:18435/api/v1/status
 
 # Exempt a site where Chrome Auto Dark Mode inverts canvas colors
 curl -s -X POST http://127.0.0.1:18435/api/v1/site \
-  -H "Content-Type: application/json" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"site":"figma.com","rule":"light"}'
 
 # Stream real-time updates (SSE)
-curl -N http://127.0.0.1:18435/api/v1/events
+curl -N -H "$AUTH" http://127.0.0.1:18435/api/v1/events
 ```
 
 ---
@@ -166,7 +175,7 @@ curl -N http://127.0.0.1:18435/api/v1/events
 - **DNS-Rebinding Block:** Rejects any request whose `Host` header is not `127.0.0.1`, `localhost` or `[::1]` with the bridge port (`421 host_not_allowed`). Clients must connect to one of those names; add other exact `Host` values to `http_allowed_hosts` in `config.json` (they always require the Bearer token).
 - **Browser CSRF Block:** Rejects any request containing a browser `Origin:` header with `403 browser_origin_forbidden` (and page-initiated `Sec-Fetch-Site` requests with `403 browser_request_forbidden`), and sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **JSON Bodies Only, Errors Close the Connection:** `POST`/`DELETE` bodies must carry `Content-Type: application/json` (`415 unsupported_media_type` otherwise). Every `4xx`/`5xx` reply is sent with `Connection: close`.
-- **Constant-Time Bearer Auth:** Set `agent_remote_token` in `~/.config/native-dark-selector/config.json` (or `NDS_MCP_TOKEN` env var) to require constant-time `Authorization: Bearer <token>` authentication.
+- **Constant-Time Bearer Auth, On by Default:** The installer (or `--init-token`) writes a random 256-bit `agent_remote_token` to an owner-only `config.json`. While a token is set, every request, loopback included, needs `Authorization: Bearer <token>` (`require_token_on_loopback` defaults to `"auto"`; set it to `false` to exempt loopback clients). `"require_token_on_loopback": true` with an empty token fails closed (`500 auth_misconfigured`). `NDS_MCP_TOKEN` overrides the token for the process it is set in.
 - **Remote Access Is Opt-In and Needs TLS:** A non-loopback `http_host` / `--host` is refused unless `--allow-remote` (or `"allow_remote": true`, `NDS_MCP_ALLOW_REMOTE=1`) is given and a token is set. The server speaks plain HTTP only, so reach it remotely through a TLS-terminating proxy or tunnel, add that proxy's public `Host` value to `http_allowed_hosts`, and set `"require_token_on_loopback": true`. Requests that arrive with `Forwarded` / `X-Forwarded-*` / `X-Real-IP` headers or a non-loopback `Host` always need the token, even though the proxy connects from `127.0.0.1`.
 - **Master Kill Switch:** Set `"agent_mcp_enabled": false` in `config.json` (or `NDS_MCP_ENABLED=false`) to disable `/mcp` and `/api/v1/*` (`503 agent_mcp_disabled`).
 - **Automatic Secret Redaction:** `nds://config` and `GET /api/v1/config` always redact `agent_remote_token`.

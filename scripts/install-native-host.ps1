@@ -20,6 +20,7 @@ $ErrorActionPreference = 'Stop'
 $HostName = 'com.native_dark_selector.host'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $NativeHostPy = Join-Path $RepoRoot 'mcp\native_host.py'
+$McpServerPy = Join-Path $RepoRoot 'mcp\native_dark_mcp.py'
 $ConfigDir = Join-Path $env:USERPROFILE '.config\native-dark-selector'
 $LauncherCmd = Join-Path $ConfigDir 'native_host.cmd'
 $ManifestPath = Join-Path $ConfigDir "$HostName.json"
@@ -102,6 +103,28 @@ Write-Host "Native Dark Selector Native Messaging Host installed!"
 Write-Host "  Manifest : $ManifestPath"
 Write-Host "  Launcher : $LauncherCmd"
 Write-Host "  Origin   : chrome-extension://$ExtensionId/"
-Write-Host "  MCP URL  : http://127.0.0.1:18435/mcp (live whenever Chrome is running)"
+Write-Host ""
+
+# Generate the Bearer token (kept if config.json already has one). With it set, every
+# loopback client must authenticate. The script prints the MCP URL and client config.
+$pyArgs = @()
+if ([System.IO.Path]::GetFileNameWithoutExtension($PythonPath).ToLower() -eq 'py') { $pyArgs += '-3' }
+& $PythonPath @pyArgs $McpServerPy --init-token
+if ($LASTEXITCODE -ne 0) {
+  Write-Warning "Could not create the Bearer token. Fix config.json, then run: python `"$McpServerPy`" --init-token"
+} else {
+  # config.json holds the token: restrict it to the current user (no inherited ACEs).
+  $ConfigJson = Join-Path $ConfigDir 'config.json'
+  try {
+    $acl = Get-Acl -LiteralPath $ConfigJson
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRule($rule) }
+    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'FullControl', 'Allow')))
+    Set-Acl -LiteralPath $ConfigJson -AclObject $acl
+  } catch {
+    Write-Warning "Could not restrict permissions on ${ConfigJson}: $_"
+  }
+}
 Write-Host ""
 Write-Host "Next step: Reload the Native Dark Selector extension (or click 'MCP' in the popup) to connect."

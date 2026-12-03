@@ -41,6 +41,7 @@ done
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 NATIVE_HOST_PY="$REPO_ROOT/mcp/native_host.py"
+MCP_SERVER_PY="$REPO_ROOT/mcp/native_dark_mcp.py"
 CONFIG_DIR="${HOME}/.config/native-dark-selector"
 LAUNCHER_SH="${CONFIG_DIR}/native_host.sh"
 
@@ -136,6 +137,13 @@ echo ""
 echo "Native Dark Selector Native Messaging Host installed (${INSTALLED} browser target(s))!"
 echo "  Launcher : ${LAUNCHER_SH}"
 echo "  Origin   : chrome-extension://${EXTENSION_ID}/"
-echo "  MCP URL  : http://127.0.0.1:18435/mcp (live whenever Chrome is running)"
+echo ""
+
+# Generate the Bearer token (kept if config.json already has one) in an owner-only (0600)
+# config.json. With it set, every loopback client must authenticate. The script prints
+# the MCP URL and client config.
+if ! "$PYTHON_BIN" "$MCP_SERVER_PY" --init-token; then
+  echo "Warning: could not create the Bearer token. Fix config.json, then run: \"$PYTHON_BIN\" \"$MCP_SERVER_PY\" --init-token" >&2
+fi
 echo ""
 echo "Next step: Reload the Native Dark Selector extension (or click 'MCP' in the popup) to connect."
