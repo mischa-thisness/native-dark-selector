@@ -4916,6 +4916,16 @@ def run_self_test() -> int:
                                         if not chunk:
                                             break
                                         data += chunk
+                                    # Read the body too: closing with unread bytes sends a RST,
+                                    # which can reach the client before the reply (flaky on Windows).
+                                    head, _, rest = data.partition(b"\r\n\r\n")
+                                    m_len = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+                                    need = int(m_len.group(1)) if m_len else 0
+                                    while len(rest) < need:
+                                        chunk = conn.recv(4096)
+                                        if not chunk:
+                                            break
+                                        rest += chunk
                                     reply = b'{"jsonrpc":"2.0","id":1,"result":{}}'
                                     conn.sendall(
                                         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
