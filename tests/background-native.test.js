@@ -184,3 +184,30 @@ test("install or update still pushes the resolved action to every open tab", asy
   const byTab = Object.fromEntries(bg.tabMessages.map((m) => [m.tabId, m.msg.action]));
   assert.deepStrictEqual(byTab, { 1: "native-dark", 2: "opt-out", 3: "native-dark" });
 });
+
+test("badges are skipped when unchanged, re-applied on a new page load, and use 16/32 px icons", async () => {
+  const bg = loadBackground({ tabs: THREE_TABS });
+  bg.stored.sync[STORAGE_KEY] = { enabled: true, mode: "blocklist", rules: {} };
+  const activate = () => Promise.all(bg.events.tabsActivated.listeners.map((fn) => fn({ tabId: 2 })));
+  const update = (changeInfo) =>
+    Promise.all(bg.events.tabsUpdated.listeners.map((fn) => fn(2, changeInfo, THREE_TABS[1])));
+
+  await activate();
+  const first = bg.actionCalls.filter((c) => c.details.tabId === 2);
+  assert.strictEqual(first.length, 5);
+  const icon = first.find((c) => c.method === "setIcon").details;
+  assert.deepStrictEqual(Object.keys(icon.path || icon.imageData).sort(), ["16", "32"]);
+
+  bg.actionCalls.length = 0;
+  await activate();
+  await update({ url: "https://other.example/next" }); // same host: same badge
+  assert.deepStrictEqual(bg.actionCalls, [], "an unchanged badge was set again");
+
+  await update({ status: "loading" }); // a new document resets per-tab action state
+  assert.strictEqual(bg.actionCalls.length, 5);
+
+  bg.actionCalls.length = 0;
+  for (const fn of bg.events.tabsRemoved.listeners) fn(2);
+  await activate();
+  assert.strictEqual(bg.actionCalls.length, 5, "a closed tab's badge key was kept");
+});

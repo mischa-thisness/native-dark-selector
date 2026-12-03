@@ -65,7 +65,18 @@ async function loadConfig() {
 async function saveConfig(cfg) {
   const clean = NDS.sanitizeConfig(cfg);
   await chrome.storage.sync.set({ [NDS.STORAGE_KEY]: clean });
+  cachedConfig = clean;
   return clean;
+}
+
+/* Sanitized config for tab events (badges, active-tab pushes), kept current by saveConfig and
+ * storage.onChanged so a tab switch or navigation does not read chrome.storage.sync each time.
+ * Config writes still read storage itself (loadConfig). */
+let cachedConfig = null;
+
+async function getCachedConfig() {
+  if (!cachedConfig) cachedConfig = await loadConfig();
+  return cachedConfig;
 }
 
 /* Native commands, keyboard shortcuts and popup edits all change the config through this queue,
@@ -191,28 +202,88 @@ async function reloadMatchingTabs(hosts) {
   return count;
 }
 
-async function updateTabBadge(tab, cfg) {
+/* The toolbar draws the action icon at 16 DIP, so only the 16 and 32 px bitmaps are used. */
+const ICON_PATHS = {
+  on: { 16: "icons/icon-16.png", 32: "icons/icon-32.png" },
+  off: { 16: "icons/icon-off-16.png", 32: "icons/icon-off-32.png" }
+};
+// "on" / "off" -> Promise of { size: ImageData }, or null where decoding is unavailable.
+const iconImageCache = new Map();
+
+/* setIcon({ path }) fetches and decodes the PNGs on every call. Decode each set once per
+ * service-worker lifetime and pass ImageData instead; fall back to paths if that fails. */
+function loadIconImageData(kind) {
+  if (!iconImageCache.has(kind)) {
+    const decoded = (async () => {
+      if (
+        typeof fetch !== "function" ||
+        typeof createImageBitmap !== "function" ||
+        typeof OffscreenCanvas !== "function"
+      ) {
+        return null;
+      }
+      const out = {};
+      for (const [sizeKey, iconPath] of Object.entries(ICON_PATHS[kind])) {
+        const size = Number(sizeKey);
+        const blob = await (await fetch(chrome.runtime.getURL(iconPath))).blob();
+        const bitmap = await createImageBitmap(blob);
+        const ctx = new OffscreenCanvas(size, size).getContext("2d");
+        ctx.drawImage(bitmap, 0, 0, size, size);
+        if (typeof bitmap.close === "function") bitmap.close();
+        out[sizeKey] = ctx.getImageData(0, 0, size, size);
+      }
+      return out;
+    })().catch((err) => {
+      NDS.logDebug("icon decode", err);
+      return null;
+    });
+    iconImageCache.set(kind, decoded);
+  }
+  return iconImageCache.get(kind);
+}
+
+async function iconDetails(tabId, kind) {
+  const imageData = await loadIconImageData(kind);
+  return imageData ? { tabId, imageData } : { tabId, path: ICON_PATHS[kind] };
+}
+
+// tabId -> key of the badge state last applied to that tab; unchanged states are skipped.
+const tabBadgeKeys = new Map();
+
+/* force: re-apply even if the key is unchanged (a new page load resets per-tab action state). */
+async function updateTabBadge(tab, cfg, force) {
   if (!tab || typeof tab.id !== "number") return;
   const tabId = tab.id;
   const url = tab.url || "";
+  const state = badgeStateFor(url, cfg);
+  const key = JSON.stringify(state);
+  if (!force && tabBadgeKeys.get(tabId) === key) return;
+  tabBadgeKeys.set(tabId, key);
 
-  if (NDS.isProtectedUrl(url)) {
-    try {
-      await chrome.action.setBadgeText({ tabId, text: "" });
-      await chrome.action.setIcon({
-        tabId,
-        path: {
-          16: "icons/icon-off-16.png",
-          32: "icons/icon-off-32.png",
-          48: "icons/icon-off-48.png",
-          128: "icons/icon-off-128.png"
-        }
-      });
-      await chrome.action.setTitle({ tabId, title: "Native Dark Selector — Protected Chrome page" });
-    } catch (err) {
-      NDS.logDebug("updateTabBadge (protected)", err);
+  try {
+    const calls = [
+      iconDetails(tabId, state.icon).then((details) => chrome.action.setIcon(details)),
+      chrome.action.setBadgeText({ tabId, text: state.text }),
+      chrome.action.setTitle({ tabId, title: state.title })
+    ];
+    if (state.bg) {
+      calls.push(
+        chrome.action.setBadgeBackgroundColor({ tabId, color: state.bg }),
+        chrome.action.setBadgeTextColor({ tabId, color: "#ffffff" })
+      );
     }
-    return;
+    await Promise.all(calls);
+  } catch (err) {
+    // Tab may have closed mid-update; forget the key so the next update tries again.
+    if (tabBadgeKeys.get(tabId) === key) tabBadgeKeys.delete(tabId);
+    NDS.logDebug("updateTabBadge", err);
+  }
+}
+
+/* Icon set, badge text and colour, and title for a tab URL under cfg. */
+function badgeStateFor(url, cfg) {
+  if (NDS.isProtectedUrl(url)) {
+    return { icon: "off", text: "", bg: null, title: "Native Dark Selector — Protected Chrome page" };
   }
 
   const host = NDS.normalizeHost(url);
@@ -245,31 +316,7 @@ async function updateTabBadge(tab, cfg) {
     title = `Native Dark Selector — Original Light on ${host}`;
   }
 
-  try {
-    await chrome.action.setIcon({
-      tabId,
-      path: activeIcon
-        ? {
-            16: "icons/icon-16.png",
-            32: "icons/icon-32.png",
-            48: "icons/icon-48.png",
-            128: "icons/icon-128.png"
-          }
-        : {
-            16: "icons/icon-off-16.png",
-            32: "icons/icon-off-32.png",
-            48: "icons/icon-off-48.png",
-            128: "icons/icon-off-128.png"
-          }
-    });
-    await chrome.action.setBadgeText({ tabId, text: badgeText });
-    await chrome.action.setBadgeBackgroundColor({ tabId, color: badgeBg });
-    await chrome.action.setBadgeTextColor({ tabId, color: "#ffffff" });
-    await chrome.action.setTitle({ tabId, title });
-  } catch (err) {
-    // Tab may have closed mid-update
-    NDS.logDebug("updateTabBadge", err);
-  }
+  return { icon: activeIcon ? "on" : "off", text: badgeText, bg: badgeBg, title };
 }
 
 async function applyToTab(tab, cfg) {
@@ -365,7 +412,7 @@ function pushActiveTabUpdate() {
     activeTabPushTimer = null;
     if (!nativePort || bridgeStatus !== "connected") return;
     try {
-      const activeTab = await getActiveTabSnapshot(await loadConfig());
+      const activeTab = await getActiveTabSnapshot(await getCachedConfig());
       if (JSON.stringify(activeTab) === lastActiveTabKey) return;
       postToNative({
         type: "active_tab_update",
@@ -782,6 +829,7 @@ chrome.runtime.onStartup.addListener(async () => {
 chrome.storage.onChanged.addListener(async (changes, areaName) => {
   if (areaName !== "sync" || !changes[NDS.STORAGE_KEY]) return;
   const cfg = NDS.sanitizeConfig(changes[NDS.STORAGE_KEY].newValue);
+  cachedConfig = cfg;
   // Every change is reported, including the ones a native command just wrote: the host ingests
   // an identical config harmlessly, and Chrome fires no event for a write that changed nothing,
   // so there is no echo to suppress. Content scripts apply the change from their own
@@ -791,7 +839,7 @@ chrome.storage.onChanged.addListener(async (changes, areaName) => {
 
 chrome.tabs.onActivated.addListener(async ({ tabId }) => {
   try {
-    const [tab, cfg] = await Promise.all([chrome.tabs.get(tabId), loadConfig()]);
+    const [tab, cfg] = await Promise.all([chrome.tabs.get(tabId), getCachedConfig()]);
     await updateTabBadge(tab, cfg);
     pushActiveTabUpdate();
   } catch (err) {
@@ -801,12 +849,18 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
 
 chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
   if (changeInfo.status === "loading" || changeInfo.url) {
-    const cfg = await loadConfig();
-    await updateTabBadge(tab, cfg);
+    const cfg = await getCachedConfig();
+    // A new page load clears the tab's action state, so it is always re-applied then; an
+    // in-page URL change (pushState) is skipped when the badge would not change.
+    await updateTabBadge(tab, cfg, changeInfo.status === "loading");
     if (tab && tab.active && changeInfo.url) {
       pushActiveTabUpdate();
     }
   }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  tabBadgeKeys.delete(tabId);
 });
 
 chrome.commands.onCommand.addListener((command) => {

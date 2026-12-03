@@ -37,6 +37,7 @@ function loadBackground(options) {
     storageChanged: makeEvent(),
     tabsActivated: makeEvent(),
     tabsUpdated: makeEvent(),
+    tabsRemoved: makeEvent(),
     command: makeEvent(),
     permissionsAdded: makeEvent(),
     permissionsRemoved: makeEvent()
@@ -138,7 +139,8 @@ function loadBackground(options) {
         return { id: 1, url: props.url };
       },
       onActivated: events.tabsActivated,
-      onUpdated: events.tabsUpdated
+      onUpdated: events.tabsUpdated,
+      onRemoved: events.tabsRemoved
     },
     commands: { onCommand: events.command },
     action: Object.fromEntries(
