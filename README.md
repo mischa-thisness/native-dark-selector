@@ -283,7 +283,7 @@ Then click the **MCP** chip in the extension popup and allow **Communicate with 
 
 ## Shortcuts
 
-- `Alt+Shift+N`: Toggle Chrome native dark mode for the current site
+- `Alt+Shift+N`: Toggle Chrome native dark mode for the current site (only that site's rule changes; while paused globally the new rule takes effect when you resume)
 - `Alt+Shift+M`: Pause / resume Chrome native dark mode globally
 
 Customize anytime at `chrome://extensions/shortcuts` (or click **Shortcuts** in the popup footer).

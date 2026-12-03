@@ -206,17 +206,14 @@
   }
 
   /**
-   * Computes the next rule when the user clicks Quick Toggle or presses Alt+Shift+N.
+   * Computes the next rule when the user presses Alt+Shift+N (toggle the current site).
+   * Only the site's rule changes. While paused globally the global switch stays off: the site
+   * is toggled relative to what it would be once resumed, and Alt+Shift+M resumes.
    */
   function computeToggledRule(config, hostname) {
     const cfg = sanitizeConfig(config);
-    const resolved = resolveEffectiveAction(cfg, hostname);
+    const resolved = resolveEffectiveAction({ ...cfg, enabled: true }, hostname);
     const nextRules = { ...cfg.rules };
-
-    if (!cfg.enabled) {
-      // If globally paused, toggling a site enables global & sets site appropriately
-      return { ...cfg, enabled: true };
-    }
 
     if (cfg.mode === "blocklist") {
       // Default is dark. If currently dark -> opt out ("light"). If currently light -> remove rule (back to auto dark).

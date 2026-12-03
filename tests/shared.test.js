@@ -40,7 +40,7 @@ test("extractImportConfig accepts both export shapes and nothing else", () => {
   }
 });
 
-// computeToggledRule is the Quick Toggle button and the Alt+Shift+N shortcut.
+// computeToggledRule is the Alt+Shift+N shortcut.
 // Each row: [name, config, host, expected rules after the toggle].
 const TOGGLE_CASES = [
   // Blocklist (Dark Everywhere): dark sites get a "light" exception, light ones go back to auto.
@@ -105,11 +105,13 @@ for (const [name, mode, rules, host, expected] of TOGGLE_CASES) {
   });
 }
 
-for (const mode of ["blocklist", "allowlist"]) {
-  test(`computeToggledRule while paused (${mode}) resumes and keeps every rule`, () => {
-    const rules = { "example.com": "light", "docs.example.com": "dark" };
-    const next = NDS.computeToggledRule({ enabled: false, mode, rules }, "docs.example.com");
-    assert.deepStrictEqual(next, { enabled: true, mode, rules });
+// While paused, the shortcut toggles the site's rule exactly as it would when active and
+// leaves the global switch off (it does not resume every tab).
+for (const [name, mode, rules, host, expected] of TOGGLE_CASES) {
+  test(`computeToggledRule while paused: ${name}`, () => {
+    const next = NDS.computeToggledRule({ enabled: false, mode, rules: { ...rules } }, host);
+    assert.deepStrictEqual(next, { enabled: false, mode, rules: expected });
+    assert.strictEqual(NDS.resolveEffectiveAction(next, host).action, "smart-opt-out", "still paused");
   });
 }
 
