@@ -56,6 +56,9 @@ from native_dark_mcp import (  # noqa: E402
 MAX_NATIVE_MSG_BYTES = 1024 * 1024
 _DISCARD_CHUNK_BYTES = 64 * 1024
 
+# serve_forever() poll interval for the HTTP bridge thread (socketserver's default is 0.5 s).
+HTTP_POLL_INTERVAL = 5.0
+
 
 def _configure_binary_stdio() -> None:
     if os.name == "nt":
@@ -472,6 +475,26 @@ def run_self_test() -> int:
             h2c_w.close()
         except Exception:
             raise
+
+        # 3. The long serve_forever poll interval does not delay requests.
+        import time
+        import urllib.request
+
+        http_server = NdsHttpServer(("127.0.0.1", 0), engine)
+        threading.Thread(
+            target=http_server.serve_forever, kwargs={"poll_interval": HTTP_POLL_INTERVAL}, daemon=True
+        ).start()
+        try:
+            port = http_server.server_address[1]
+            started = time.monotonic()
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/.well-known/agent.json", timeout=5.0) as resp:
+                status = resp.status
+            elapsed = time.monotonic() - started
+            assert status == 200 and elapsed < 1.0, f"HTTP bridge slow with poll interval {HTTP_POLL_INTERVAL}: {status} in {elapsed:.2f}s"
+        finally:
+            # As in main(): the daemon serving thread and its socket end with the process.
+            http_server.stop_event.set()
+        print(f"[PASS] HTTP bridge answers immediately with a {HTTP_POLL_INTERVAL:g} s poll interval")
     return 0
 
 
@@ -497,7 +520,13 @@ def start_http_bridge(engine: NdsEngine) -> Tuple[Optional[NdsHttpServer], Optio
         LOG.warning("HTTP bridge %s unavailable (%s); running sync only.", http_base_url(host, port), reason)
         engine.set_http_listener(False, reason)
         return None, None
-    threading.Thread(target=http_server.serve_forever, daemon=True).start()
+    # The host lives as long as the browser holds the native port, usually the whole
+    # session. The default 0.5 s poll would wake this thread twice a second even when no
+    # agent ever connects; the interval only bounds how long shutdown() waits, and main()
+    # does not call shutdown() at exit.
+    threading.Thread(
+        target=http_server.serve_forever, kwargs={"poll_interval": HTTP_POLL_INTERVAL}, daemon=True
+    ).start()
     engine.set_http_listener(True)
     return http_server, f"{engine._bound_url}/mcp"
 
@@ -524,8 +553,11 @@ def main() -> None:
         bridge.run_loop()
     finally:
         if http_server is not None:
-            http_server.shutdown()
-            http_server.server_close()
+            # The process exits next and the serving thread is a daemon: end SSE streams
+            # and let exit close the listening socket. shutdown() would wait up to
+            # HTTP_POLL_INTERVAL, and server_close() under a running select() makes the
+            # serving thread fail with a traceback.
+            http_server.stop_event.set()
 
 
 if __name__ == "__main__":
