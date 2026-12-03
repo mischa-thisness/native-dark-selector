@@ -81,8 +81,8 @@ Host-side errors that never reach the extension: `chrome_not_connected`, `chrome
 ## Connection lifecycle (extension side)
 
 `disabled` (no `nativeMessaging` permission) -> `connecting` (port open, waiting for
-`hello_ack`) -> `connected`. When the port closes, the extension retries after 2 s, 5 s, 15 s,
-60 s, then 5 min; a connection that stayed up for 10 s starts over at 2 s. After 5 failures in a
+`hello_ack`) -> `connected`. When the port closes, the extension retries after 2 s, 5 s, 15 s
+and 60 s; a connection that stayed up for 10 s starts over at 2 s. After 5 failures in a
 row, or one `Failed to start native messaging host`, it stops with status `error`. A missing
 host registration gives `not_installed`, and a protocol mismatch gives `incompatible`; neither
 is retried automatically.

@@ -34,7 +34,8 @@ let reconnectTimer = null;
 let reconnectAttempt = 0;
 // Retry delays after a failed connection. They only grow while the host fails soon after it
 // is started; a connection that stayed up for BRIDGE_STABLE_MS starts over at the first delay.
-const BRIDGE_RECONNECT_DELAYS_MS = [2000, 5000, 15000, 60000, 300000];
+// BRIDGE_MAX_FAST_FAILURES stops the retries after the last of these delays.
+const BRIDGE_RECONNECT_DELAYS_MS = [2000, 5000, 15000, 60000];
 const BRIDGE_STABLE_MS = 10000;
 // After this many connections in a row that failed at startup, stop retrying (status "error").
 const BRIDGE_MAX_FAST_FAILURES = 5;

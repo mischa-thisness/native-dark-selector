@@ -529,7 +529,7 @@ def apply_config_delta(cfg: Dict[str, Any], delta: Optional[Dict[str, Any]]) -> 
     return out
 
 
-ACTIVE_TAB_ACTIONS =("native-dark", "force-dark", "opt-out", "smart-opt-out", "protected")
+ACTIVE_TAB_ACTIONS = ("native-dark", "force-dark", "opt-out", "smart-opt-out", "protected")
 
 
 def _short_host(host: Optional[str]) -> Optional[str]:
