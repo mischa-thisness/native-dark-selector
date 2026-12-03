@@ -385,48 +385,32 @@ class NativeHostBridge:
             # is kept aside by ingest_chrome_sync).
             LOG.warning("%s; taking the browser's config instead.", exc)
             local_st = {}
-        local_updated = local_st.get("updated_at")
-        last_sync = local_st.get("last_chrome_sync")
-        has_pending_local_edits = (
-            local_st.get("updated_by") == "mcp"
-            and bool(local_updated)
-            and (not last_sync or str(local_updated) > str(last_sync))
-        )
-
-        if has_pending_local_edits and not self.engine.is_agent_mcp_enabled():
+        # Offline MCP edits are kept as a delta against the config they were made on (not as a
+        # whole config), so only what the agent changed is merged into Chrome's current config;
+        # rules changed in the popup or synced in from another device meanwhile survive.
+        has_pending = bool(local_st.get("pending"))
+        discard = has_pending and not self.engine.is_agent_mcp_enabled()
+        if discard:
             # Agent control is switched off: never push agent edits into Chrome. Chrome's
             # config wins and replaces them in state.json.
-            LOG.warning("agent_mcp_enabled is false: discarding offline MCP edits from %s; keeping Chrome's config.", local_updated)
-            has_pending_local_edits = False
+            LOG.warning("agent_mcp_enabled is false: discarding offline MCP edits; keeping Chrome's config.")
+        # Mirror Chrome's config first (pending edits stay on top of it until replayed).
+        self.engine.ingest_chrome_sync(
+            chrome_cfg,
+            active_tab=active_tab,
+            extension_version=ext_ver,
+            reason="chrome_hello",
+            discard_pending=discard,
+        )
 
-        if has_pending_local_edits:
-            # Offline MCP mutations happened while Chrome was closed: push them into Chrome
-            desired = {
-                "enabled": local_st["enabled"],
-                "mode": local_st["mode"],
-                "rules": local_st["rules"],
-            }
+        if has_pending and not discard:
 
             def _push_pending() -> None:
-                # Under the mutation lock, so no tool call can slip a change in between.
-                with self.engine.mutate():
-                    ok, resp = self.send_command("apply_config", {"config": desired})
-                    if ok and isinstance(resp, dict) and isinstance(resp.get("config"), dict):
-                        self.engine.ingest_chrome_sync(
-                            resp["config"],
-                            active_tab=resp.get("activeTab", active_tab),
-                            extension_version=ext_ver,
-                            reason="offline_mcp_reconciled",
-                        )
+                # After hello_ack (this worker holds the mutation lock until then); replay takes
+                # the lock itself, so no tool call can slip a change in between.
+                self.engine.replay_pending_edits(active_tab=active_tab, extension_version=ext_ver)
 
             threading.Thread(target=_push_pending, daemon=True).start()
-        else:
-            self.engine.ingest_chrome_sync(
-                chrome_cfg,
-                active_tab=active_tab,
-                extension_version=ext_ver,
-                reason="chrome_hello",
-            )
 
         checked = self.engine.load_server_config_checked()
         with self._http_state_lock:
@@ -887,6 +871,50 @@ def run_self_test() -> int:
             for fh in (t_c2h_r, t_h2c_r, t_h2c_w):
                 fh.close()
         print("[PASS] A late command_result is applied as a state_sync instead of being dropped")
+
+        # 2a''. hello with pending offline edits: only the delta is merged into Chrome's config
+        #       (bulk_set_rules merge), so a rule synced in from another device survives.
+        with tempfile.TemporaryDirectory(prefix="nds-native-host-replay-") as rp_tmp:
+            rp_dir = Path(rp_tmp)
+            rp_pid = "ffffffff-profile-f"
+            rp_engine = NdsEngine(state_dir=rp_dir, runtime_mode="http")
+            rp_engine.use_profile(rp_pid)
+            rp_engine.ingest_chrome_sync({"enabled": True, "mode": "blocklist", "rules": {"docs.google.com": "light"}})
+            ok_rp, _ = rp_engine.execute_tool("nds_set_site_mode", {"site": "agent-offline.example", "rule": "force"})
+            assert ok_rp and rp_engine.load_state()["pending"] == {"rules": {"agent-offline.example": "force"}}
+            chrome_now = {"enabled": True, "mode": "blocklist", "rules": {"docs.google.com": "light", "other-device.example": "dark"}}
+            r_c2h_r_fd, r_c2h_w_fd = os.pipe()
+            r_h2c_r_fd, r_h2c_w_fd = os.pipe()
+            r_c2h_r = os.fdopen(r_c2h_r_fd, "rb")
+            r_c2h_w = os.fdopen(r_c2h_w_fd, "wb")
+            r_h2c_r = os.fdopen(r_h2c_r_fd, "rb")
+            r_h2c_w = os.fdopen(r_h2c_w_fd, "wb")
+            rp_bridge = NativeHostBridge(rp_engine, r_c2h_r, r_h2c_w, server_url=None)
+            rp_loop = threading.Thread(target=rp_bridge.run_loop, daemon=True)
+            rp_loop.start()
+            r_lock = threading.Lock()
+            write_native_message(r_c2h_w, r_lock, dict(hello, profileId=rp_pid, config=chrome_now))
+            assert (read_native_message(r_h2c_r) or {}).get("type") == "hello_ack"
+            replay_cmd = read_native_message(r_h2c_r) or {}
+            assert replay_cmd.get("command") == "bulk_set_rules", f"Offline edits were pushed as a whole config: {replay_cmd}"
+            rp_payload = replay_cmd.get("payload") or {}
+            assert rp_payload.get("strategy") == "merge" and rp_payload.get("rules") == {"agent-offline.example": "force"}, rp_payload
+            merged = {"enabled": True, "mode": "blocklist", "rules": dict(chrome_now["rules"], **rp_payload["rules"])}
+            write_native_message(
+                r_c2h_w,
+                r_lock,
+                {"type": "command_result", "reqId": replay_cmd["reqId"], "ok": True, "result": {"ok": True, "config": merged}},
+            )
+            deadline = time.monotonic() + 3.0
+            while rp_engine.load_state().get("pending") and time.monotonic() < deadline:
+                time.sleep(0.02)
+            r_c2h_w.close()
+            rp_loop.join(timeout=5.0)
+            rp_state = rp_engine.load_state()
+            assert rp_state["pending"] is None and rp_state["rules"] == merged["rules"], rp_state
+            for fh in (r_c2h_r, r_h2c_r, r_h2c_w):
+                fh.close()
+        print("[PASS] hello replays pending offline edits as a merge; a rule from another device survives")
 
         # 2b. Caller origin check (argv[1] from Chrome) against the configured extension ID
         good_id, other_id = "a" * 32, "b" * 32

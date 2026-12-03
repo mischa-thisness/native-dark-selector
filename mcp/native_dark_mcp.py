@@ -150,6 +150,8 @@ DEFAULT_STATE: Dict[str, Any] = {
     "updated_by": "init",
     "last_chrome_sync": None,
     "extension_version": None,
+    # Offline edits not yet in Chrome, as a delta (see sanitize_config_delta); None when none.
+    "pending": None,
 }
 
 EXTENSION_ID_RE = re.compile(r"^[a-p]{32}$")
@@ -456,7 +458,78 @@ def sanitize_extension_config(raw: Any) -> Dict[str, Any]:
     return cfg
 
 
-ACTIVE_TAB_ACTIONS = ("native-dark", "force-dark", "opt-out", "smart-opt-out", "protected")
+# Offline edits are kept in state.json as a pending delta against the config they were made on:
+# {"enabled"?: bool, "mode"?: str, "rules": {host: "light" | "dark" | "force" | "auto"}}, where
+# "auto" removes the host's rule. On the next hello only this delta is replayed onto Chrome's
+# current config, so changes made in Chrome (popup, another synced device) meanwhile survive.
+
+
+def sanitize_config_delta(raw: Any) -> Optional[Dict[str, Any]]:
+    """A clean pending delta, or None when raw is missing, malformed or changes nothing."""
+    if not isinstance(raw, dict):
+        return None
+    out: Dict[str, Any] = {"rules": {}}
+    if isinstance(raw.get("enabled"), bool):
+        out["enabled"] = raw["enabled"]
+    if raw.get("mode") in ("blocklist", "allowlist"):
+        out["mode"] = raw["mode"]
+    if isinstance(raw.get("rules"), dict):
+        for k, v in raw["rules"].items():
+            host = normalize_host(k)
+            val = str(v).lower() if isinstance(v, str) else ""
+            if host and val in ("light", "dark", "force", "auto"):
+                out["rules"][host] = val
+    if not out["rules"] and len(out) == 1:
+        return None
+    return out
+
+
+def config_delta(before: Dict[str, Any], after: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """What changed from before to after, as a pending delta (None when nothing changed)."""
+    b = sanitize_extension_config(before)
+    a = sanitize_extension_config(after)
+    delta: Dict[str, Any] = {"rules": {}}
+    if a["enabled"] != b["enabled"]:
+        delta["enabled"] = a["enabled"]
+    if a["mode"] != b["mode"]:
+        delta["mode"] = a["mode"]
+    for host in sorted(set(a["rules"]) | set(b["rules"])):
+        if a["rules"].get(host) != b["rules"].get(host):
+            delta["rules"][host] = a["rules"].get(host, "auto")
+    return sanitize_config_delta(delta)
+
+
+def compose_config_delta(first: Optional[Dict[str, Any]], then: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """One delta with the effect of applying first, then then (later values win per key)."""
+    merged: Dict[str, Any] = {"rules": {}}
+    for d in (sanitize_config_delta(first), sanitize_config_delta(then)):
+        if not d:
+            continue
+        for key in ("enabled", "mode"):
+            if key in d:
+                merged[key] = d[key]
+        merged["rules"].update(d["rules"])
+    return sanitize_config_delta(merged)
+
+
+def apply_config_delta(cfg: Dict[str, Any], delta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """cfg with delta applied (a clean config; cfg itself is not changed)."""
+    out = sanitize_extension_config(cfg)
+    d = sanitize_config_delta(delta)
+    if not d:
+        return out
+    for key in ("enabled", "mode"):
+        if key in d:
+            out[key] = d[key]
+    for host, rule in d["rules"].items():
+        if rule == "auto":
+            out["rules"].pop(host, None)
+        else:
+            out["rules"][host] = rule
+    return out
+
+
+ACTIVE_TAB_ACTIONS =("native-dark", "force-dark", "opt-out", "smart-opt-out", "protected")
 
 
 def _short_host(host: Optional[str]) -> Optional[str]:
@@ -1668,9 +1741,20 @@ class NdsEngine:
                         "updated_by": raw.get("updated_by", "unknown"),
                         "last_chrome_sync": raw.get("last_chrome_sync"),
                         "extension_version": raw.get("extension_version"),
+                        "pending": sanitize_config_delta(raw.get("pending")),
                     }
                 )
+                if "pending" not in raw and self._legacy_pending(raw):
+                    # Written by a release that marked offline edits only by timestamps and
+                    # kept no delta. Their intent cannot be recovered, so replay them as a
+                    # union: every local rule is set again, nothing in Chrome is removed.
+                    st["pending"] = sanitize_config_delta({"rules": dict(clean["rules"])})
             return st
+
+    @staticmethod
+    def _legacy_pending(raw: Dict[str, Any]) -> bool:
+        updated, last_sync = raw.get("updated_at"), raw.get("last_chrome_sync")
+        return raw.get("updated_by") == "mcp" and bool(updated) and (not last_sync or str(updated) > str(last_sync))
 
     def _quarantine_state_file(self) -> Optional[Path]:
         """Move a corrupt state.json aside (state.json.corrupt-<time>) before it is replaced."""
@@ -1693,8 +1777,23 @@ class NdsEngine:
             LOG.warning("Could not scrub the legacy active_tab from state.json (%s)", type(exc).__name__)
 
     def save_state(self, state: Dict[str, Any], *, updated_by: str = "mcp", chrome_synced: bool = False) -> Dict[str, Any]:
+        """Write state.json.
+
+        An agent edit that did not reach Chrome (updated_by "mcp", chrome_synced False) adds
+        what it changed to the pending delta, which the next hello replays onto Chrome's
+        config. Other writes keep the pending delta, applied on top of the config they save.
+        """
         with self._lock:
-            clean = sanitize_extension_config(state)
+            pending = sanitize_config_delta(state.get("pending"))
+            if updated_by == "mcp" and not chrome_synced:
+                try:
+                    prev: Dict[str, Any] = self.load_state()
+                except StateFileError:
+                    prev = copy.deepcopy(DEFAULT_STATE)
+                pending = compose_config_delta(prev.get("pending"), config_delta(prev, state))
+                clean = sanitize_extension_config(state)
+            else:
+                clean = apply_config_delta(state, pending)
             now = utc_now_iso()
             out: Dict[str, Any] = {
                 "schema_version": 1,
@@ -1705,6 +1804,7 @@ class NdsEngine:
                 "updated_by": updated_by,
                 "last_chrome_sync": now if chrome_synced else state.get("last_chrome_sync"),
                 "extension_version": state.get("extension_version"),
+                "pending": pending,
             }
             if updated_by != "chrome_sync":
                 out["updated_at"] = now
@@ -1719,7 +1819,14 @@ class NdsEngine:
         active_tab: Any = _ACTIVE_TAB_UNSET,
         extension_version: Optional[str] = None,
         reason: str = "chrome_sync",
+        discard_pending: bool = False,
     ) -> Dict[str, Any]:
+        """Mirror Chrome's config into state.json.
+
+        Offline edits still pending stay pending and are shown on top of Chrome's config, so a
+        state_sync or a refresh never silently drops them; discard_pending drops them instead
+        (they were replayed, refused, or agent control is off).
+        """
         with self.mutate(), self._lock:
             if active_tab is not _ACTIVE_TAB_UNSET:
                 self.set_active_tab(active_tab)
@@ -1732,8 +1839,10 @@ class NdsEngine:
                     self._quarantine_state_file()
                 st = copy.deepcopy(DEFAULT_STATE)
                 self._last_state_error = None
-            clean = sanitize_extension_config(chrome_cfg)
+            pending = None if discard_pending else sanitize_config_delta(st.get("pending"))
+            clean = apply_config_delta(chrome_cfg, pending)
             now = utc_now_iso()
+            st["pending"] = pending
             st["enabled"] = clean["enabled"]
             st["mode"] = clean["mode"]
             st["rules"] = clean["rules"]
@@ -1886,6 +1995,49 @@ class NdsEngine:
             self._chrome_state_unknown = False
         return True
 
+    def replay_pending_edits(self, *, active_tab: Any = _ACTIVE_TAB_UNSET, extension_version: Optional[str] = None) -> bool:
+        """Push pending offline edits into Chrome as one merge onto its current config.
+
+        Only the delta is sent (bulk_set_rules, strategy merge), so rules and settings changed
+        in Chrome since are kept. True when nothing is left pending. A delta Chrome refuses is
+        dropped (and Chrome's config pulled); one that could not be delivered stays pending.
+        """
+        with self.mutate():
+            pending = self.load_state().get("pending")
+            if not pending:
+                return True
+            if not self.is_agent_mcp_enabled():
+                LOG.warning("agent_mcp_enabled is false: dropping offline MCP edits; keeping the browser's config.")
+                self._drop_pending()
+                return True
+            payload: Dict[str, Any] = {"strategy": "merge", "rules": dict(pending["rules"])}
+            settings = {k: pending[k] for k in ("enabled", "mode") if k in pending}
+            if settings:
+                payload["snapshot"] = settings
+            outcome, resp = self._chrome_write("bulk_set_rules", payload)
+            if outcome == "synced" and isinstance(resp, dict) and isinstance(resp.get("config"), dict):
+                self.ingest_chrome_sync(
+                    resp["config"],
+                    active_tab=resp.get("activeTab", active_tab),
+                    extension_version=extension_version,
+                    reason="offline_mcp_reconciled",
+                    discard_pending=True,
+                )
+                return True
+            if outcome == "rejected":
+                LOG.warning("The browser refused the offline MCP edits (%s); dropping them.", (resp or {}).get("error"))
+                self._drop_pending()
+                self.refresh_from_chrome()
+                return True
+            return False
+
+    def _drop_pending(self) -> None:
+        with self.mutate(), self._lock:
+            st = self.load_state()
+            if st.get("pending"):
+                st["pending"] = None
+                atomic_write_json(self.state_path, st)
+
     def build_status_payload(self, *, refresh: bool = False) -> Dict[str, Any]:
         if refresh:
             self.refresh_from_chrome()
@@ -1916,6 +2068,8 @@ class NdsEngine:
                 "extension_id": srv_cfg.get("extension_id", DEFAULT_EXTENSION_ID),
                 "extension_version": st.get("extension_version"),
                 "last_chrome_sync": st.get("last_chrome_sync"),
+                # Offline edits waiting to be merged into the browser on its next connect.
+                "pending_offline_edits": bool(st.get("pending")),
                 "http_url": f"{self._bound_url}/mcp",
                 # None when this process does not serve HTTP itself (stdio mode).
                 "http_listening": self.http_listening,
@@ -2035,6 +2189,9 @@ class NdsEngine:
                 if self._chrome_state_unknown:
                     # An earlier write timed out: start from what Chrome really has.
                     self.refresh_from_chrome()
+                if self.is_bridge_connected() and self.load_state().get("pending"):
+                    # Offline edits a hello could not deliver go first, in their order.
+                    self.replay_pending_edits()
                 before = self.load_state()
                 ok, payload = self._execute_tool(name, params)
                 if ok and not payload.get("dry_run"):
@@ -4905,6 +5062,107 @@ def run_self_test() -> int:
                         and ce_engine.load_state()["rules"]
                         == {"keep.example": "light", "late.example": "force", "next.example": "dark"},
                         detail=repr((ce_calls, ce_engine.load_state()["rules"])),
+                    )
+
+                # Offline edits are kept as a delta and merged onto Chrome's current config, so
+                # changes made in Chrome meanwhile survive; a state_sync never drops them.
+                with tempfile.TemporaryDirectory(prefix="nds-selftest-pending-") as pd_tmp:
+                    pd_engine = NdsEngine(state_dir=Path(pd_tmp), runtime_mode="stdio")
+                    pd_engine.ingest_chrome_sync(
+                        {"enabled": True, "mode": "blocklist", "rules": {"old.example": "dark", "keep.example": "light"}}
+                    )
+                    pd_engine.execute_tool("nds_set_site_mode", {"site": "agent.example", "rule": "force"})
+                    pd_engine.execute_tool("nds_remove_site_rule", {"site": "old.example"})
+                    pd_engine.execute_tool("nds_set_paused", {"paused": True})
+                    pd_pending = pd_engine.load_state()["pending"]
+                    check(
+                        "Offline edits are recorded as a delta, not as a whole config",
+                        pd_pending == {"enabled": False, "rules": {"agent.example": "force", "old.example": "auto"}},
+                        detail=repr(pd_pending),
+                    )
+                    # Meanwhile another synced device added a rule; Chrome reports it.
+                    pd_chrome: Dict[str, Any] = {
+                        "enabled": True,
+                        "mode": "blocklist",
+                        "rules": {"old.example": "dark", "keep.example": "light", "other-device.example": "dark"},
+                    }
+                    pd_engine.ingest_chrome_sync(copy.deepcopy(pd_chrome), reason="storage_sync_changed")
+                    pd_st = pd_engine.load_state()
+                    check(
+                        "A state_sync keeps pending offline edits on top of Chrome's config",
+                        pd_st["pending"] == pd_pending
+                        and pd_st["enabled"] is False
+                        and pd_st["rules"] == {"keep.example": "light", "other-device.example": "dark", "agent.example": "force"},
+                        detail=repr(pd_st),
+                    )
+                    pd_sent: List[Tuple[str, Dict[str, Any]]] = []
+
+                    def pd_bridge(command: str, payload: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+                        pd_sent.append((command, copy.deepcopy(payload)))
+                        if command != "bulk_set_rules":
+                            return True, {"ok": True, "config": copy.deepcopy(pd_chrome)}
+                        snap = payload.get("snapshot") or {}
+                        if isinstance(snap.get("enabled"), bool):
+                            pd_chrome["enabled"] = snap["enabled"]
+                        for h, r in payload["rules"].items():
+                            if r == "auto":
+                                pd_chrome["rules"].pop(h, None)
+                            else:
+                                pd_chrome["rules"][h] = r
+                        return True, {"ok": True, "config": copy.deepcopy(pd_chrome)}
+
+                    pd_engine.attach_bridge(pd_bridge, lambda: True)
+                    check("Pending edits replay when the browser connects", pd_engine.replay_pending_edits() is True)
+                    check(
+                        "The replay merges only the delta and keeps the other device's rule",
+                        [c for c, _ in pd_sent] == ["bulk_set_rules"]
+                        and pd_sent[0][1].get("strategy") == "merge"
+                        and pd_chrome == {
+                            "enabled": False,
+                            "mode": "blocklist",
+                            "rules": {"keep.example": "light", "other-device.example": "dark", "agent.example": "force"},
+                        }
+                        and pd_engine.load_state()["pending"] is None
+                        and pd_engine.load_state()["rules"] == pd_chrome["rules"],
+                        detail=repr((pd_sent, pd_chrome)),
+                    )
+                    pd_engine.attach_bridge(None, None)
+                    pd_engine.execute_tool("nds_set_site_mode", {"site": "refused.example", "rule": "dark"})
+                    pd_engine.attach_bridge(
+                        lambda c, p: (False, {"ok": False, "error": "quota_exceeded"})
+                        if c == "bulk_set_rules"
+                        else (True, {"ok": True, "config": copy.deepcopy(pd_chrome)}),
+                        lambda: True,
+                    )
+                    saved_log_level = LOG.level
+                    LOG.setLevel(logging.CRITICAL)
+                    try:
+                        pd_engine.replay_pending_edits()
+                    finally:
+                        LOG.setLevel(saved_log_level)
+                    check(
+                        "A replay the browser refuses drops the delta and mirrors the browser again",
+                        pd_engine.load_state()["pending"] is None and pd_engine.load_state()["rules"] == pd_chrome["rules"],
+                        detail=repr(pd_engine.load_state()),
+                    )
+                    pd_engine.attach_bridge(None, None)
+
+                    # A state.json from an older release marks offline edits only by timestamp.
+                    atomic_write_json(
+                        pd_engine.state_path,
+                        {
+                            "enabled": True,
+                            "mode": "blocklist",
+                            "rules": {"legacy.example": "light"},
+                            "updated_at": "2026-01-02T00:00:00Z",
+                            "updated_by": "mcp",
+                            "last_chrome_sync": "2026-01-01T00:00:00Z",
+                        },
+                    )
+                    check(
+                        "Legacy pending edits migrate to a union delta that removes nothing in Chrome",
+                        pd_engine.load_state()["pending"] == {"rules": {"legacy.example": "light"}},
+                        detail=repr(pd_engine.load_state()),
                     )
 
                 # A corrupt state.json is never read as "no rules"; Chrome's config replaces it.
