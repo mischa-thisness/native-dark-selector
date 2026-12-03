@@ -12,8 +12,8 @@ Read `README.md` and `mcp/README.md` for architecture, Chrome Native Messaging b
     - `background.js`: MV3 service worker managing `chrome.storage.sync`, instant tab broadcasts/fallback injection, toolbar icon/badge updates, `Alt+Shift+N` / `Alt+Shift+M` commands, and optional bidirectional Chrome Native Messaging bridge (`com.native_dark_selector.host`).
     - `popup.html`, `popup.js`, `popup.css`: Dark toolbar popup UI with 4-way per-site control (`Auto`/`Dark`/`Force`/`Light`), global mode cards, rule manager, JSON Import/Export, and MCP bridge indicator.
   - **AI / MCP Bridge (`mcp/`, `skills/`, `llms.txt`):**
-    - `mcp/native_dark_mcp.py`: Pure Python 3.9+ stdlib universal MCP server (stdio proxy + offline `state.json` fallback + `--http` Streamable HTTP MCP `/mcp`, REST API v1 `/api/v1/*`, OpenAPI 3.1 `/openapi.json`, `/.well-known/agent.json`, SSE `/api/v1/events`, `--print-config`, `--self-test`).
-    - `mcp/native_host.py`: Pure Python 3.9+ stdlib Chrome Native Messaging Host (`com.native_dark_selector.host`) speaking 4-byte length-prefixed JSON framing on binary stdio and hosting the live loopback HTTP/MCP/SSE server on `127.0.0.1:18435`.
+    - `mcp/native_dark_mcp.py`: Pure Python 3.11+ stdlib universal MCP server (stdio proxy + offline `state.json` fallback + `--http` Streamable HTTP MCP `/mcp`, REST API v1 `/api/v1/*`, OpenAPI 3.1 `/openapi.json`, `/.well-known/agent.json`, SSE `/api/v1/events`, `--print-config`, `--self-test`).
+    - `mcp/native_host.py`: Pure Python 3.11+ stdlib Chrome Native Messaging Host (`com.native_dark_selector.host`) speaking 4-byte length-prefixed JSON framing on binary stdio and hosting the live loopback HTTP/MCP/SSE server on `127.0.0.1:18435`.
     - `skills/native-dark-selector/SKILL.md`: Portable drop-in agent skill.
   - **Installers & Packagers (`scripts/`):**
     - `scripts/install-native-host.ps1` (Windows HKCU Registry, no Admin) & `scripts/install-native-host.sh` (macOS/Linux user NativeMessagingHosts, no sudo).

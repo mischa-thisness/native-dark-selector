@@ -8,8 +8,13 @@ on:
 
 jobs:
   verify:
-    name: Validate Extension, MCP Server & Hygiene
+    name: Validate Extension, MCP Server & Hygiene (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The supported floor (MIN_PYTHON in mcp/native_dark_mcp.py) and the latest release.
+        python-version: ["3.11", "3.x"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,7 +27,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: JavaScript syntax check
         run: |

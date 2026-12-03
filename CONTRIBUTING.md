@@ -6,7 +6,7 @@ Thank you for contributing! Native Dark Selector stays fast, zero-dependency, an
 
 1. **Zero Runtime Dependencies:**
    - The Chrome MV3 extension uses pure vanilla JavaScript, HTML, and CSS (no build step or bundler required to load unpacked).
-   - The MCP server (`mcp/native_dark_mcp.py`) and Chrome Native Messaging Host (`mcp/native_host.py`) use **Python 3.9+ standard library only** (zero `pip` packages).
+   - The MCP server (`mcp/native_dark_mcp.py`) and Chrome Native Messaging Host (`mcp/native_host.py`) use **Python 3.11+ standard library only** (CI tests 3.11 and the latest release) (zero `pip` packages).
 2. **Exact JS <-> Python Parity:**
    - Domain normalization (`normalizeHost` / `normalize_host`), protected URL checks (`isProtectedUrl` / `is_protected_url`), and inheritance matching (`findMatchingRule` / `find_matching_rule` — exact host -> `www.` alias -> parent domain walk) MUST behave identically in `shared.js` and `mcp/native_dark_mcp.py`.
 3. **Unpacked Extension Safety:**

@@ -100,7 +100,7 @@ if ($ExtensionId -cnotmatch '^[a-p]{32}$') {
 # is not installed; they print "Python was not found" and exit 9009, so taking the first
 # python on PATH could register a host that never starts. The launcher uses the
 # sys.executable that the probe prints, so it never points at py.exe or a stub.
-$MinPython = @(3, 9)
+$MinPython = @(3, 11)
 $MinPythonText = "$($MinPython[0]).$($MinPython[1])"
 $ProbeCode = "import sys; sys.exit(1) if sys.version_info < ($($MinPython[0]), $($MinPython[1])) else print(sys.executable)"
 

@@ -3,7 +3,7 @@
 native_host.py — Chrome Native Messaging Host & Live Loopback MCP/REST/SSE Bridge
 for Native Dark Selector (Chrome MV3 Extension).
 
-Pure Python 3.9+ stdlib (zero pip packages).
+Pure Python 3.11+ stdlib (zero pip packages).
 Launched automatically by Chrome/Chromium/Brave/Edge when the extension connects
 to host 'com.native_dark_selector.host'.
 
@@ -31,6 +31,10 @@ import threading
 import uuid
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple
+
+# Same floor as native_dark_mcp.MIN_PYTHON, checked here so the message names this script.
+if sys.version_info < (3, 11):
+    sys.exit("native_host.py needs Python 3.11 or newer; this is %d.%d." % tuple(sys.version_info[:2]))
 
 # Ensure sibling module import works regardless of browser CWD
 _SCRIPT_DIR = Path(__file__).resolve().parent

@@ -34,7 +34,7 @@ Licensed under the [MIT License](LICENSE).
 ## Highlights
 
 - **AI-Native / Full Read & Write MCP Control (Zero Dependencies):**
-  - **Streamable HTTP MCP (`http://127.0.0.1:18435/mcp`):** Hosted live whenever Chrome is running via the optional pure-Python 3.9+ stdlib Native Messaging Host (`mcp/native_host.py`), or standalone via `python3 mcp/native_dark_mcp.py --http`.
+  - **Streamable HTTP MCP (`http://127.0.0.1:18435/mcp`):** Hosted live whenever Chrome is running via the optional pure-Python 3.11+ stdlib Native Messaging Host (`mcp/native_host.py`), or standalone via `python3 mcp/native_dark_mcp.py --http`.
   - **Universal Stdio MCP (`mcp/native_dark_mcp.py`):** Zero pip installs across Windows, macOS, and Linux — proxies live `:18435/mcp` when Chrome is open and falls back to `~/.config/native-dark-selector/state.json` when Chrome is closed (auto-reconciling offline edits into `chrome.storage.sync` on next launch).
   - **10 Intent-Shaped Tools + 3 Live Resources + 3 Prompts:** Inspect active tab & effective inheritance, set per-site `auto`/`dark`/`force`/`light` rules, switch `blocklist`/`allowlist`, pause/resume globally, bulk upsert/import/export JSON snapshots, or trigger 1-call presets (`dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults`).
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt) and portable [skills/native-dark-selector/SKILL.md](skills/native-dark-selector/SKILL.md).
@@ -79,7 +79,7 @@ Install the optional Native Messaging Host once (`.\scripts\install-native-host.
 For **VS Code** (`.vscode/mcp.json`), use `"servers": { "native-dark-selector": { "type": "http", "url": "http://127.0.0.1:18435/mcp", "headers": { "Authorization": "Bearer <token>" } } }`. The installer prints both snippets with the real token filled in (`--print-config http` / `vscode` prints them again).
 
 **Option B — Stdio MCP (Claude Desktop / Offline Fallback):**
-Pure Python 3.9+ stdlib (zero pip installs; proxies `:18435/mcp` when Chrome is live and falls back to `~/.config/native-dark-selector/state.json` when closed):
+Pure Python 3.11+ stdlib (zero pip installs; proxies `:18435/mcp` when Chrome is live and falls back to `~/.config/native-dark-selector/state.json` when closed):
 
 ```json
 {
@@ -201,7 +201,7 @@ native-dark-selector/
 ├── popup.css                       # Popup styles
 ├── icons/                          # Active & inactive toolbar/extension icons (16..128 px)
 ├── mcp/
-│   ├── native_dark_mcp.py          # Universal zero-dep Python 3.9+ MCP / REST / OpenAPI / SSE server
+│   ├── native_dark_mcp.py          # Universal zero-dep Python 3.11+ MCP / REST / OpenAPI / SSE server
 │   ├── native_host.py              # Chrome Native Messaging Host (4-byte framing + :18435 HTTP bridge)
 │   └── README.md                   # Detailed MCP client configs, REST/SSE API & guardrails
 ├── skills/
@@ -247,7 +247,7 @@ git clone https://github.com/mischa-thisness/native-dark-selector.git
 
 ### 3. Optional: Enable Live AI / MCP Bridge
 
-Install the user-level Chrome Native Messaging Host (requires Python 3.9+, zero pip packages, no Admin/`sudo`):
+Install the user-level Chrome Native Messaging Host (requires Python 3.11+, zero pip packages, no Admin/`sudo`):
 
 ```powershell
 # Windows
@@ -266,6 +266,8 @@ The installer also generates a random 256-bit Bearer token in `~/.config/native-
 Then click the **MCP** chip in the extension popup and allow **Communicate with cooperating native applications**. The bridge is opt-in: `nativeMessaging` is an optional permission, and until you grant it the extension never launches the native host. The chip turns green (**MCP Live**) once the host has answered and its HTTP bridge is listening. *(The extension works 100% standalone even if you never install the native host.)*
 
 **Bridge permission after an upgrade:** `nativeMessaging` and `tabs` are no longer required permissions. If the chip shows **MCP** and the bridge does not connect after the update, click it once to grant native messaging again.
+
+**Python 3.11 is now the minimum:** 3.9 and 3.10 are end of life, and both scripts exit with a clear message on an older interpreter. If your bridge was installed with an older Python, install 3.11 or newer and re-run the installer, which picks the first new-enough interpreter it finds (`py -3`, `python`, `python3`, versioned `python3.1x` names and Homebrew) or the one you pass with `-PythonPath` / `--python`. The extension now declares Chrome 110 as its minimum version.
 
 **Upgrading from 1.1.0 or earlier:** re-run the installer (or `python3 mcp/native_dark_mcp.py --init-token`) to create the token, then add the printed header to each HTTP MCP / REST client. Until a token exists, loopback clients are still accepted without one.
 

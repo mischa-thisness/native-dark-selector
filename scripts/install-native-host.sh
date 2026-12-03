@@ -132,13 +132,35 @@ if [[ ! "$EXTENSION_ID" =~ ^[a-p]{32}$ ]]; then
   exit 2
 fi
 
-if [[ -z "$PYTHON_BIN" ]]; then
-  PYTHON_BIN="$(command -v python3 || true)"
+# Run each candidate and keep the first one that is new enough. The launcher gets the
+# sys.executable it prints, so a later PATH change does not swap the interpreter. On macOS
+# the Command Line Tools /usr/bin/python3 is often older than the floor, so versioned names
+# and the Homebrew locations are tried as well.
+MIN_PYTHON="3.11"
+probe_python() {
+  "$1" -c 'import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)' 2>/dev/null
+}
+RESOLVED_PYTHON=""
+if [[ -n "$PYTHON_BIN" ]]; then
+  RESOLVED_PYTHON="$(probe_python "$PYTHON_BIN" || true)"
+  if [[ -z "$RESOLVED_PYTHON" ]]; then
+    echo "Error: --python '$PYTHON_BIN' did not run as Python ${MIN_PYTHON} or newer." >&2
+    exit 1
+  fi
+else
+  for cand in python3 python3.14 python3.13 python3.12 python3.11 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+    command -v "$cand" >/dev/null 2>&1 || continue
+    RESOLVED_PYTHON="$(probe_python "$cand" || true)"
+    [[ -n "$RESOLVED_PYTHON" ]] && break
+  done
+  if [[ -z "$RESOLVED_PYTHON" ]]; then
+    echo "Error: no Python ${MIN_PYTHON} or newer found (tried python3, python3.14 ... python3.11, Homebrew)." >&2
+    echo "Install a current Python or pass --python /path/to/python3." >&2
+    exit 1
+  fi
 fi
-if [[ -z "$PYTHON_BIN" ]]; then
-  echo "Error: python3 not found on PATH. Install Python 3.9+ or pass --python /path/to/python3." >&2
-  exit 1
-fi
+PYTHON_BIN="$RESOLVED_PYTHON"
+echo "Using Python: $PYTHON_BIN"
 
 mkdir -p "$CONFIG_DIR"
 # Each value is shell-quoted with printf %q, so quotes, $, backticks or spaces in a path stay

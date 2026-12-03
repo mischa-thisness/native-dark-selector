@@ -1,6 +1,6 @@
 # MCP & AI Agent Integration (`native-dark-selector` v1.1.0)
 
-`native-dark-selector` ships as a **first-class, AI-agent-native browser controller** with zero cloud dependencies and zero third-party packages (pure Python 3.9+ standard library).
+`native-dark-selector` ships as a **first-class, AI-agent-native browser controller** with zero cloud dependencies and zero third-party packages (pure Python 3.11+ standard library).
 
 It supports two seamless modes:
 

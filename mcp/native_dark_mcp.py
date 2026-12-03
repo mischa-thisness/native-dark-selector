@@ -3,7 +3,7 @@
 native_dark_mcp.py — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server
 for Native Dark Selector (Chrome MV3 Extension for WebContentsForceDark).
 
-Pure Python 3.9+ stdlib (zero pip packages required). Works on Windows, macOS, and Linux:
+Pure Python 3.11+ stdlib (zero pip packages required). Works on Windows, macOS, and Linux:
   1. Stdio MCP (default): Proxies JSON-RPC 2.0 to the live Chrome Native Messaging HTTP
      bridge (http://127.0.0.1:18435/mcp) when Chrome is open, and seamlessly falls back
      to the persistent local state store (~/.config/native-dark-selector/state.json),
@@ -51,6 +51,11 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+# Oldest supported interpreter (3.9 and 3.10 are end of life). The installers check the same floor.
+MIN_PYTHON = (3, 11)
+if sys.version_info < MIN_PYTHON:
+    sys.exit("native_dark_mcp.py needs Python %d.%d or newer; this is %d.%d." % (MIN_PYTHON + tuple(sys.version_info[:2])))
 
 # Diagnostics go through this logger, never to stdout (stdout carries MCP stdio or the
 # Native Messaging frames). Entry points attach handlers; a library import stays silent.

@@ -5,7 +5,7 @@
 ## Quick AI Agent Connection
 
 - **Streamable HTTP MCP (Live Chrome Native Host or `--http`):** `http://127.0.0.1:18435/mcp`
-- **Stdio MCP (Universal Python 3.9+ stdlib, zero deps, offline fallback):** `python3 mcp/native_dark_mcp.py`
+- **Stdio MCP (Universal Python 3.11+ stdlib, zero deps, offline fallback):** `python3 mcp/native_dark_mcp.py`
 - **OpenAPI 3.1 Schema:** `http://127.0.0.1:18435/openapi.json`
 - **Live SSE State Stream:** `http://127.0.0.1:18435/api/v1/events`
 - **Agent Discovery Manifest:** `http://127.0.0.1:18435/.well-known/agent.json`
