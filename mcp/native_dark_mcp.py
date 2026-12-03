@@ -1188,7 +1188,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool_spec(
         "nds_bulk_rules",
         "Batch Upsert, Remove, or Import Site Rules",
-        "Apply multiple rule changes in one atomic operation or import an exported rules JSON snapshot using 'merge' (default) or 'replace' strategy. 'replace' discards every existing rule that is not in the supplied snapshot or rules object and needs confirm=true; call with dry_run=true first to show the user the diff.",
+        "Apply multiple rule changes in one atomic operation or import an exported rules JSON snapshot using 'merge' (default) or 'replace' strategy. 'replace' discards every existing rule that is not in the supplied snapshot or rules object and needs confirm=true; call with dry_run=true first to show the user the diff. The result may hold at most 2000 rules (about 90 KB, Chrome sync's quota); a larger result is refused with error 'rule_limit'. Prefer one nds_bulk_rules call over many nds_set_site_mode calls when changing several sites.",
         {
             "strategy": {
                 "type": "string",
@@ -1277,6 +1277,44 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
 # nds_bulk_rules(strategy=merge) needs confirm=true when it would delete more rules than this,
 # or every rule, at once.
 BULK_REMOVE_CONFIRM_THRESHOLD = 10
+
+# Rule-set limits, the same as MAX_RULES / MAX_RULES_BYTES in shared.js. chrome.storage.sync
+# holds at most 102,400 bytes in all, so a larger rule set could never reach Chrome: it would be
+# refused there, or kept as an offline edit that Chrome then refuses to replay.
+MAX_RULES = 2000
+MAX_RULES_BYTES = 90000
+# nds_bulk_rules refuses a request whose snapshot rules, rules and remove list together have
+# more entries than this, before looking at any of them.
+MAX_BULK_ENTRIES = 4 * MAX_RULES
+
+
+def rules_storage_bytes(rules: Dict[str, str]) -> int:
+    """Approximate stored size of a rule map ('"host":"rule",' per entry), as in shared.js."""
+    return sum(len(h) + len(str(v)) + 6 for h, v in rules.items())
+
+
+def rule_limit_error(rules: Dict[str, str]) -> Optional[Dict[str, Any]]:
+    """A tool error when rules exceeds MAX_RULES or MAX_RULES_BYTES, else None."""
+    count = len(rules)
+    size = rules_storage_bytes(rules)
+    if count > MAX_RULES:
+        message = f"Too many site rules ({count}); the limit is {MAX_RULES}. Nothing was changed."
+    elif size > MAX_RULES_BYTES:
+        message = (
+            f"Storage quota exceeded ({count} rules): the rules need about {-(-size // 1000)} KB and "
+            f"Chrome sync allows {MAX_RULES_BYTES // 1000} KB. Nothing was changed."
+        )
+    else:
+        return None
+    return {
+        "ok": False,
+        "error": "rule_limit",
+        "total_rules": count,
+        "max_rules": MAX_RULES,
+        "approx_bytes": size,
+        "max_bytes": MAX_RULES_BYTES,
+        "message": message,
+    }
 
 MUTATING_TOOLS = frozenset(t["name"] for t in TOOLS_SPEC if not t["annotations"]["readOnlyHint"])
 
@@ -2445,6 +2483,10 @@ class NdsEngine:
                 st["rules"].pop(host, None)
             else:
                 st["rules"][host] = rule
+                if prev_rule == "auto":
+                    limit_err = rule_limit_error(st["rules"])
+                    if limit_err:
+                        return False, limit_err
 
             chrome_synced = False
             reloaded_tabs = 0
@@ -2615,6 +2657,24 @@ class NdsEngine:
             next_rules: Dict[str, str] = {} if strategy == "replace" else dict(old_rules)
             invalid_entries: List[Dict[str, Any]] = []
 
+            entry_count = 0
+            for value in (params.get("rules"), params.get("remove")):
+                if isinstance(value, (dict, list)):
+                    entry_count += len(value)
+            raw_snapshot = params.get("snapshot")
+            if isinstance(raw_snapshot, dict):
+                raw_snap_rules = unwrap_rules_snapshot(raw_snapshot).get("rules")
+                if isinstance(raw_snap_rules, dict):
+                    entry_count += len(raw_snap_rules)
+            if entry_count > MAX_BULK_ENTRIES:
+                return False, {
+                    "ok": False,
+                    "error": "bulk_request_too_large",
+                    "entries": entry_count,
+                    "max_entries": MAX_BULK_ENTRIES,
+                    "message": f"The request has {entry_count} rule entries; at most {MAX_BULK_ENTRIES} are accepted per call. Nothing was changed.",
+                }
+
             snapshot = params.get("snapshot")
             if snapshot is None and params.get("rules") is None and strategy == "replace":
                 # Nothing to replace with: refuse instead of silently clearing every rule.
@@ -2671,6 +2731,13 @@ class NdsEngine:
                         next_rules.pop(h, None)
                     else:
                         invalid_entries.append({"site": item, "action": "remove"})
+
+            # Refuse a result over the limits, unless the call shrinks an already oversized set.
+            limit_err = rule_limit_error(next_rules)
+            if limit_err and (
+                len(next_rules) > len(old_rules) or rules_storage_bytes(next_rules) > rules_storage_bytes(old_rules)
+            ):
+                return False, limit_err
 
             added = sorted(h for h in next_rules if h not in old_rules)
             updated = sorted(h for h in next_rules if h in old_rules and old_rules[h] != next_rules[h])

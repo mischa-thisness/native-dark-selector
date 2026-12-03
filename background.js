@@ -81,11 +81,52 @@ async function loadConfig() {
   return NDS.sanitizeConfig(res && res[NDS.STORAGE_KEY]);
 }
 
+/* An Error carrying a machine-readable code for native command results. */
+function configWriteError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function errorMessage(err) {
+  return String(err && err.message ? err.message : err || "unknown error");
+}
+
+/* Writes the config. Rejects with code "rule_limit" (nothing written) when the rule set is
+ * over NDS.MAX_RULES / NDS.MAX_RULES_BYTES, or "storage_write_failed" with a readable message
+ * when Chrome refuses the write (quota, write rate). */
 async function saveConfig(cfg) {
   const clean = NDS.sanitizeConfig(cfg);
-  await chrome.storage.sync.set({ [NDS.STORAGE_KEY]: clean });
+  const limit = NDS.ruleLimitError(clean);
+  if (limit) throw configWriteError("rule_limit", limit);
+  try {
+    await chrome.storage.sync.set({ [NDS.STORAGE_KEY]: clean });
+  } catch (err) {
+    throw configWriteError(
+      "storage_write_failed",
+      NDS.describeStorageError(err, Object.keys(clean.rules).length)
+    );
+  }
   cachedConfig = clean;
   return clean;
+}
+
+/* A config change from a keyboard shortcut failed: nobody is waiting for a reply, so mark the
+ * active tab's badge with "!" and put the reason in its tooltip until the next badge update. */
+async function reportShortcutFailure(err) {
+  NDS.logDebug("shortcut save", err);
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (!tab || typeof tab.id !== "number") return;
+    tabBadgeKeys.delete(tab.id);
+    await Promise.all([
+      chrome.action.setBadgeText({ tabId: tab.id, text: "!" }),
+      chrome.action.setBadgeBackgroundColor({ tabId: tab.id, color: "#dc2626" }),
+      chrome.action.setTitle({ tabId: tab.id, title: `Native Dark Selector — Could not save: ${errorMessage(err)}` })
+    ]);
+  } catch (badgeErr) {
+    NDS.logDebug("reportShortcutFailure", badgeErr);
+  }
 }
 
 /* Sanitized config for tab events (badges, active-tab pushes), kept current by saveConfig and
@@ -870,11 +911,17 @@ function connectNativeBridge(forceRetry) {
             result
           });
         } catch (err) {
+          // rule_limit / storage_write_failed: nothing was saved, and the host reports the
+          // refusal to the agent instead of keeping the change as a pending offline edit.
           postToNative({
             type: "command_result",
             reqId: msg.reqId,
             ok: false,
-            result: { ok: false, error: "execution_error", message: String(err && err.message ? err.message : err) }
+            result: {
+              ok: false,
+              error: err && typeof err.code === "string" ? err.code : "execution_error",
+              message: errorMessage(err)
+            }
           });
         }
       }
@@ -1021,7 +1068,16 @@ chrome.permissions.onRemoved.addListener((perms) => {
  * ------------------------------------------------------------------------- */
 
 chrome.runtime.onInstalled.addListener(async () => {
-  const cfg = await enqueueConfigTask(async () => saveConfig(await loadConfig()));
+  const cfg = await enqueueConfigTask(async () => {
+    const loaded = await loadConfig();
+    try {
+      return await saveConfig(loaded);
+    } catch (err) {
+      // Still register styles and refresh tabs from what is stored.
+      NDS.logDebug("onInstalled save", err);
+      return loaded;
+    }
+  });
   await Promise.all([syncStaticStyles(cfg), broadcastAndRefreshAllTabs(cfg)]);
   startNativeBridge(true);
 });
@@ -1080,7 +1136,7 @@ chrome.commands.onCommand.addListener((command) => {
     return enqueueConfigTask(async () => {
       const cfg = await loadConfig();
       await saveConfig({ ...cfg, enabled: !cfg.enabled });
-    });
+    }).catch(reportShortcutFailure);
   }
 
   if (command === "toggle-site") {
@@ -1090,7 +1146,7 @@ chrome.commands.onCommand.addListener((command) => {
       const host = NDS.normalizeHost(tab.url || "");
       if (!host) return;
       await saveConfig(NDS.computeToggledRule(await loadConfig(), host));
-    });
+    }).catch(reportShortcutFailure);
   }
   return undefined;
 });
@@ -1155,7 +1211,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // is now (not to the popup's possibly older copy).
     enqueueConfigTask(async () => saveConfig(applyConfigPatch(await loadConfig(), msg.patch))).then(
       (config) => sendResponse({ ok: true, config }),
-      (err) => sendResponse({ ok: false, error: String(err && err.message ? err.message : err) })
+      (err) => sendResponse({ ok: false, error: errorMessage(err) })
     );
     return true;
   }

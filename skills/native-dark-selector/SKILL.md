@@ -26,7 +26,7 @@ Use this skill whenever the user wants to inspect, customize, troubleshoot, or b
 - **Remove an override back to global default:** `nds_remove_site_rule(site="...")` (or `rule="auto"`)
 - **Switch global strategy:** `nds_set_global_mode(mode="blocklist" | "allowlist")`
 - **Temporarily pause/resume all dark mode:** `nds_set_paused(action="pause" | "resume" | "toggle")`
-- **Batch edit / backup / restore:** `nds_export_rules`, `nds_bulk_rules(strategy="merge" | "replace", ...)`
+- **Batch edit / backup / restore:** `nds_export_rules`, `nds_bulk_rules(strategy="merge" | "replace", ...)`. To change more than one or two sites, use one `nds_bulk_rules` call instead of looping `nds_set_site_mode`: every call is a Chrome sync write, and Chrome allows about 120 writes a minute. The rule set is capped at 2000 rules (about 90 KB, Chrome sync's quota); a change past that is refused with error `rule_limit`.
 - **1-call presets:** `nds_preset(preset="dark_everywhere_safe" | "allowlist_minimal" | "pause_all" | "resume_all" | "reset_defaults")`
 
 ## Safety Guardrails

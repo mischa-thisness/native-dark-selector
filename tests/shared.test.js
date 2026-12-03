@@ -221,3 +221,26 @@ test("compileStaticStyleScripts registers nothing while paused and skips non-pat
     ]
   );
 });
+
+test("ruleLimitError enforces MAX_RULES and MAX_RULES_BYTES", () => {
+  const rules = {};
+  for (let i = 0; i < NDS.MAX_RULES; i++) rules[`site${i}.example`] = "dark";
+  assert.strictEqual(NDS.ruleLimitError({ rules }), null);
+  rules["extra.example"] = "light";
+  assert.match(NDS.ruleLimitError({ rules }), /Too many site rules \(2001\)/);
+  const big = {};
+  const label = "a".repeat(60);
+  for (let i = 0; i < 800; i++) big[`${label}.${i}.${label}.example`] = "force";
+  assert.ok(NDS.rulesStorageBytes(big) > NDS.MAX_RULES_BYTES);
+  assert.match(NDS.ruleLimitError({ rules: big }), /^Storage quota exceeded \(800 rules\)/);
+  assert.strictEqual(NDS.rulesStorageBytes({ "a.com": "dark" }), JSON.stringify({ "a.com": "dark" }).length - 1);
+});
+
+test("describeStorageError names quota and write-rate failures", () => {
+  assert.strictEqual(
+    NDS.describeStorageError(new Error("QUOTA_BYTES_PER_ITEM quota exceeded"), 3),
+    "Storage quota exceeded (3 rules): QUOTA_BYTES_PER_ITEM quota exceeded"
+  );
+  assert.match(NDS.describeStorageError(new Error("MAX_WRITE_OPERATIONS_PER_MINUTE quota exceeded")), /write limit reached/);
+  assert.strictEqual(NDS.describeStorageError("boom"), "boom");
+});

@@ -141,5 +141,53 @@ class ReconcileOnHello(TempEngineCase):
         self.assertIsNone(st["pending"])
 
 
+class RuleLimits(TempEngineCase):
+    """The rule set stays within what chrome.storage.sync can hold (MAX_RULES, MAX_RULES_BYTES)."""
+
+    def _fill(self, count: int) -> None:
+        ok, res = self.engine.execute_tool(
+            "nds_bulk_rules", {"rules": {f"site{i}.example": "dark" for i in range(count)}}
+        )
+        self.assertTrue(ok, res)
+
+    def test_bulk_rules_refuses_a_result_over_the_rule_count(self) -> None:
+        self._fill(nds.MAX_RULES - 1)
+        ok, res = self.engine.execute_tool("nds_bulk_rules", {"rules": {"a.example": "light", "b.example": "light"}})
+        self.assertFalse(ok)
+        self.assertEqual(res["error"], "rule_limit")
+        self.assertEqual(res["total_rules"], nds.MAX_RULES + 1)
+        self.assertEqual(len(self.engine.load_state()["rules"]), nds.MAX_RULES - 1, "nothing may be saved")
+        ok, res = self.engine.execute_tool("nds_bulk_rules", {"rules": {"a.example": "light"}})
+        self.assertTrue(ok, res)
+
+    def test_bulk_rules_refuses_a_result_over_the_byte_budget(self) -> None:
+        long_label = "a" * 60
+        rules = {f"{long_label}.{i}.{long_label}.example": "force" for i in range(800)}
+        self.assertGreater(nds.rules_storage_bytes(rules), nds.MAX_RULES_BYTES)
+        ok, res = self.engine.execute_tool("nds_bulk_rules", {"rules": rules})
+        self.assertFalse(ok)
+        self.assertEqual(res["error"], "rule_limit")
+        self.assertIn("Storage quota exceeded", res["message"])
+        self.assertEqual(self.engine.load_state()["rules"], {})
+
+    def test_bulk_rules_refuses_an_oversized_request_before_parsing_it(self) -> None:
+        ok, res = self.engine.execute_tool(
+            "nds_bulk_rules", {"remove": [f"x{i}.example" for i in range(nds.MAX_BULK_ENTRIES + 1)]}
+        )
+        self.assertFalse(ok)
+        self.assertEqual(res["error"], "bulk_request_too_large")
+
+    def test_set_site_mode_refuses_a_new_rule_past_the_limit_but_edits_existing_ones(self) -> None:
+        self._fill(nds.MAX_RULES)
+        ok, res = self.engine.execute_tool("nds_set_site_mode", {"site": "new.example", "rule": "light"})
+        self.assertFalse(ok)
+        self.assertEqual(res["error"], "rule_limit")
+        self.assertNotIn("new.example", self.engine.load_state()["rules"])
+        ok, res = self.engine.execute_tool("nds_set_site_mode", {"site": "site0.example", "rule": "light"})
+        self.assertTrue(ok, res)
+        ok, res = self.engine.execute_tool("nds_set_site_mode", {"site": "site1.example", "rule": "auto"})
+        self.assertTrue(ok, res)
+
+
 if __name__ == "__main__":
     unittest.main()

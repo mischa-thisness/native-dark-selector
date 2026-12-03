@@ -229,3 +229,40 @@ test("badges are skipped when unchanged, re-applied on a new page load, and use 
   await activate();
   assert.strictEqual(bg.actionCalls.length, 5, "a closed tab's badge key was kept");
 });
+
+test("a native command over the rule limit is refused with rule_limit and writes nothing", async () => {
+  const rules = {};
+  for (let i = 0; i < 2000; i++) rules[`site${i}.example`] = "dark";
+  const { bg, command } = await connectedBackground({ enabled: true, mode: "blocklist", rules });
+  const res = await command("set_site_mode", { host: "one-more.example", rule: "light" });
+  assert.strictEqual(res.ok, false);
+  assert.strictEqual(res.result.error, "rule_limit");
+  assert.match(res.result.message, /Too many site rules \(2001\)/);
+  assert.strictEqual(Object.keys(bg.stored.sync[STORAGE_KEY].rules).length, 2000);
+});
+
+test("a write Chrome refuses is reported as storage_write_failed with a readable message", async () => {
+  const { bg, command } = await connectedBackground({ enabled: true, mode: "blocklist", rules: {} });
+  bg.control.failSyncSet = true;
+  const res = await command("set_site_mode", { host: "a.example", rule: "dark" });
+  assert.strictEqual(res.ok, false);
+  assert.strictEqual(res.result.error, "storage_write_failed");
+  assert.match(res.result.message, /^Storage quota exceeded \(1 rule\): /);
+});
+
+test("a keyboard shortcut whose write fails marks the active tab instead of rejecting unhandled", async () => {
+  const bg = loadBackground({ tabs: [{ id: 7, url: "https://site.example/", active: true }] });
+  bg.stored.sync[STORAGE_KEY] = { enabled: true, mode: "blocklist", rules: {} };
+  await settle();
+  bg.control.failSyncSet = true;
+  bg.actionCalls.length = 0;
+  for (const command of ["toggle-site", "toggle-global"]) {
+    const results = bg.events.command.listeners.map((fn) => fn(command));
+    await Promise.all(results); // must resolve, not reject
+  }
+  const texts = bg.actionCalls.filter((c) => c.method === "setBadgeText").map((c) => c.details.text);
+  assert.deepStrictEqual(texts, ["!", "!"]);
+  const title = bg.actionCalls.find((c) => c.method === "setTitle").details.title;
+  assert.match(title, /Could not save: Storage quota exceeded/);
+  assert.deepStrictEqual(bg.stored.sync[STORAGE_KEY], { enabled: true, mode: "blocklist", rules: {} });
+});

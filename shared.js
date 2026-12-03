@@ -117,6 +117,52 @@
     return cfg;
   }
 
+  /* Rule-set limits. chrome.storage.sync holds at most 102,400 bytes in all, so the rule map is
+   * kept below that and an oversized write is refused here with a clear message instead of by
+   * Chrome. mcp/native_dark_mcp.py enforces the same limits (MAX_RULES, MAX_RULES_BYTES). */
+  const MAX_RULES = 2000;
+  const MAX_RULES_BYTES = 90000;
+
+  /* Approximate stored size of a rule map: '"host":"rule",' per entry. */
+  function rulesStorageBytes(rules) {
+    let bytes = 0;
+    if (rules && typeof rules === "object") {
+      for (const [host, rule] of Object.entries(rules)) bytes += host.length + String(rule).length + 6;
+    }
+    return bytes;
+  }
+
+  /* A message when config.rules exceeds MAX_RULES or MAX_RULES_BYTES, else null. */
+  function ruleLimitError(config) {
+    const rules = config && config.rules && typeof config.rules === "object" ? config.rules : {};
+    const count = Object.keys(rules).length;
+    if (count > MAX_RULES) {
+      return `Too many site rules (${count}); the limit is ${MAX_RULES}. Remove some rules and try again.`;
+    }
+    const bytes = rulesStorageBytes(rules);
+    if (bytes > MAX_RULES_BYTES) {
+      return (
+        `Storage quota exceeded (${count} rules): the rules need about ${Math.ceil(bytes / 1000)} KB ` +
+        `and Chrome sync allows ${MAX_RULES_BYTES / 1000} KB. Remove some rules and try again.`
+      );
+    }
+    return null;
+  }
+
+  /* User-facing text for a rejected chrome.storage write. ruleCount is the size of the rule
+   * set that was being saved (optional). */
+  function describeStorageError(err, ruleCount) {
+    const raw = String(err && err.message ? err.message : err || "unknown error");
+    const n = typeof ruleCount === "number" ? ` (${ruleCount} rule${ruleCount === 1 ? "" : "s"})` : "";
+    if (/MAX_WRITE_OPERATIONS_PER_(MINUTE|HOUR)/i.test(raw)) {
+      return `Chrome sync write limit reached${n}: too many changes in a short time. Wait a minute and try again, or make the changes in one batch.`;
+    }
+    if (/QUOTA_BYTES|MAX_ITEMS|quota/i.test(raw)) {
+      return `Storage quota exceeded${n}: ${raw}`;
+    }
+    return raw;
+  }
+
   function isPlainObject(value) {
     return Boolean(value) && typeof value === "object" && !Array.isArray(value);
   }
@@ -332,6 +378,11 @@
     normalizeHost,
     isProtectedUrl,
     sanitizeConfig,
+    MAX_RULES,
+    MAX_RULES_BYTES,
+    rulesStorageBytes,
+    ruleLimitError,
+    describeStorageError,
     extractImportConfig,
     findMatchingRule,
     resolveEffectiveAction,

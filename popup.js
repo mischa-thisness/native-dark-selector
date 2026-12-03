@@ -233,6 +233,11 @@
         return;
       }
       const incoming = NDS.sanitizeConfig(source);
+      const limit = NDS.ruleLimitError(incoming);
+      if (limit) {
+        siteNote.textContent = `Import refused: ${limit} Nothing was changed.`;
+        return;
+      }
       const currentCount = Object.keys(config.rules).length;
       const incomingCount = Object.keys(incoming.rules).length;
       const skipped = Object.keys(source.rules).length - incomingCount;
