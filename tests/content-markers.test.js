@@ -1,5 +1,6 @@
 /* Runs content.js against a tiny fake DOM and checks that the elements it adds or rewrites
- * carry no identifying id or data-* attribute a page could look for. Run: node --test tests/ */
+ * carry no identifying id or data-* attribute a page could look for, and that a replaced or
+ * orphaned copy stops acting. Run: node --test tests/ */
 "use strict";
 
 const test = require("node:test");
@@ -112,7 +113,8 @@ function makeDom() {
   return { document, html, head };
 }
 
-function makeContext(dom, cfg, href) {
+function makeContext(dom, initialCfg, href) {
+  let cfg = initialCfg;
   const messageListeners = [];
   const storageListeners = [];
   const observers = [];
@@ -123,11 +125,15 @@ function makeContext(dom, cfg, href) {
     location: { href },
     getComputedStyle: () => ({ colorScheme: "" }),
     MutationObserver: class {
-      constructor() {
+      constructor(callback) {
+        this.callback = callback;
+        this.disconnected = false;
         observers.push(this);
       }
       observe() {}
-      disconnect() {}
+      disconnect() {
+        this.disconnected = true;
+      }
     },
     chrome: {
       runtime: {
@@ -156,7 +162,10 @@ function makeContext(dom, cfg, href) {
   const storageChange = (newCfg) => {
     for (const fn of storageListeners) fn({ [STORAGE_KEY]: { newValue: newCfg } }, "sync");
   };
-  return { inject, apply, storageChange, observers };
+  const setStoredConfig = (next) => {
+    cfg = next;
+  };
+  return { context, inject, apply, storageChange, setStoredConfig, observers, messageListeners };
 }
 
 function attrNames(el) {
@@ -239,4 +248,61 @@ test("a config change that leaves this frame's action unchanged is not re-applie
   // A change that does affect this frame is still applied.
   ctx.storageChange({ ...forceCfg, rules: { "example.com": "light" } });
   assert.match(dom.document.querySelectorAll("style")[0].textContent, /only light/);
+});
+
+function siteMeta(dom, content) {
+  const meta = new FakeElement("meta");
+  meta.setAttribute("name", "color-scheme");
+  meta.setAttribute("content", content);
+  dom.head.appendChild(meta);
+  return meta;
+}
+
+const FORCE_CFG = { enabled: true, mode: "blocklist", rules: { "example.com": "force" } };
+const AUTO_CFG = { enabled: true, mode: "blocklist", rules: {} };
+
+test("a re-injected copy retires the earlier one: its force observer stops rewriting metas", () => {
+  const dom = makeDom();
+  const site = siteMeta(dom, "only light");
+  const ctx = makeContext(dom, FORCE_CFG, "https://example.com/");
+  ctx.inject();
+  assert.strictEqual(site.getAttribute("content"), "light");
+  const oldObserver = ctx.observers[0];
+
+  // The user switched the site to Auto; a new copy is injected (install/update fallback).
+  ctx.setStoredConfig(AUTO_CFG);
+  ctx.inject();
+  assert.strictEqual(oldObserver.disconnected, true, "the earlier copy's observer was disconnected");
+  assert.strictEqual(site.getAttribute("content"), "only light", "the new copy restored the site meta");
+
+  // A late mutation callback from the old observer must not suppress the meta again.
+  oldObserver.callback([]);
+  assert.strictEqual(site.getAttribute("content"), "only light");
+
+  // Only the live copy answers messages.
+  const answers = [];
+  for (const fn of ctx.messageListeners) {
+    fn({ type: "APPLY_CONFIG", action: "native-dark" }, { id: EXT_ID }, (r) => answers.push(r));
+  }
+  assert.strictEqual(answers.length, 1);
+  assert.strictEqual(ctx.observers.length, 1, "native-dark starts no observer");
+});
+
+test("an orphaned copy (extension reloaded) tears down instead of rewriting site metas", () => {
+  const dom = makeDom();
+  const site = siteMeta(dom, "dark");
+  const ctx = makeContext(dom, FORCE_CFG, "https://example.com/");
+  ctx.inject();
+  assert.strictEqual(site.getAttribute("content"), "light");
+  assert.strictEqual(dom.document.querySelectorAll("style").length, 1);
+
+  // Chrome clears chrome.runtime.id in a copy whose extension context was invalidated.
+  ctx.context.chrome.runtime.id = undefined;
+  site.setAttribute("content", "dark");
+  ctx.observers[0].callback([]);
+  assert.strictEqual(ctx.observers[0].disconnected, true);
+  assert.strictEqual(site.getAttribute("content"), "dark", "the orphan no longer suppresses the meta");
+  assert.strictEqual(dom.document.querySelectorAll("style").length, 0, "the orphan removed its override");
+  ctx.storageChange(FORCE_CFG);
+  assert.strictEqual(site.getAttribute("content"), "dark", "storage changes are ignored after teardown");
 });

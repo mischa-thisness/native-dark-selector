@@ -185,6 +185,24 @@ test("install or update still pushes the resolved action to every open tab", asy
   assert.deepStrictEqual(byTab, { 1: "native-dark", 2: "opt-out", 3: "native-dark" });
 });
 
+test("install injects the content script only into tabs where none is listening", async () => {
+  const bg = loadBackground({
+    tabs: [
+      { id: 1, url: "https://a.example/", active: true },
+      // Open before install: no content script answers.
+      { id: 2, url: "https://b.example/", sendMessageError: "Could not establish connection. Receiving end does not exist." },
+      // Mid-navigation: a content script exists but the port closed; injecting would duplicate it.
+      { id: 3, url: "https://c.example/", sendMessageError: "The message port closed before a response was received." },
+      // Not a web page: never injected.
+      { id: 4, url: "file:///tmp/x.html", sendMessageError: "Could not establish connection. Receiving end does not exist." }
+    ]
+  });
+  await Promise.all(bg.events.onInstalled.listeners.map((fn) => fn({ reason: "install" })));
+  assert.deepStrictEqual(bg.injections, [
+    { target: { tabId: 2, allFrames: true }, files: ["shared.js", "content.js"] }
+  ]);
+});
+
 test("badges are skipped when unchanged, re-applied on a new page load, and use 16/32 px icons", async () => {
   const bg = loadBackground({ tabs: THREE_TABS });
   bg.stored.sync[STORAGE_KEY] = { enabled: true, mode: "blocklist", rules: {} };

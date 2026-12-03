@@ -338,6 +338,13 @@ function badgeStateFor(url, cfg) {
   return { icon: activeIcon ? "on" : "off", text: badgeText, bg: badgeBg, title };
 }
 
+/* chrome.tabs.sendMessage rejects with "Could not establish connection. Receiving end does not
+ * exist." when no frame of the tab has a listener, i.e. no content script is loaded. */
+function isNoReceiverError(err) {
+  const message = err && typeof err.message === "string" ? err.message : String(err || "");
+  return /receiving end does not exist|could not establish connection/i.test(message);
+}
+
 async function applyToTab(tab, cfg) {
   await updateTabBadge(tab, cfg);
   if (!tab || typeof tab.id !== "number" || NDS.isProtectedUrl(tab.url || "")) return;
@@ -353,9 +360,12 @@ async function applyToTab(tab, cfg) {
       topHostname: host
     });
   } catch (err) {
-    // Tab was already open before extension load; inject content script live so no reload is needed
+    // Tab was already open before extension load; inject content script live so no reload is needed.
+    // Only when no content script answered at all: any other failure (a frame navigating away,
+    // a port closed mid-load) means a copy is or soon will be running, and a second injection
+    // would only stack another instance on top of it.
     NDS.logDebug("applyToTab sendMessage", err);
-    if (/^https?:\/\//i.test(tab.url || "")) {
+    if (/^https?:\/\//i.test(tab.url || "") && isNoReceiverError(err)) {
       try {
         await chrome.scripting.executeScript({
           target: { tabId: tab.id, allFrames: true },

@@ -15,12 +15,18 @@
    * added. A site meta's original content is kept the same way instead of in an attribute. */
   const OWNED = Symbol.for("native-dark-selector.owned");
   const SAVED_CONTENT = Symbol.for("native-dark-selector.saved-content");
+  /* The live copy of this script in this world. A copy injected later (the install/update
+   * fallback, or an injection racing the manifest one mid-navigation) replaces it, and the
+   * earlier copy retires: its observer stops and its listeners ignore everything. */
+  const INSTANCE = Symbol.for("native-dark-selector.instance");
   const COLOR_SCHEME_META = 'meta[name="color-scheme" i]';
 
   let currentAction = null;
   let forceObserver = null;
   let smartChecked = false;
   let topHostname = null;
+  let retired = false;
+  const instanceToken = {};
 
   const OPTOUT_CSS = ":root, html, body, *, *::before, *::after { color-scheme: only light !important; }";
   const FORCE_DARK_CSS = ":root, html, body, *, *::before, *::after { color-scheme: normal !important; }";
@@ -79,6 +85,7 @@
   // Re-pin our stylesheet at the end of <html> once parsing finishes so late <style> tags never override it
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => {
+      if (!isLive()) return;
       const el = getInjectedStyle();
       if (el && document.documentElement && document.documentElement.lastElementChild !== el) {
         document.documentElement.appendChild(el);
@@ -140,6 +147,7 @@
     stopForceObserver();
     if (!document.documentElement) return;
     forceObserver = new MutationObserver(() => {
+      if (!isLive()) return;
       if (currentAction === "force-dark") {
         suppressOptOutSiteMetas();
       }
@@ -150,6 +158,45 @@
       attributes: true,
       attributeFilter: ["content"]
     });
+  }
+
+  function extensionContextAlive() {
+    try {
+      // chrome.runtime.id becomes undefined once the extension is reloaded, updated or removed.
+      return Boolean(chrome.runtime && chrome.runtime.id);
+    } catch (err) {
+      return false;
+    }
+  }
+
+  /* Stop for good. orphaned: the extension context is gone and no newer copy took over in this
+   * world, so undo what this copy did instead of leaving site metas rewritten with nobody to
+   * restore them. A copy replaced by a newer one leaves the shared elements to its successor. */
+  function retire(orphaned) {
+    if (retired) return;
+    retired = true;
+    stopForceObserver();
+    currentAction = null;
+    if (orphaned) {
+      restoreSuppressedSiteMetas();
+      removeInjectedStyle();
+      removeInjectedMeta();
+    }
+  }
+
+  /* True while this copy is the one that should act; retires it on the first call after it has
+   * been replaced or orphaned. Every observer and listener callback checks this first. */
+  function isLive() {
+    if (retired) return false;
+    if (globalThis[INSTANCE] !== instanceToken) {
+      retire(false);
+      return false;
+    }
+    if (!extensionContextAlive()) {
+      retire(true);
+      return false;
+    }
+    return true;
   }
 
   function pageDeclaresNativeDarkScheme() {
@@ -226,7 +273,7 @@
   }
 
   function onSmartDomReady() {
-    if (currentAction !== "smart-opt-out" || smartChecked) return;
+    if (!isLive() || currentAction !== "smart-opt-out" || smartChecked) return;
     smartChecked = true;
     if (pageDeclaresNativeDarkScheme()) {
       // Site natively supports dark mode (color-scheme: dark / light dark).
@@ -261,9 +308,22 @@
     applyIfChanged(action);
   }
 
+  // 0. Become the live copy in this world and retire any earlier one right away, so its force
+  //    observer cannot keep rewriting site metas behind this copy's back.
+  instanceToken.retire = () => retire(false);
+  const previousInstance = globalThis[INSTANCE];
+  globalThis[INSTANCE] = instanceToken;
+  if (previousInstance && typeof previousInstance.retire === "function") {
+    try {
+      previousInstance.retire();
+    } catch (err) {
+      NDS.logDebug("content: retire previous copy", err);
+    }
+  }
+
   // 1. Initial load from chrome.storage.sync (fast path at document_start)
   chrome.storage.sync.get(NDS.STORAGE_KEY, (res) => {
-    if (chrome.runtime.lastError) return;
+    if (chrome.runtime.lastError || !isLive()) return;
     const cfg = NDS.sanitizeConfig(res && res[NDS.STORAGE_KEY]);
     applyFromConfig(cfg);
   });
@@ -272,7 +332,7 @@
   if (window.top !== window) {
     try {
       chrome.runtime.sendMessage({ type: "GET_TOP_HOST" }, (resp) => {
-        if (chrome.runtime.lastError || !resp || !resp.hostname) return;
+        if (chrome.runtime.lastError || !resp || !resp.hostname || !isLive()) return;
         topHostname = resp.hostname;
         applyResolvedAction(resp.action);
       });
@@ -284,7 +344,7 @@
 
   // 3. Live sync whenever settings change in popup, keyboard shortcut, or peer machine Chrome Sync
   chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== "sync" || !changes[NDS.STORAGE_KEY]) return;
+    if (areaName !== "sync" || !changes[NDS.STORAGE_KEY] || !isLive()) return;
     const cfg = NDS.sanitizeConfig(changes[NDS.STORAGE_KEY].newValue);
     applyFromConfig(cfg);
   });
@@ -293,6 +353,8 @@
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || typeof msg !== "object") return;
     if (!sender || sender.id !== chrome.runtime.id) return;
+    // A replaced copy stays silent so the live copy is the one that answers.
+    if (!isLive()) return;
     if (msg.type === "APPLY_CONFIG") {
       if (typeof msg.topHostname === "string" && msg.topHostname) topHostname = msg.topHostname;
       applyResolvedAction(msg.action);

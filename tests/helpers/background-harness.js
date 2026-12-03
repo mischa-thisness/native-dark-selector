@@ -23,7 +23,8 @@ function makeEvent() {
 
 /* options.grantedPermissions: permissions granted at load (e.g. ["nativeMessaging"]).
  * options.failSyncSet: chrome.storage.sync.set rejects (quota) while this is true.
- * options.tabs: open tabs ({ id, url, active }) returned by chrome.tabs.query.
+ * options.tabs: open tabs ({ id, url, active }) returned by chrome.tabs.query. A tab with a
+ * sendMessageError string makes chrome.tabs.sendMessage to it reject with that message.
  * options.fakeTimers: background.js gets a setTimeout that only records callbacks; the test
  * runs them with timers.runNext() (used to step through reconnect backoff without waiting). */
 function loadBackground(options) {
@@ -48,6 +49,7 @@ function loadBackground(options) {
   const tabs = (opts.tabs || []).map((t) => ({ ...t }));
   const tabMessages = []; // { tabId, msg } for every chrome.tabs.sendMessage
   const actionCalls = []; // { method, details } for every chrome.action call
+  const injections = []; // details of every chrome.scripting.executeScript call
   const control = { failSyncSet: Boolean(opts.failSyncSet) };
 
   function storageArea(name) {
@@ -161,6 +163,8 @@ function loadBackground(options) {
       },
       async sendMessage(tabId, msg) {
         tabMessages.push({ tabId, msg: JSON.parse(JSON.stringify(msg)) });
+        const tab = tabs.find((t) => t.id === tabId);
+        if (tab && tab.sendMessageError) throw new Error(tab.sendMessageError);
         return { ok: true };
       },
       async reload() {},
@@ -173,6 +177,12 @@ function loadBackground(options) {
       onRemoved: events.tabsRemoved
     },
     commands: { onCommand: events.command },
+    scripting: {
+      async executeScript(details) {
+        injections.push(JSON.parse(JSON.stringify(details)));
+        return [];
+      }
+    },
     action: Object.fromEntries(
       ["setIcon", "setBadgeText", "setBadgeBackgroundColor", "setBadgeTextColor", "setTitle"].map((method) => [
         method,
@@ -237,6 +247,7 @@ function loadBackground(options) {
     tabs,
     tabMessages,
     actionCalls,
+    injections,
     granted,
     control,
     syncConnectNative,
