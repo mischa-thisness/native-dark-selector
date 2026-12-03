@@ -25,7 +25,6 @@ let bridgeConfigErrors = [];
 const bridgeStatusWaiters = [];
 let reconnectTimer = null;
 let reconnectAttempt = 0;
-let suppressNextStorageSync = false;
 // Active-tab pushes are debounced and skipped when the host already has the same snapshot.
 const ACTIVE_TAB_PUSH_DELAY_MS = 250;
 let activeTabPushTimer = null;
@@ -63,11 +62,8 @@ async function loadConfig() {
   return NDS.sanitizeConfig(res && res[NDS.STORAGE_KEY]);
 }
 
-async function saveConfig(cfg, opts) {
+async function saveConfig(cfg) {
   const clean = NDS.sanitizeConfig(cfg);
-  if (opts && opts.fromNative) {
-    suppressNextStorageSync = true;
-  }
   await chrome.storage.sync.set({ [NDS.STORAGE_KEY]: clean });
   return clean;
 }
@@ -366,7 +362,7 @@ async function executeNativeCommand(command, payload) {
     } else {
       nextRules[host] = rule;
     }
-    const next = await saveConfig({ ...cfg, rules: nextRules }, { fromNative: true });
+    const next = await saveConfig({ ...cfg, rules: nextRules });
     await broadcastAndRefreshAllTabs(next);
     const reloadedTabs = args.reload_tabs ? await reloadMatchingTabs([host]) : 0;
     const activeTab = await getActiveTabSnapshot(next);
@@ -389,7 +385,7 @@ async function executeNativeCommand(command, payload) {
     const existed = Object.prototype.hasOwnProperty.call(cfg.rules, host);
     const nextRules = { ...cfg.rules };
     delete nextRules[host];
-    const next = await saveConfig({ ...cfg, rules: nextRules }, { fromNative: true });
+    const next = await saveConfig({ ...cfg, rules: nextRules });
     await broadcastAndRefreshAllTabs(next);
     const reloadedTabs = args.reload_tabs ? await reloadMatchingTabs([host]) : 0;
     const activeTab = await getActiveTabSnapshot(next);
@@ -413,7 +409,7 @@ async function executeNativeCommand(command, payload) {
     if (mode !== "blocklist" && mode !== "allowlist") {
       return { ok: false, error: "invalid_mode", message: "Mode must be blocklist or allowlist." };
     }
-    const next = await saveConfig({ ...cfg, mode }, { fromNative: true });
+    const next = await saveConfig({ ...cfg, mode });
     await broadcastAndRefreshAllTabs(next);
     const activeTab = await getActiveTabSnapshot(next);
     return { ok: true, mode, config: next, activeTab };
@@ -429,7 +425,7 @@ async function executeNativeCommand(command, payload) {
       else if (action === "resume") nextEnabled = true;
       else nextEnabled = !cfg.enabled;
     }
-    const next = await saveConfig({ ...cfg, enabled: nextEnabled }, { fromNative: true });
+    const next = await saveConfig({ ...cfg, enabled: nextEnabled });
     await broadcastAndRefreshAllTabs(next);
     const activeTab = await getActiveTabSnapshot(next);
     return { ok: true, enabled: next.enabled, paused: !next.enabled, config: next, activeTab };
@@ -470,7 +466,7 @@ async function executeNativeCommand(command, payload) {
       }
     }
 
-    const next = await saveConfig({ enabled: nextEnabled, mode: nextMode, rules: nextRules }, { fromNative: true });
+    const next = await saveConfig({ enabled: nextEnabled, mode: nextMode, rules: nextRules });
     await broadcastAndRefreshAllTabs(next);
     // Reload only hosts whose rule actually changed, for 'replace' too (never every tab).
     const reloadedTabs = args.reload_tabs
@@ -481,14 +477,14 @@ async function executeNativeCommand(command, payload) {
   }
 
   if (command === "reset_rules") {
-    const next = await saveConfig({ enabled: true, mode: "blocklist", rules: {} }, { fromNative: true });
+    const next = await saveConfig({ enabled: true, mode: "blocklist", rules: {} });
     await broadcastAndRefreshAllTabs(next);
     const activeTab = await getActiveTabSnapshot(next);
     return { ok: true, config: next, activeTab };
   }
 
   if (command === "apply_config") {
-    const next = await saveConfig(args.config || args, { fromNative: true });
+    const next = await saveConfig(args.config || args);
     await broadcastAndRefreshAllTabs(next);
     // reload_hosts (list): reload those hosts plus any whose rule changed against the live
     // config. The older reload_tabs flag maps to the changed hosts only. Neither reloads
@@ -744,10 +740,9 @@ chrome.storage.onChanged.addListener(async (changes, areaName) => {
   if (areaName !== "sync" || !changes[NDS.STORAGE_KEY]) return;
   const cfg = NDS.sanitizeConfig(changes[NDS.STORAGE_KEY].newValue);
   await broadcastAndRefreshAllTabs(cfg);
-  if (suppressNextStorageSync) {
-    suppressNextStorageSync = false;
-    return;
-  }
+  // Every change is reported, including the ones a native command just wrote: the host ingests
+  // an identical config harmlessly, and Chrome fires no event for a write that changed nothing,
+  // so there is no echo to suppress.
   await pushStateSync(cfg, "storage_sync_changed");
 });
 

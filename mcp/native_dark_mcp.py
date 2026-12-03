@@ -1696,16 +1696,24 @@ class NdsEngine:
                 counts[v] += 1
         return counts
 
+    def refresh_from_chrome(self) -> bool:
+        """Pull Chrome's live config into state.json; False when the bridge is down or failed."""
+        if not self.is_bridge_connected():
+            return False
+        ok, resp = self._dispatch_chrome("get_status", {})
+        if not (ok and isinstance(resp, dict) and isinstance(resp.get("config"), dict)):
+            return False
+        self.ingest_chrome_sync(
+            resp["config"],
+            active_tab=resp.get("activeTab", _ACTIVE_TAB_UNSET),
+            extension_version=resp.get("extensionVersion"),
+            reason="chrome_refresh",
+        )
+        return True
+
     def build_status_payload(self, *, refresh: bool = False) -> Dict[str, Any]:
-        if refresh and self.is_bridge_connected():
-            ok, resp = self._dispatch_chrome("get_status", {})
-            if ok and isinstance(resp, dict) and isinstance(resp.get("config"), dict):
-                self.ingest_chrome_sync(
-                    resp["config"],
-                    active_tab=resp.get("activeTab", _ACTIVE_TAB_UNSET),
-                    extension_version=resp.get("extensionVersion"),
-                    reason="chrome_refresh",
-                )
+        if refresh:
+            self.refresh_from_chrome()
 
         st = self.load_state()
         checked = self.load_server_config_checked()
@@ -2091,6 +2099,9 @@ class NdsEngine:
                 reload_tabs = bool(params.get("reload_tabs"))
             else:
                 reload_tabs = bool(self.load_server_config().get("auto_reload_on_bulk", False))
+            # The whole config built here replaces Chrome's (apply_config), so start from
+            # Chrome's live config, not a state.json that may trail a change still in flight.
+            self.refresh_from_chrome()
             st = self.load_state()
             before = {"enabled": st["enabled"], "mode": st["mode"], "rules": dict(st["rules"])}
             old_rules = dict(st["rules"])
@@ -2262,6 +2273,8 @@ class NdsEngine:
                     "allowed": sorted(valid_presets),
                 }
 
+            # apply_config below replaces Chrome's whole config: build it from the live one.
+            self.refresh_from_chrome()
             st = self.load_state()
             before = {"enabled": st["enabled"], "mode": st["mode"], "rules": dict(st["rules"])}
             applied_desc = ""
@@ -4532,7 +4545,9 @@ def run_self_test() -> int:
                     engine.config_path.write_text(good_cfg_text, encoding="utf-8")
 
                 bulk_calls: List[Dict[str, Any]] = []
-                engine.attach_bridge(lambda c, p: (bulk_calls.append(p) or False, {"ok": False}), lambda: True)
+                engine.attach_bridge(
+                    lambda c, p: ((c == "apply_config" and bulk_calls.append(p)) or False, {"ok": False}), lambda: True
+                )
                 try:
                     engine.save_server_config({"auto_reload_on_bulk": True})
                     engine.execute_tool("nds_bulk_rules", {"rules": {"reload-default.example": "dark"}})
@@ -4568,6 +4583,29 @@ def run_self_test() -> int:
                     )
                 finally:
                     engine.attach_bridge(None, None)
+
+                # Presets and bulk edits replace Chrome's whole config, so they must start from
+                # Chrome's live config, not from a state.json that missed a user change.
+                with tempfile.TemporaryDirectory(prefix="nds-selftest-live-") as live_tmp:
+                    live_engine = NdsEngine(state_dir=Path(live_tmp), runtime_mode="http")
+                    chrome_cfg: Dict[str, Any] = {"enabled": True, "mode": "blocklist", "rules": {"user-popup.example": "light"}}
+
+                    def fake_chrome(command: str, payload: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+                        if command == "apply_config":
+                            chrome_cfg.clear()
+                            chrome_cfg.update(sanitize_extension_config(payload.get("config")))
+                        return True, {"ok": True, "config": copy.deepcopy(chrome_cfg)}
+
+                    live_engine.attach_bridge(fake_chrome, lambda: True)
+                    live_engine.execute_tool("nds_preset", {"preset": "pause_all"})
+                    live_engine.execute_tool("nds_bulk_rules", {"rules": {"agent.example": "dark"}})
+                    check(
+                        "nds_preset and nds_bulk_rules keep a Chrome-side change state.json had not seen yet",
+                        chrome_cfg.get("enabled") is False
+                        and chrome_cfg.get("rules") == {"user-popup.example": "light", "agent.example": "dark"}
+                        and live_engine.load_state()["rules"] == chrome_cfg["rules"],
+                        detail=repr(chrome_cfg),
+                    )
 
                 v6_server: Optional[NdsHttpServer] = None
                 try:
