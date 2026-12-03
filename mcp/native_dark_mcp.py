@@ -84,14 +84,29 @@ JSONRPC_SERVER_ERROR = -32001  # JSON-RPC implementation-defined server error (r
 
 # Server identity proof. Port 18435 is unprivileged, so whatever listens there may not be the
 # bridge. Before the stdio proxy sends the token, the server must answer a fresh client nonce
-# with HMAC-SHA256(token, IDENTITY_PROOF_LABEL + nonce): only a holder of the token can.
+# with HMAC-SHA256(token, IDENTITY_PROOF_LABEL + nonce + "|" + peer): only a holder of the
+# token can. `peer` is the client's address and port as the server sees the TCP connection,
+# so a proof fetched by a relay (an impostor that forwards the nonce to the real bridge over
+# its own connection) never matches the proxy's own socket address.
 IDENTITY_PATH = "/.well-known/nds-identity"
-IDENTITY_PROOF_LABEL = b"native-dark-selector/bridge-identity/v1:"
+IDENTITY_PROOF_LABEL = b"native-dark-selector/bridge-identity/v2:"
 IDENTITY_NONCE_RE = re.compile(r"^[0-9a-f]{32,128}$")
 
 
-def identity_proof(token: str, nonce: str) -> str:
-    return hmac.new(token.encode("utf-8"), IDENTITY_PROOF_LABEL + nonce.encode("ascii"), "sha256").hexdigest()
+def identity_peer(addr: Any) -> str:
+    """'ip|port' for a socket address tuple, normalized so both ends spell it the same way."""
+    try:
+        ip = ipaddress.ip_address(str(addr[0]).split("%", 1)[0])
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return f"{ip.compressed}|{int(addr[1])}"
+    except (ValueError, TypeError, IndexError):
+        return ""
+
+
+def identity_proof(token: str, nonce: str, peer: str) -> str:
+    msg = IDENTITY_PROOF_LABEL + nonce.encode("ascii") + b"|" + peer.encode("ascii", errors="replace")
+    return hmac.new(token.encode("utf-8"), msg, "sha256").hexdigest()
 
 # audit.log (state dir, owner-only): one JSON line per applied mutation. Rotated to
 # audit.log.1 once it passes this size, so at most twice this is kept.
@@ -1071,7 +1086,7 @@ ROUTES: Tuple[Route, ...] = (
     Route("GET", "/openapi.json", "OpenAPI 3.1.0 specification", "Full OpenAPI 3.1.0 specification",
           special="openapi", responses=(("200", "OpenAPI JSON"),), discovery=True),
     Route("GET", IDENTITY_PATH, "Prove the bridge holds the configured token (HMAC over a client nonce)",
-          "Server identity proof: `HMAC-SHA256(token, nonce)` for a client nonce, answered without the token "
+          "Server identity proof: `HMAC-SHA256(token, nonce, client address)` for a client nonce, answered without the token "
           "so the stdio proxy can verify the bridge before sending it",
           special="identity", query=(("nonce", {"type": "string", "pattern": "^[0-9a-f]{32,128}$"}, True),),
           responses=(("200", "Identity proof"), ("400", "Missing or malformed nonce")),
@@ -3074,15 +3089,18 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "bad_nonce", "message": "nonce must be 32-128 hex characters."})
             return
         token = str(self.engine.load_server_config().get("agent_remote_token") or "").strip()
+        # Bound to this TCP connection's client address, so a relayed proof is useless.
+        peer = identity_peer(self.client_address)
         self._send_json(
             200,
             {
                 "ok": True,
                 "name": SERVER_NAME,
                 "nonce": nonce,
+                "peer": peer,
                 "alg": "HMAC-SHA256",
                 # null when no token is configured: there is then no secret to prove.
-                "proof": identity_proof(token, nonce) if token else None,
+                "proof": identity_proof(token, nonce, peer) if token else None,
             },
         )
 
@@ -3294,7 +3312,8 @@ class LiveBridgeProxy:
         self._https = parts.scheme == "https"
         self._host = parts.hostname
         self._port = parts.port or (443 if self._https else 80)
-        if token and not self._https and not is_loopback_bind_host(self._host):
+        self._loopback = is_loopback_bind_host(self._host)
+        if token and not self._https and not self._loopback:
             raise ValueError(
                 f"refusing to send the bridge token over plain http to non-loopback host {self._host!r}; "
                 "use an https:// URL (TLS proxy) or a loopback address"
@@ -3364,8 +3383,17 @@ class LiveBridgeProxy:
             raw = resp.read(64 * 1024)
             body = json.loads(raw.decode("utf-8")) if resp.status == 200 and len(raw) < 64 * 1024 else None
             proof = body.get("proof") if isinstance(body, dict) else None
-            if not isinstance(proof, str) or not hmac.compare_digest(
-                proof.encode("utf-8"), identity_proof(self._token, nonce).encode("ascii")
+            if self._loopback and not self._https:
+                # Direct loopback TCP: the server sees exactly our socket address. A relay that
+                # fetched the proof over its own connection got it for a different peer.
+                peer = identity_peer(conn.sock.getsockname()) if conn.sock is not None else ""
+            else:
+                # Behind a TLS reverse proxy the server sees the proxy's address; TLS already
+                # authenticates the server, so accept the peer it reports.
+                reported = body.get("peer") if isinstance(body, dict) else None
+                peer = reported if isinstance(reported, str) and len(reported) <= 64 else ""
+            if not peer or not isinstance(proof, str) or not hmac.compare_digest(
+                proof.encode("utf-8"), identity_proof(self._token, nonce, peer).encode("ascii")
             ):
                 reason = f"HTTP {resp.status}, no valid proof"
             elif resp.will_close:
@@ -4659,8 +4687,9 @@ def run_self_test() -> int:
                 st, _, body = _http_call(base, "GET", f"{IDENTITY_PATH}?nonce={id_nonce}")
                 id_body = json.loads(body) if st == 200 else {}
                 check(
-                    "Identity proof is answered without the token and matches HMAC(token, nonce)",
-                    id_body.get("proof") == identity_proof("stdio-test-token", id_nonce),
+                    "Identity proof is answered without the token and matches HMAC(token, nonce, peer)",
+                    str(id_body.get("peer", "")).startswith("127.0.0.1|")
+                    and id_body.get("proof") == identity_proof("stdio-test-token", id_nonce, id_body["peer"]),
                     detail=repr((st, body)),
                 )
                 st, _, _ = _http_call(base, "GET", f"{IDENTITY_PATH}?nonce=xyz")
@@ -4730,6 +4759,63 @@ def run_self_test() -> int:
                     and b"impostor.example" not in imp_bytes
                     and "impostor.example" not in engine.load_state()["rules"],
                     detail=repr((outs, imp_bytes[:300])),
+                )
+
+                # A relay that forwards the nonce to the real bridge gets a proof bound to its own
+                # connection, which the proxy rejects: still no token and no request.
+                relay_seen: List[bytes] = []
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as relay_sock:
+                    relay_sock.bind(("127.0.0.1", 0))
+                    relay_sock.listen(4)
+                    relay_sock.settimeout(5.0)
+
+                    def relay() -> None:
+                        try:
+                            conn, _ = relay_sock.accept()
+                        except OSError:
+                            return
+                        with conn:
+                            conn.settimeout(2.0)
+                            data = b""
+                            try:
+                                while b"\r\n\r\n" not in data:
+                                    chunk = conn.recv(4096)
+                                    if not chunk:
+                                        break
+                                    data += chunk
+                                target = data.split(b" ", 2)[1].decode("ascii")
+                                _, _, real_body = _http_call(base, "GET", target)
+                                reply = real_body.encode("utf-8")
+                                conn.sendall(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                                    + str(len(reply)).encode("ascii") + b"\r\n\r\n" + reply
+                                )
+                                conn.settimeout(0.5)
+                                while True:
+                                    chunk = conn.recv(4096)
+                                    if not chunk:
+                                        break
+                                    data += chunk
+                            except (OSError, IndexError, ValueError):
+                                pass
+                            relay_seen.append(data)
+
+                    relay_thread = threading.Thread(target=relay, daemon=True)
+                    relay_thread.start()
+                    outs = run_stdio(
+                        [set_site(13, "relay.example")],
+                        LiveBridgeProxy(f"http://127.0.0.1:{relay_sock.getsockname()[1]}", "stdio-test-token"),
+                    )
+                    relay_thread.join(timeout=5.0)
+                relay_bytes = b"".join(relay_seen)
+                check(
+                    "A relay that forwards the nonce to the real bridge still gets neither the token nor the request",
+                    len(outs) == 1 and outs[0]["id"] == 13
+                    and outs[0]["error"]["data"]["error"] == "bridge_identity_unverified"
+                    and IDENTITY_PATH.encode("ascii") in relay_bytes
+                    and b"stdio-test-token" not in relay_bytes and b"Authorization" not in relay_bytes
+                    and "relay.example" not in engine.load_state()["rules"],
+                    detail=repr((outs, relay_bytes[:300])),
                 )
 
                 url_refusals = []
