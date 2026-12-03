@@ -1,6 +1,7 @@
 /* Runs content.js against a tiny fake DOM and checks that the elements it adds or rewrites
- * carry no identifying id or data-* attribute a page could look for, and that a replaced or
- * orphaned copy stops acting. Run: node --test tests/ */
+ * carry no identifying id or data-* attribute a page could look for, that a replaced or
+ * orphaned copy stops acting, and when smart-opt-out re-checks for native dark.
+ * Run: node --test tests/ */
 "use strict";
 
 const test = require("node:test");
@@ -82,17 +83,39 @@ class FakeElement {
   }
 }
 
+/* Minimal EventTarget: listeners keyed by type and capture flag, like the DOM. */
+function makeEventTarget(target) {
+  const listeners = new Map();
+  const key = (type, opts) => `${type}|${Boolean(opts === true || (opts && opts.capture))}`;
+  target.addEventListener = (type, fn, opts) => {
+    const k = key(type, opts);
+    if (!listeners.has(k)) listeners.set(k, new Set());
+    listeners.get(k).add(fn);
+  };
+  target.removeEventListener = (type, fn, opts) => {
+    const set = listeners.get(key(type, opts));
+    if (set) set.delete(fn);
+  };
+  /* Calls the listeners registered for type (capture or not); returns how many ran. */
+  target.fire = (type, event, capture) => {
+    const fns = [...(listeners.get(key(type, capture)) || [])];
+    for (const fn of fns) fn(event || {});
+    return fns.length;
+  };
+  target.listenerCount = (type, capture) => (listeners.get(key(type, capture)) || new Set()).size;
+  return target;
+}
+
 function makeDom() {
   const html = new FakeElement("html");
   html.isDocumentRoot = true;
   const head = html.appendChild(new FakeElement("head"));
   html.appendChild(new FakeElement("body"));
-  const document = {
+  const document = makeEventTarget({
     readyState: "complete",
     documentElement: html,
     head,
     createElement: (tag) => new FakeElement(tag),
-    addEventListener() {},
     getElementById(id) {
       for (const el of html.descendants()) if (el.id === id) return el;
       return null;
@@ -109,7 +132,7 @@ function makeDom() {
       }
       throw new Error(`fake DOM does not support selector ${sel}`);
     }
-  };
+  });
   return { document, html, head };
 }
 
@@ -118,12 +141,15 @@ function makeContext(dom, initialCfg, href) {
   const messageListeners = [];
   const storageListeners = [];
   const observers = [];
-  const context = {
+  const timers = [];
+  const style = { colorScheme: "" };
+  const context = makeEventTarget({
     console,
     URL,
     document: dom.document,
     location: { href },
-    getComputedStyle: () => ({ colorScheme: "" }),
+    setTimeout: (fn) => timers.push(fn),
+    getComputedStyle: () => ({ colorScheme: style.colorScheme }),
     MutationObserver: class {
       constructor(callback) {
         this.callback = callback;
@@ -147,7 +173,7 @@ function makeContext(dom, initialCfg, href) {
         onChanged: { addListener: (fn) => storageListeners.push(fn) }
       }
     }
-  };
+  });
   context.window = context;
   context.top = context;
   context.globalThis = context;
@@ -165,7 +191,20 @@ function makeContext(dom, initialCfg, href) {
   const setStoredConfig = (next) => {
     cfg = next;
   };
-  return { context, inject, apply, storageChange, setStoredConfig, observers, messageListeners };
+  const runTimers = () => {
+    while (timers.length) timers.shift()();
+  };
+  return {
+    context,
+    inject,
+    apply,
+    storageChange,
+    setStoredConfig,
+    observers,
+    messageListeners,
+    style,
+    runTimers
+  };
 }
 
 function attrNames(el) {
@@ -305,4 +344,63 @@ test("an orphaned copy (extension reloaded) tears down instead of rewriting site
   assert.strictEqual(dom.document.querySelectorAll("style").length, 0, "the orphan removed its override");
   ctx.storageChange(FORCE_CFG);
   assert.strictEqual(site.getAttribute("content"), "dark", "storage changes are ignored after teardown");
+});
+
+const ALLOW_CFG = { enabled: true, mode: "allowlist", rules: {} };
+
+function stylesheetLink() {
+  const link = new FakeElement("link");
+  link.setAttribute("rel", "stylesheet");
+  return link;
+}
+
+test("smart-opt-out drops its override when a late stylesheet declares native dark", () => {
+  const dom = makeDom();
+  dom.document.readyState = "loading";
+  const ctx = makeContext(dom, ALLOW_CFG, "https://example.com/");
+  ctx.inject();
+  assert.match(dom.document.querySelectorAll("style")[0].textContent, /only light/);
+
+  // Parsing ends before the external stylesheet arrives: still light.
+  dom.document.readyState = "interactive";
+  dom.document.fire("DOMContentLoaded");
+  assert.strictEqual(dom.document.querySelectorAll("style").length, 1);
+
+  // A non-stylesheet resource load does not trigger a check.
+  ctx.style.colorScheme = "light dark";
+  dom.document.fire("load", { target: new FakeElement("img") }, true);
+  ctx.runTimers();
+  assert.strictEqual(dom.document.querySelectorAll("style").length, 1);
+
+  // Two stylesheets finish loading: one coalesced check finds dark and removes the override.
+  dom.document.fire("load", { target: stylesheetLink() }, true);
+  dom.document.fire("load", { target: stylesheetLink() }, true);
+  ctx.runTimers();
+  assert.strictEqual(dom.document.querySelectorAll("style").length, 0);
+  assert.strictEqual(dom.document.querySelectorAll("meta").length, 0);
+  assert.strictEqual(dom.document.listenerCount("load", true), 0, "listening stops once dark is found");
+  assert.strictEqual(ctx.context.listenerCount("load"), 0);
+});
+
+test("smart-opt-out re-checks on window load and stops when the action changes", () => {
+  const dom = makeDom();
+  dom.document.readyState = "interactive";
+  const ctx = makeContext(dom, ALLOW_CFG, "https://example.com/");
+  ctx.inject();
+  assert.strictEqual(dom.document.querySelectorAll("style").length, 1);
+
+  ctx.style.colorScheme = "dark";
+  ctx.context.fire("load");
+  ctx.runTimers();
+  assert.strictEqual(dom.document.querySelectorAll("style").length, 0);
+
+  // A light page that switches to opt-out no longer listens at all.
+  const dom2 = makeDom();
+  dom2.document.readyState = "interactive";
+  const ctx2 = makeContext(dom2, ALLOW_CFG, "https://example.com/");
+  ctx2.inject();
+  assert.strictEqual(dom2.document.listenerCount("load", true), 1);
+  ctx2.apply("opt-out");
+  assert.strictEqual(dom2.document.listenerCount("load", true), 0);
+  assert.strictEqual(ctx2.context.listenerCount("load"), 0);
 });

@@ -23,7 +23,9 @@
 
   let currentAction = null;
   let forceObserver = null;
-  let smartChecked = false;
+  let smartDarkFound = false;
+  let smartListening = false;
+  let smartCheckPending = false;
   let topHostname = null;
   let retired = false;
   const instanceToken = {};
@@ -176,6 +178,7 @@
     if (retired) return;
     retired = true;
     stopForceObserver();
+    stopSmartRechecks();
     currentAction = null;
     if (orphaned) {
       restoreSuppressedSiteMetas();
@@ -231,8 +234,9 @@
 
   function applyAction(action) {
     currentAction = action;
-    smartChecked = false;
+    smartDarkFound = false;
     stopForceObserver();
+    stopSmartRechecks();
 
     if (action === "native-dark") {
       removeInjectedStyle();
@@ -259,29 +263,72 @@
     if (action === "smart-opt-out") {
       restoreSuppressedSiteMetas();
       if (document.readyState !== "loading" && pageDeclaresNativeDarkScheme()) {
-        removeInjectedStyle();
-        removeInjectedMeta();
-        smartChecked = true;
+        dropSmartOverride();
       } else {
         setInjectedStyle(OPTOUT_CSS);
         ensureOptOutMeta();
-        if (document.readyState === "loading") {
-          document.addEventListener("DOMContentLoaded", onSmartDomReady, { once: true });
-        }
+        startSmartRechecks();
       }
     }
   }
 
-  function onSmartDomReady() {
-    if (!isLive() || currentAction !== "smart-opt-out" || smartChecked) return;
-    smartChecked = true;
-    if (pageDeclaresNativeDarkScheme()) {
-      // Site natively supports dark mode (color-scheme: dark / light dark).
-      // Blink's WebContentsForceDark already leaves it alone, so remove our light override
-      // to preserve the site's native dark scrollbars and form controls.
-      removeInjectedStyle();
-      removeInjectedMeta();
+  function dropSmartOverride() {
+    // Site natively supports dark mode (color-scheme: dark / light dark).
+    // Blink's WebContentsForceDark already leaves it alone, so remove our light override
+    // to preserve the site's native dark scrollbars and form controls.
+    smartDarkFound = true;
+    stopSmartRechecks();
+    removeInjectedStyle();
+    removeInjectedMeta();
+  }
+
+  /* A site's color-scheme often comes from an external stylesheet that is still loading at
+   * DOMContentLoaded, so smart-opt-out checks again when parsing ends, whenever a stylesheet
+   * <link> finishes loading (load does not bubble, so it is caught in the capture phase) and
+   * on window load. Checks are coalesced to one per task; listening stops once dark is found
+   * or the action changes. */
+  function startSmartRechecks() {
+    if (smartListening) return;
+    smartListening = true;
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", runSmartCheck);
     }
+    document.addEventListener("load", onSmartResourceLoad, true);
+    if (document.readyState !== "complete") {
+      window.addEventListener("load", scheduleSmartCheck);
+    }
+  }
+
+  function stopSmartRechecks() {
+    if (!smartListening) return;
+    smartListening = false;
+    document.removeEventListener("DOMContentLoaded", runSmartCheck);
+    document.removeEventListener("load", onSmartResourceLoad, true);
+    window.removeEventListener("load", scheduleSmartCheck);
+  }
+
+  function onSmartResourceLoad(event) {
+    const el = event && event.target;
+    if (!el || el.tagName !== "LINK") return;
+    const rel = (typeof el.getAttribute === "function" && el.getAttribute("rel")) || "";
+    if (/(^|\s)stylesheet(\s|$)/i.test(rel)) scheduleSmartCheck();
+  }
+
+  function scheduleSmartCheck() {
+    if (smartCheckPending) return;
+    smartCheckPending = true;
+    setTimeout(() => {
+      smartCheckPending = false;
+      runSmartCheck();
+    }, 0);
+  }
+
+  function runSmartCheck() {
+    if (!isLive() || currentAction !== "smart-opt-out" || smartDarkFound) {
+      stopSmartRechecks();
+      return;
+    }
+    if (pageDeclaresNativeDarkScheme()) dropSmartOverride();
   }
 
   const KNOWN_ACTIONS = new Set(["native-dark", "force-dark", "opt-out", "smart-opt-out"]);
