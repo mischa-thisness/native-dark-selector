@@ -6,12 +6,14 @@
 #   ./scripts/install-native-host.sh
 #   ./scripts/install-native-host.sh --extension-id gahpeifhefgehkjjbnjhflncnoonkhkl
 #   ./scripts/install-native-host.sh --uninstall
+#   ./scripts/install-native-host.sh --uninstall --purge   # also deletes config.json (token) and logs
 set -euo pipefail
 
 HOST_NAME="com.native_dark_selector.host"
 EXTENSION_ID="gahpeifhefgehkjjbnjhflncnoonkhkl"
 PYTHON_BIN=""
 UNINSTALL=0
+PURGE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -27,8 +29,12 @@ while [[ $# -gt 0 ]]; do
       UNINSTALL=1
       shift
       ;;
+    --purge)
+      PURGE=1
+      shift
+      ;;
     -h|--help)
-      echo "Usage: $0 [--extension-id ID] [--python /path/to/python3] [--uninstall]"
+      echo "Usage: $0 [--extension-id ID] [--python /path/to/python3] [--uninstall [--purge]]"
       exit 0
       ;;
     *)
@@ -78,11 +84,24 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
     echo "Removed launcher: $LAUNCHER_SH"
   fi
   # state.json mirrors the rule set (older versions also recorded the active tab's URL and title).
-  # config.json is kept: it holds the user's bridge settings.
-  STATE_FILE="${NDS_STATE_DIR:-$CONFIG_DIR}/state.json"
+  # config.json (bridge settings and the Bearer token) and the host log are kept unless --purge.
+  STATE_DIR="${NDS_STATE_DIR:-$CONFIG_DIR}"
+  STATE_FILE="${STATE_DIR}/state.json"
   if [[ -f "$STATE_FILE" ]]; then
     rm -f "$STATE_FILE"
     echo "Removed bridge state: $STATE_FILE"
+  fi
+  for f in "${STATE_DIR}/config.json" "${STATE_DIR}"/native-host.log*; do
+    [[ -f "$f" ]] || continue
+    if [[ "$PURGE" -eq 1 ]]; then
+      rm -f "$f"
+      echo "Removed: $f"
+    else
+      echo "Kept: $f (run with --uninstall --purge to delete it)"
+    fi
+  done
+  if [[ "$PURGE" -eq 1 && -d "$STATE_DIR" ]]; then
+    rmdir "$STATE_DIR" 2>/dev/null && echo "Removed empty directory: $STATE_DIR" || true
   fi
   echo "Native Dark Selector native messaging host uninstalled."
   exit 0

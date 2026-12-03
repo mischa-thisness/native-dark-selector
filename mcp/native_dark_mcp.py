@@ -538,18 +538,40 @@ def redact_secrets(obj: Any) -> Any:
     return obj
 
 
-def atomic_write_json(path: Path, data: Dict[str, Any], *, mode: Optional[int] = None) -> None:
-    """Write JSON via a temp file and rename. `mode` (e.g. 0o600) is applied from creation on POSIX."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+def ensure_private_dir(path: Path) -> None:
+    """Create the state directory owner-only (0700) and tighten it if it is group/world accessible.
+
+    state.json lists the sites the user has rules for and config.json holds the Bearer token,
+    so on POSIX (macOS home directories are 0755) other local accounts must not read them.
+    On Windows the per-user profile ACL already restricts the directory; modes are not used.
+    """
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "nt":
+        return
+    try:
+        st = os.stat(path)
+        if st.st_mode & 0o077 and st.st_uid == os.getuid():
+            os.chmod(path, 0o700)
+    except OSError as exc:
+        LOG.warning("Could not restrict the state directory to its owner (%s)", exc.strerror or type(exc).__name__)
+
+
+def atomic_write_json(path: Path, data: Dict[str, Any], *, mode: int = 0o600) -> None:
+    """Write JSON via a temp file and rename. The file is owner-only (`mode`) from creation on POSIX."""
+    ensure_private_dir(path.parent)
     tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     text = json.dumps(data, indent=2, sort_keys=True) + "\n"
-    if mode is None:
-        tmp_path.write_text(text, encoding="utf-8")
-    else:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
-    os.replace(tmp_path, path)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def unwrap_rules_snapshot(snapshot: Dict[str, Any]) -> Dict[str, Any]:
@@ -1007,7 +1029,7 @@ class NdsEngine:
         with self._lock:
             merged = copy.deepcopy(DEFAULT_SERVER_CONFIG)
             merged.update(cfg)
-            atomic_write_json(self.config_path, merged, mode=0o600)  # holds the Bearer token
+            atomic_write_json(self.config_path, merged)  # 0600: holds the Bearer token
             return merged
 
     def ensure_agent_token(self) -> Tuple[str, bool]:
@@ -1033,7 +1055,7 @@ class NdsEngine:
             else:
                 token, created = secrets.token_urlsafe(32), True  # 32 bytes = 256 bits
                 raw["agent_remote_token"] = token
-                atomic_write_json(self.config_path, raw, mode=0o600)
+                atomic_write_json(self.config_path, raw)
             if os.name != "nt":
                 os.chmod(self.config_path, 0o600)  # also tightens files from older releases
             return token, created
@@ -3373,6 +3395,23 @@ def run_self_test() -> int:
                     "SECRET-LEGACY" not in disk_text and "active_tab" not in disk_text and engine.load_state()["rules"] == rules_before,
                 )
 
+                # 9b2. Owner-only state directory and files (POSIX modes; Windows relies on profile ACLs)
+                perm_dir = tmp_dir / "perm-check"
+                perm_dir.mkdir(mode=0o755)
+                if os.name != "nt":
+                    os.chmod(perm_dir, 0o755)  # undo the umask so the tightening is observable
+                atomic_write_json(perm_dir / "state.json", {"rules": {}})
+                no_tmp_left = not [p for p in perm_dir.iterdir() if p.name.endswith(".tmp")]
+                if os.name == "nt":
+                    check("Atomic JSON write leaves no temp file behind", no_tmp_left)
+                else:
+                    check(
+                        "State dir tightened to 0700, state file written 0600, no temp file left",
+                        (os.stat(perm_dir).st_mode & 0o777) == 0o700
+                        and (os.stat(perm_dir / "state.json").st_mode & 0o777) == 0o600
+                        and no_tmp_left,
+                    )
+
                 # 9c. Config validation: bad values fall back or fail closed, never crash
                 sc = ServerConfig.from_dict({"http_port": "abc", "http_host": "not a host!", "extension_id": "x"})
                 check(
@@ -3577,7 +3616,7 @@ def configure_logging(level: int = logging.INFO, *, log_file: Optional[Path] = N
     handlers: List[logging.Handler] = [logging.StreamHandler(sys.stderr)]
     if log_file is not None:
         try:
-            log_file.parent.mkdir(parents=True, exist_ok=True)
+            ensure_private_dir(log_file.parent)
             handlers.append(
                 logging.handlers.RotatingFileHandler(log_file, maxBytes=512 * 1024, backupCount=2, encoding="utf-8")
             )

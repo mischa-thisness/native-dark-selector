@@ -7,12 +7,14 @@
   .\scripts\install-native-host.ps1
   .\scripts\install-native-host.ps1 -ExtensionId gahpeifhefgehkjjbnjhflncnoonkhkl
   .\scripts\install-native-host.ps1 -Uninstall
+  .\scripts\install-native-host.ps1 -Uninstall -Purge   # also deletes config.json (token) and logs
 #>
 [CmdletBinding()]
 param(
   [string]$ExtensionId = 'gahpeifhefgehkjjbnjhflncnoonkhkl',
   [string]$PythonPath = '',
-  [switch]$Uninstall
+  [switch]$Uninstall,
+  [switch]$Purge
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,12 +48,29 @@ if ($Uninstall) {
     }
   }
   # state.json mirrors the rule set (older versions also recorded the active tab's URL and title).
-  # config.json is kept: it holds the user's bridge settings.
+  # config.json (bridge settings and the Bearer token) and the host log are kept unless -Purge.
   $StateDir = if ($env:NDS_STATE_DIR) { $env:NDS_STATE_DIR } else { $ConfigDir }
   $StateFile = Join-Path $StateDir 'state.json'
   if (Test-Path -LiteralPath $StateFile) {
     Remove-Item -LiteralPath $StateFile -Force
     Write-Host "Removed bridge state: $StateFile"
+  }
+  $Leftovers = @(Join-Path $StateDir 'config.json') + @(
+    Get-ChildItem -LiteralPath $StateDir -Filter 'native-host.log*' -File -ErrorAction SilentlyContinue |
+      ForEach-Object { $_.FullName }
+  )
+  foreach ($f in $Leftovers) {
+    if (-not (Test-Path -LiteralPath $f)) { continue }
+    if ($Purge) {
+      Remove-Item -LiteralPath $f -Force
+      Write-Host "Removed: $f"
+    } else {
+      Write-Host "Kept: $f (run with -Uninstall -Purge to delete it)"
+    }
+  }
+  if ($Purge -and (Test-Path -LiteralPath $StateDir) -and -not (Get-ChildItem -LiteralPath $StateDir -Force)) {
+    Remove-Item -LiteralPath $StateDir -Force
+    Write-Host "Removed empty directory: $StateDir"
   }
   Write-Host "Native Dark Selector native messaging host uninstalled."
   exit 0
