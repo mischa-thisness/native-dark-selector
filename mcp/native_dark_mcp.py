@@ -61,6 +61,14 @@ DEFAULT_EXTENSION_ID = "gahpeifhefgehkjjbnjhflncnoonkhkl"
 NATIVE_HOST_NAME = "com.native_dark_selector.host"
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
 
+# HTTP resource limits. Any local process (and a web page, through no-cors GETs to the
+# SSE route) can open connections, so none of them may hold a thread indefinitely.
+HTTP_SOCKET_TIMEOUT = 15.0  # seconds a socket read/write may block (slow or idle keep-alive clients)
+MAX_HTTP_CONNECTIONS = 32  # concurrent connections; more are answered 503 and closed
+MAX_SSE_CLIENTS = 8  # concurrent /api/v1/events streams
+SSE_MAX_LIFETIME = 30 * 60.0  # seconds before an SSE stream is closed (EventSource reconnects)
+MAX_RPC_BATCH = 20  # entries in one JSON-RPC batch
+
 SUPPORTED_PROTOCOLS = {
     "2024-11-05",
     "2025-03-26",
@@ -1170,9 +1178,12 @@ class NdsEngine:
 
     # -- SSE Event Bus --
 
-    def register_sse_client(self) -> queue.Queue:
+    def register_sse_client(self, limit: Optional[int] = None) -> Optional[queue.Queue]:
+        """Add an SSE subscriber queue; None when `limit` subscribers are already registered."""
         q: queue.Queue = queue.Queue(maxsize=64)
         with self._lock:
+            if limit is not None and len(self._sse_clients) >= limit:
+                return None
             self._sse_clients.append(q)
         return q
 
@@ -2115,6 +2126,7 @@ class NdsHttpServer(http.server.ThreadingHTTPServer):
         if not 0 <= port <= 65535:
             # socket.bind raises OverflowError (not OSError) for these.
             raise OSError(f"port {port} is outside 0-65535")
+        self._conn_slots = threading.BoundedSemaphore(MAX_HTTP_CONNECTIONS)
         super().__init__((bind_host, port), NdsRequestHandler)
         host, port = self.server_address[:2]
         self.engine.set_bound_url(host, port)
@@ -2122,6 +2134,60 @@ class NdsHttpServer(http.server.ThreadingHTTPServer):
     def shutdown(self) -> None:
         self.stop_event.set()
         super().shutdown()
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        # ThreadingHTTPServer starts one thread per connection without limit: cap them.
+        if not self._conn_slots.acquire(blocking=False):
+            self._reject_busy(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._conn_slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_slots.release()
+
+    def _reject_busy(self, request: Any) -> None:
+        LOG.warning("HTTP connection limit (%d) reached; refusing a connection", MAX_HTTP_CONNECTIONS)
+        body = json.dumps({"ok": False, "error": "server_busy", "message": "Too many open connections; retry shortly."}).encode("utf-8")
+        head = (
+            "HTTP/1.1 503 Service Unavailable\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Retry-After: 1\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        try:
+            request.settimeout(1.0)
+            request.sendall(head + body)
+            # Swallow the request head briefly so closing sends FIN, not a reset that
+            # could destroy the reply before the client reads it.
+            request.shutdown(socket.SHUT_WR)
+            request.settimeout(0.1)
+            drained = 0
+            while drained < 65536:
+                chunk = request.recv(65536)
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError:
+            pass
+        self.shutdown_request(request)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # Timeouts and dropped clients are routine; log them quietly instead of printing
+        # a traceback to stderr (the default). Anything else is still logged in full.
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (socket.timeout, TimeoutError, ConnectionError)):
+            LOG.debug("HTTP client %s: %s", client_address[0] if client_address else "?", type(exc).__name__)
+            return
+        LOG.exception("Unhandled error while serving an HTTP request")
 
 
 LOOPBACK_HOST_NAMES = ("127.0.0.1", "localhost", "[::1]")
@@ -2227,6 +2293,9 @@ _JSONRPC_INVALID_REQUEST: Dict[str, Any] = {
 
 class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # Applied to the socket in setup(): a client that sends nothing (idle keep-alive, or a
+    # slow partial request) for this long is disconnected and its thread released.
+    timeout = HTTP_SOCKET_TIMEOUT
     _body_pending = False
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -2455,6 +2524,20 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
             return False, None
 
     def _handle_sse(self) -> None:
+        q = self.engine.register_sse_client(limit=MAX_SSE_CLIENTS)
+        if q is None:
+            self._send_json(
+                503,
+                {"ok": False, "error": "too_many_event_streams", "max_streams": MAX_SSE_CLIENTS},
+                extra_headers={"Retry-After": "5"},
+            )
+            return
+        try:
+            self._stream_sse(q)
+        finally:
+            self.engine.unregister_sse_client(q)
+
+    def _stream_sse(self, q: "queue.Queue") -> None:
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -2467,8 +2550,10 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
         # handler waits for one after the client has gone and fails with a traceback.
         self.close_connection = True
 
-        q = self.engine.register_sse_client()
         stop_event: threading.Event = self.server.stop_event  # type: ignore[attr-defined]
+        # Streams end after SSE_MAX_LIFETIME so an abandoned client cannot hold a slot
+        # forever; EventSource clients reconnect on their own.
+        deadline = time.monotonic() + SSE_MAX_LIFETIME
         try:
             # Emit initial status snapshot immediately
             init_payload = json.dumps(self.engine.build_status_payload(refresh=False))
@@ -2476,8 +2561,11 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.flush()
 
             while not stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 try:
-                    ev_name, ev_data = q.get(timeout=15.0)
+                    ev_name, ev_data = q.get(timeout=min(15.0, remaining))
                     encoded = json.dumps(ev_data)
                     self.wfile.write(f"event: {ev_name}\ndata: {encoded}\n\n".encode("utf-8"))
                     self.wfile.flush()
@@ -2486,8 +2574,6 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
                     self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
-        finally:
-            self.engine.unregister_sse_client(q)
 
     def _dispatch(self) -> None:
         # A declared body that no route reads must not stay on a kept-alive socket.
@@ -2590,7 +2676,22 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
                     # JSON-RPC 2.0: an empty batch is an Invalid Request, not a notification.
                     self._send_json(400, _JSONRPC_INVALID_REQUEST, extra_headers=extra)
                     return
-                responses = [r for r in (self.engine.handle_rpc(item) for item in req_obj) if r is not None]
+                if len(req_obj) > MAX_RPC_BATCH:
+                    # Each entry may write state and wait on Chrome: bound the work per request.
+                    self._send_json(
+                        400,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32600,
+                                "message": f"Invalid Request: batch has {len(req_obj)} entries (max {MAX_RPC_BATCH})",
+                            },
+                        },
+                        extra_headers=extra,
+                    )
+                    return
+                responses =[r for r in (self.engine.handle_rpc(item) for item in req_obj) if r is not None]
                 if not responses:
                     self._send_empty(202, extra_headers=extra)
                 else:
@@ -3009,6 +3110,15 @@ def run_self_test() -> int:
                 )
                 check("MCP batch of notifications still 202", st == 202)
 
+                big_batch = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(MAX_RPC_BATCH + 1)]
+                st, _, body = _http_call(base, "POST", "/mcp", big_batch)  # type: ignore[arg-type]
+                check(
+                    f"MCP batch over {MAX_RPC_BATCH} entries -> Invalid Request",
+                    st == 400 and json.loads(body).get("error", {}).get("code") == -32600,
+                )
+                st, _, body = _http_call(base, "POST", "/mcp", big_batch[:MAX_RPC_BATCH])  # type: ignore[arg-type]
+                check(f"MCP batch of {MAX_RPC_BATCH} entries still served", st == 200 and len(json.loads(body)) == MAX_RPC_BATCH)
+
                 # 4. MCP tools/list, resources/list, prompts/list
                 st, _, body = _http_call(base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
                 tools = json.loads(body)["result"]["tools"]
@@ -3173,6 +3283,62 @@ def run_self_test() -> int:
                     first_line = sse_resp.readline().decode("utf-8", errors="replace").strip()
                     second_line = sse_resp.readline().decode("utf-8", errors="replace").strip()
                 check("GET /api/v1/events (SSE stream)", first_line == "event: status" and second_line.startswith("data: {"))
+
+                # 7b. Resource limits: SSE stream cap, SSE lifetime, socket timeout, connection cap
+                fillers = []
+                while True:
+                    fq = engine.register_sse_client(limit=MAX_SSE_CLIENTS)
+                    if fq is None:
+                        break
+                    fillers.append(fq)
+                try:
+                    st, hdrs, body = _http_call(base, "GET", "/api/v1/events")
+                    check(
+                        f"SSE streams beyond {MAX_SSE_CLIENTS} get 503",
+                        st == 503 and json.loads(body).get("error") == "too_many_event_streams" and hdrs.get("Retry-After") == "5",
+                    )
+                finally:
+                    for fq in fillers:
+                        engine.unregister_sse_client(fq)
+
+                saved_lifetime = SSE_MAX_LIFETIME
+                globals()["SSE_MAX_LIFETIME"] = 0.5
+                try:
+                    started = time.monotonic()
+                    with urllib.request.urlopen(urllib.request.Request(f"{base}/api/v1/events"), timeout=5.0) as sse_resp:
+                        sse_resp.read()  # returns once the server ends the stream
+                    check("SSE stream is closed after its maximum lifetime", time.monotonic() - started < 4.0)
+                finally:
+                    globals()["SSE_MAX_LIFETIME"] = saved_lifetime
+
+                saved_timeout = NdsRequestHandler.timeout
+                NdsRequestHandler.timeout = 0.5
+                try:
+                    started = time.monotonic()
+                    reply, closed = _raw_http_exchange(port, f"GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode("ascii"), timeout=5.0)
+                    check(
+                        "Stalled partial request is disconnected by the socket timeout",
+                        closed and time.monotonic() - started < 4.0,
+                        detail=repr(reply[:80]),
+                    )
+                finally:
+                    NdsRequestHandler.timeout = saved_timeout
+
+                held = 0
+                while server._conn_slots.acquire(blocking=False):
+                    held += 1
+                try:
+                    reply, closed = _raw_http_exchange(port, f"GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii"))
+                    check(
+                        f"Connections beyond {MAX_HTTP_CONNECTIONS} get 503 and are closed",
+                        closed and reply.startswith(b"HTTP/1.1 503") and b"server_busy" in reply,
+                        detail=repr(reply[:80]),
+                    )
+                finally:
+                    for _ in range(held):
+                        server._conn_slots.release()
+                st, _, _ = _http_call(base, "GET", "/api/v1/status")
+                check("Requests are served again once connections free up", st == 200)
 
                 # 8. Bearer token auth + secret redaction
                 engine.save_server_config({"agent_remote_token": "super-secret-test-token", "require_token_on_loopback": True})
