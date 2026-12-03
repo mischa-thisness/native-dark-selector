@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import copy
 import datetime
+import difflib
 import hmac
 import http.server
 import ipaddress
@@ -228,7 +229,13 @@ class ServerConfig:
                 continue
             parser = _SERVER_CONFIG_PARSERS.get(key)
             if parser is None:
-                cfg.warnings.append(f"unknown key {key!r} ignored")
+                # A misspelt auth/exposure key (e.g. "agent_remote_tokn") would otherwise be
+                # dropped and silently leave the API without its token or kill switch.
+                near = difflib.get_close_matches(str(key).strip().lower(), sorted(SECURITY_SERVER_CONFIG_KEYS), n=1, cutoff=0.8)
+                if near:
+                    cfg.errors.append(f"unknown key {key!r} (did you mean {near[0]!r}?)")
+                else:
+                    cfg.warnings.append(f"unknown key {key!r} ignored")
                 continue
             ok, parsed, why = parser(value)
             if ok:
@@ -2171,7 +2178,10 @@ class NdsHttpServer(http.server.ThreadingHTTPServer):
             request.shutdown(socket.SHUT_WR)
             request.settimeout(0.1)
             drained = 0
-            while drained < 65536:
+            # This runs on the accept thread: bound the total time too, so a client that
+            # trickles bytes cannot stall accepting for everyone else.
+            drain_deadline = time.monotonic() + 0.5
+            while drained < 65536 and time.monotonic() < drain_deadline:
                 chunk = request.recv(65536)
                 if not chunk:
                     break
@@ -3611,6 +3621,9 @@ def run_self_test() -> int:
                     "Legacy native_host_name accepted silently; unknown keys warn",
                     sc.auto_reload_on_bulk is True and sc.warnings == ["unknown key 'typo_key' ignored"] and "native_host_name" not in sc.to_dict(),
                 )
+                for typo in ("agent_remote_tokn", "Agent_Remote_Token", "require_token_on_loopbak", "agent_mcp_enable"):
+                    sc = ServerConfig.from_dict({typo: "placeholder"})
+                    check(f"Misspelt security key {typo!r} fails closed", sc.agent_mcp_enabled is False and len(sc.errors) == 1)
                 check("Non-object config fails closed", ServerConfig.from_dict([1]).agent_mcp_enabled is False)
 
                 good_cfg_text = engine.config_path.read_text(encoding="utf-8")
