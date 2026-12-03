@@ -95,15 +95,60 @@ if ($ExtensionId -cnotmatch '^[a-p]{32}$') {
   throw "Invalid -ExtensionId '$ExtensionId': expected 32 lowercase letters a-p."
 }
 
-if (-not $PythonPath) {
-  $pyCmd = Get-Command python -ErrorAction SilentlyContinue
-  if (-not $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
-  if (-not $pyCmd) { $pyCmd = Get-Command py -ErrorAction SilentlyContinue }
-  if (-not $pyCmd) {
-    throw "Python 3.9+ was not found on PATH. Install Python 3 or pass -PythonPath 'C:\Path\to\python.exe'."
+# Find a working interpreter by running each candidate. The Microsoft Store "App Execution
+# Alias" stubs (%LOCALAPPDATA%\Microsoft\WindowsApps\python.exe) are on PATH even when Python
+# is not installed; they print "Python was not found" and exit 9009, so taking the first
+# python on PATH could register a host that never starts. The launcher uses the
+# sys.executable that the probe prints, so it never points at py.exe or a stub.
+$MinPython = @(3, 9)
+$MinPythonText = "$($MinPython[0]).$($MinPython[1])"
+$ProbeCode = "import sys; sys.exit(1) if sys.version_info < ($($MinPython[0]), $($MinPython[1])) else print(sys.executable)"
+
+function Resolve-PythonExecutable([string]$Exe, [string[]]$PrefixArgs) {
+  try {
+    $out = & $Exe @PrefixArgs -c $ProbeCode 2>$null
+  } catch {
+    return $null
   }
-  $PythonPath = $pyCmd.Source
+  if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
+  $exePath = "$(@($out)[-1])".Trim()
+  if (-not $exePath -or -not (Test-Path -LiteralPath $exePath -PathType Leaf)) { return $null }
+  return $exePath
 }
+
+$candidates = @()
+if ($PythonPath) {
+  $prefix = @()
+  if ([System.IO.Path]::GetFileNameWithoutExtension($PythonPath).ToLower() -eq 'py') { $prefix = @('-3') }
+  $candidates += [pscustomobject]@{ Exe = $PythonPath; Args = $prefix }
+} else {
+  # py.exe (installed by python.org even without "Add to PATH") first, then python and
+  # python3 from PATH, with WindowsApps aliases tried last.
+  foreach ($c in @(Get-Command py -All -CommandType Application -ErrorAction SilentlyContinue)) {
+    $candidates += [pscustomobject]@{ Exe = $c.Source; Args = @('-3') }
+  }
+  $onPath = @(Get-Command python, python3 -All -CommandType Application -ErrorAction SilentlyContinue)
+  $aliases = @($onPath | Where-Object { $_.Source -like '*\WindowsApps\*' })
+  foreach ($c in @($onPath | Where-Object { $_.Source -notlike '*\WindowsApps\*' }) + $aliases) {
+    $candidates += [pscustomobject]@{ Exe = $c.Source; Args = @() }
+  }
+}
+
+$ResolvedPython = $null
+foreach ($c in $candidates) {
+  $ResolvedPython = Resolve-PythonExecutable $c.Exe $c.Args
+  if ($ResolvedPython) { break }
+  Write-Verbose "Skipped Python candidate (did not run, or older than ${MinPythonText}): $($c.Exe)"
+}
+if (-not $ResolvedPython) {
+  if ($PythonPath) {
+    throw "-PythonPath '$PythonPath' did not run as Python $MinPythonText or newer."
+  }
+  throw ("No working Python $MinPythonText or newer was found (tried py -3, python, python3; Microsoft Store " +
+    "alias stubs that do not run are skipped). Install Python from python.org or pass -PythonPath 'C:\Path\to\python.exe'.")
+}
+$PythonPath = $ResolvedPython
+Write-Host "Using Python: $PythonPath"
 
 New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
 
@@ -115,11 +160,7 @@ function ConvertTo-CmdLiteral([string]$Value) {
 }
 $cmdPython = ConvertTo-CmdLiteral $PythonPath
 $cmdHostPy = ConvertTo-CmdLiteral $NativeHostPy
-$pyExecLine = if ([System.IO.Path]::GetFileNameWithoutExtension($PythonPath).ToLower() -eq 'py') {
-  "`"$cmdPython`" -3 -u `"$cmdHostPy`" --extension-id $ExtensionId %*"
-} else {
-  "`"$cmdPython`" -u `"$cmdHostPy`" --extension-id $ExtensionId %*"
-}
+$pyExecLine = "`"$cmdPython`" -u `"$cmdHostPy`" --extension-id $ExtensionId %*"
 $cmdContent = "@echo off`r`n$pyExecLine`r`n"
 [System.IO.File]::WriteAllText($LauncherCmd, $cmdContent, [System.Text.UTF8Encoding]::new($false))
 
@@ -148,11 +189,9 @@ Write-Host ""
 
 # Generate the Bearer token (kept if config.json already has one). With it set, every
 # loopback client must authenticate. The script prints the MCP URL and client config.
-$pyArgs = @()
-if ([System.IO.Path]::GetFileNameWithoutExtension($PythonPath).ToLower() -eq 'py') { $pyArgs += '-3' }
-& $PythonPath @pyArgs $McpServerPy --init-token
+& $PythonPath $McpServerPy --init-token
 if ($LASTEXITCODE -ne 0) {
-  Write-Warning "Could not create the Bearer token. Fix config.json, then run: python `"$McpServerPy`" --init-token"
+  Write-Warning "Could not create the Bearer token. Fix config.json, then run: & `"$PythonPath`" `"$McpServerPy`" --init-token"
 } else {
   # config.json holds the token: restrict it to the current user (no inherited ACEs).
   # --init-token writes to NDS_STATE_DIR when it is set, like the uninstaller's state file.
