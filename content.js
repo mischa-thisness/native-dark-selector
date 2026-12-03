@@ -8,9 +8,14 @@
   const NDS = globalThis.NDS;
   if (!NDS) return;
 
-  const STYLE_ID = "__nds_color_scheme_style__";
-  const META_ATTR = "data-nds-injected";
-  const SAVED_META_ATTR = "data-nds-orig-content";
+  /* The elements this script adds carry no id, class or data-* attribute, so a page cannot
+   * find them by a stable marker. They are tagged with symbol-keyed expandos instead: those
+   * live on this extension's isolated-world wrappers and are invisible to page scripts, yet a
+   * re-injected copy of this script (same world) still finds and reuses what an earlier copy
+   * added. A site meta's original content is kept the same way instead of in an attribute. */
+  const OWNED = Symbol.for("native-dark-selector.owned");
+  const SAVED_CONTENT = Symbol.for("native-dark-selector.saved-content");
+  const COLOR_SCHEME_META = 'meta[name="color-scheme" i]';
 
   let currentAction = null;
   let forceObserver = null;
@@ -33,18 +38,34 @@
     return NDS.normalizeHost(location.href);
   }
 
+  let ownedStyle = null;
+
+  function findOwned(selector) {
+    for (const el of document.querySelectorAll(selector)) {
+      if (el[OWNED]) return el;
+    }
+    return null;
+  }
+
+  function getInjectedStyle() {
+    if (ownedStyle && ownedStyle.isConnected) return ownedStyle;
+    ownedStyle = findOwned("style");
+    return ownedStyle;
+  }
+
   function removeInjectedStyle() {
-    const el = document.getElementById(STYLE_ID);
+    const el = getInjectedStyle();
     if (el) el.remove();
+    ownedStyle = null;
   }
 
   function setInjectedStyle(cssText) {
-    let el = document.getElementById(STYLE_ID);
+    let el = getInjectedStyle();
     const rootEl = document.documentElement;
     if (!el) {
       el = document.createElement("style");
-      el.id = STYLE_ID;
-      el.setAttribute("data-nds", "1");
+      el[OWNED] = true;
+      ownedStyle = el;
       if (rootEl) rootEl.appendChild(el);
     } else if (rootEl && el.parentNode === rootEl && rootEl.lastElementChild !== el) {
       // Keep at the end of <html> so our !important rule wins source order against site stylesheets
@@ -58,7 +79,7 @@
   // Re-pin our stylesheet at the end of <html> once parsing finishes so late <style> tags never override it
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => {
-      const el = document.getElementById(STYLE_ID);
+      const el = getInjectedStyle();
       if (el && document.documentElement && document.documentElement.lastElementChild !== el) {
         document.documentElement.appendChild(el);
       }
@@ -66,37 +87,40 @@
   }
 
   function removeInjectedMeta() {
-    document.querySelectorAll(`meta[${META_ATTR}="1"]`).forEach((m) => m.remove());
+    document.querySelectorAll(COLOR_SCHEME_META).forEach((m) => {
+      if (m[OWNED]) m.remove();
+    });
   }
 
   function ensureOptOutMeta() {
-    let meta = document.querySelector(`meta[${META_ATTR}="1"]`);
+    let meta = findOwned(COLOR_SCHEME_META);
     if (!meta) {
       meta = document.createElement("meta");
       meta.name = "color-scheme";
       meta.content = "only light";
-      meta.setAttribute(META_ATTR, "1");
+      meta[OWNED] = true;
       const target = document.head || document.documentElement;
       if (target) target.appendChild(meta);
     }
   }
 
   function restoreSuppressedSiteMetas() {
-    document.querySelectorAll(`meta[${SAVED_META_ATTR}]`).forEach((m) => {
-      const orig = m.getAttribute(SAVED_META_ATTR);
-      m.removeAttribute(SAVED_META_ATTR);
-      if (orig !== null) {
+    document.querySelectorAll("meta").forEach((m) => {
+      if (!Object.prototype.hasOwnProperty.call(m, SAVED_CONTENT)) return;
+      const orig = m[SAVED_CONTENT];
+      delete m[SAVED_CONTENT];
+      if (typeof orig === "string") {
         m.setAttribute("content", orig);
       }
     });
   }
 
   function suppressOptOutSiteMetas() {
-    document.querySelectorAll('meta[name="color-scheme" i]').forEach((m) => {
-      if (m.getAttribute(META_ATTR) === "1") return;
+    document.querySelectorAll(COLOR_SCHEME_META).forEach((m) => {
+      if (m[OWNED]) return;
       const content = (m.getAttribute("content") || "").trim();
-      if (!m.hasAttribute(SAVED_META_ATTR)) {
-        m.setAttribute(SAVED_META_ATTR, content);
+      if (!Object.prototype.hasOwnProperty.call(m, SAVED_CONTENT)) {
+        m[SAVED_CONTENT] = content;
       }
       if (content !== "light") {
         // Setting content="light" (without "only" or "dark") lets Blink WebContentsForceDark invert it
@@ -130,15 +154,15 @@
 
   function pageDeclaresNativeDarkScheme() {
     // Check non-extension <meta name="color-scheme">
-    const metas = document.querySelectorAll('meta[name="color-scheme" i]');
+    const metas = document.querySelectorAll(COLOR_SCHEME_META);
     for (const m of metas) {
-      if (m.getAttribute(META_ATTR) === "1") continue;
+      if (m[OWNED]) continue;
       const val = (m.getAttribute("content") || "").toLowerCase();
       if (/\bdark\b/.test(val)) return true;
     }
 
     // Temporarily inspect computed :root color-scheme without our override
-    const styleEl = document.getElementById(STYLE_ID);
+    const styleEl = getInjectedStyle();
     const prevDisabled = styleEl ? styleEl.disabled : false;
     if (styleEl) styleEl.disabled = true;
     let isNativeDark = false;

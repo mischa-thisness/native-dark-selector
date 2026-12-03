@@ -1,0 +1,219 @@
+/* Runs content.js against a tiny fake DOM and checks that the elements it adds or rewrites
+ * carry no identifying id or data-* attribute a page could look for. Run: node --test tests/ */
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const ROOT = path.join(__dirname, "..");
+const EXT_ID = "abcdefghijklmnopabcdefghijklmnop";
+const STORAGE_KEY = require(path.join(ROOT, "shared.js")).STORAGE_KEY;
+const SHARED_SRC = fs.readFileSync(path.join(ROOT, "shared.js"), "utf8");
+const CONTENT_SRC = fs.readFileSync(path.join(ROOT, "content.js"), "utf8");
+
+class FakeElement {
+  constructor(tagName) {
+    this.tagName = tagName.toUpperCase();
+    this.attrs = new Map();
+    this.children = [];
+    this.parentNode = null;
+    this.textContent = "";
+    this.disabled = false;
+  }
+  get isConnected() {
+    let node = this;
+    while (node.parentNode) node = node.parentNode;
+    return node.isDocumentRoot === true;
+  }
+  get lastElementChild() {
+    return this.children[this.children.length - 1] || null;
+  }
+  get name() {
+    return this.getAttribute("name") || "";
+  }
+  set name(v) {
+    this.setAttribute("name", v);
+  }
+  get content() {
+    return this.getAttribute("content") || "";
+  }
+  set content(v) {
+    this.setAttribute("content", v);
+  }
+  set id(v) {
+    this.setAttribute("id", v);
+  }
+  get id() {
+    return this.getAttribute("id") || "";
+  }
+  setAttribute(k, v) {
+    this.attrs.set(k, String(v));
+  }
+  getAttribute(k) {
+    return this.attrs.has(k) ? this.attrs.get(k) : null;
+  }
+  hasAttribute(k) {
+    return this.attrs.has(k);
+  }
+  removeAttribute(k) {
+    this.attrs.delete(k);
+  }
+  appendChild(child) {
+    if (child.parentNode) child.remove();
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const siblings = this.parentNode.children;
+    siblings.splice(siblings.indexOf(this), 1);
+    this.parentNode = null;
+  }
+  *descendants() {
+    for (const c of this.children) {
+      yield c;
+      yield* c.descendants();
+    }
+  }
+}
+
+function makeDom() {
+  const html = new FakeElement("html");
+  html.isDocumentRoot = true;
+  const head = html.appendChild(new FakeElement("head"));
+  html.appendChild(new FakeElement("body"));
+  const document = {
+    readyState: "complete",
+    documentElement: html,
+    head,
+    createElement: (tag) => new FakeElement(tag),
+    addEventListener() {},
+    getElementById(id) {
+      for (const el of html.descendants()) if (el.id === id) return el;
+      return null;
+    },
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    },
+    querySelectorAll(sel) {
+      const all = [...html.descendants()];
+      if (sel === "style") return all.filter((e) => e.tagName === "STYLE");
+      if (sel === "meta") return all.filter((e) => e.tagName === "META");
+      if (sel === 'meta[name="color-scheme" i]') {
+        return all.filter((e) => e.tagName === "META" && e.name.toLowerCase() === "color-scheme");
+      }
+      throw new Error(`fake DOM does not support selector ${sel}`);
+    }
+  };
+  return { document, html, head };
+}
+
+function makeContext(dom, cfg, href) {
+  const messageListeners = [];
+  const context = {
+    console,
+    URL,
+    document: dom.document,
+    location: { href },
+    getComputedStyle: () => ({ colorScheme: "" }),
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    chrome: {
+      runtime: {
+        id: EXT_ID,
+        lastError: undefined,
+        onMessage: { addListener: (fn) => messageListeners.push(fn) },
+        sendMessage() {}
+      },
+      storage: {
+        sync: { get: (key, cb) => cb({ [key]: cfg }) },
+        onChanged: { addListener() {} }
+      }
+    }
+  };
+  context.window = context;
+  context.top = context;
+  context.globalThis = context;
+  vm.createContext(context);
+  vm.runInContext(SHARED_SRC, context, { filename: "shared.js" });
+  const inject = () => vm.runInContext(CONTENT_SRC, context, { filename: "content.js" });
+  const apply = (action) => {
+    for (const fn of messageListeners) {
+      fn({ type: "APPLY_CONFIG", action, topHostname: "example.com" }, { id: EXT_ID }, () => {});
+    }
+  };
+  return { inject, apply };
+}
+
+function attrNames(el) {
+  return [...el.attrs.keys()].sort();
+}
+
+function assertNoMarkers(html) {
+  for (const el of html.descendants()) {
+    for (const name of el.attrs.keys()) {
+      assert.ok(name !== "id" && name !== "class" && !name.startsWith("data-"), `${el.tagName} has ${name}`);
+    }
+  }
+}
+
+const LIGHT_CFG = { enabled: true, mode: "blocklist", rules: { "example.com": "light" } };
+
+test("opt-out adds a style and meta without id or data-* markers", () => {
+  const dom = makeDom();
+  const ctx = makeContext(dom, LIGHT_CFG, "https://example.com/");
+  ctx.inject();
+  const styles = dom.document.querySelectorAll("style");
+  assert.strictEqual(styles.length, 1);
+  assert.match(styles[0].textContent, /only light/);
+  assert.deepStrictEqual(attrNames(styles[0]), []);
+  const metas = dom.document.querySelectorAll("meta");
+  assert.strictEqual(metas.length, 1);
+  assert.deepStrictEqual(attrNames(metas[0]), ["content", "name"]);
+  assertNoMarkers(dom.html);
+});
+
+test("force-dark rewrites site metas without stamping the original, and native-dark restores it", () => {
+  const dom = makeDom();
+  const site = new FakeElement("meta");
+  site.setAttribute("name", "color-scheme");
+  site.setAttribute("content", "only light");
+  dom.head.appendChild(site);
+  const ctx = makeContext(dom, LIGHT_CFG, "https://example.com/");
+  ctx.inject();
+
+  ctx.apply("force-dark");
+  assert.strictEqual(site.getAttribute("content"), "light");
+  assert.deepStrictEqual(attrNames(site), ["content", "name"]);
+  assert.strictEqual(dom.document.querySelectorAll("meta").length, 1, "injected opt-out meta removed");
+  assertNoMarkers(dom.html);
+
+  ctx.apply("native-dark");
+  assert.strictEqual(site.getAttribute("content"), "only light");
+  assert.strictEqual(dom.document.querySelectorAll("style").length, 0);
+  assert.deepStrictEqual(dom.document.querySelectorAll("meta"), [site]);
+});
+
+test("a re-injected copy reuses the earlier copy's elements", () => {
+  const dom = makeDom();
+  const ctx = makeContext(dom, LIGHT_CFG, "https://example.com/");
+  ctx.inject();
+  ctx.inject();
+  assert.strictEqual(dom.document.querySelectorAll("style").length, 1);
+  assert.strictEqual(dom.document.querySelectorAll("meta").length, 1);
+});
+
+test("APPLY_CONFIG ignores unknown actions", () => {
+  const dom = makeDom();
+  const ctx = makeContext(dom, { enabled: true, mode: "blocklist", rules: {} }, "https://example.com/");
+  ctx.inject();
+  assert.strictEqual(dom.document.querySelectorAll("style").length, 0);
+  ctx.apply("bogus");
+  assert.strictEqual(dom.document.querySelectorAll("style").length, 0);
+});
