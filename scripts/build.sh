@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VER="$(python3 -c "import json; print(json.load(open('$ROOT/manifest.json'))['version'])")"
+# The path goes in as an argument, never into the Python source.
+VER="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/manifest.json")"
 mkdir -p "$ROOT/dist"
 OUT="$ROOT/dist/native-dark-selector-v${VER}-chrome.zip"
 rm -f "$OUT"

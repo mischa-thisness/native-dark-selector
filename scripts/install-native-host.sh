@@ -57,14 +57,21 @@ if [[ "$OS" == "Darwin" ]]; then
   PRIMARY_DIR="${HOME}/Library/Application Support/Google/Chrome/NativeMessagingHosts"
   TARGET_DIRS=(
     "$PRIMARY_DIR"
+    "${HOME}/Library/Application Support/Google/Chrome Beta/NativeMessagingHosts"
+    "${HOME}/Library/Application Support/Google/Chrome Dev/NativeMessagingHosts"
+    "${HOME}/Library/Application Support/Google/Chrome Canary/NativeMessagingHosts"
     "${HOME}/Library/Application Support/Chromium/NativeMessagingHosts"
     "${HOME}/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts"
     "${HOME}/Library/Application Support/Microsoft Edge/NativeMessagingHosts"
   )
 else
+  # Snap and Flatpak browsers cannot start a host outside their sandbox, so they are not listed.
   PRIMARY_DIR="${HOME}/.config/google-chrome/NativeMessagingHosts"
   TARGET_DIRS=(
     "$PRIMARY_DIR"
+    "${HOME}/.config/google-chrome-beta/NativeMessagingHosts"
+    "${HOME}/.config/google-chrome-unstable/NativeMessagingHosts"
+    "${HOME}/.config/google-chrome-canary/NativeMessagingHosts"
     "${HOME}/.config/chromium/NativeMessagingHosts"
     "${HOME}/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts"
     "${HOME}/.config/microsoft-edge/NativeMessagingHosts"
@@ -134,25 +141,27 @@ if [[ -z "$PYTHON_BIN" ]]; then
 fi
 
 mkdir -p "$CONFIG_DIR"
-cat > "$LAUNCHER_SH" <<EOF
-#!/usr/bin/env bash
-exec "${PYTHON_BIN}" -u "${NATIVE_HOST_PY}" --extension-id ${EXTENSION_ID} "\$@"
-EOF
-chmod +x "$LAUNCHER_SH"
-chmod +x "$NATIVE_HOST_PY"
-
-MANIFEST_JSON="$(cat <<EOF
+# Each value is shell-quoted with printf %q, so quotes, $, backticks or spaces in a path stay
+# literal instead of being expanded every time the browser starts the host. The launcher
+# calls the interpreter explicitly, so native_host.py needs no execute bit.
 {
-  "name": "${HOST_NAME}",
-  "description": "Native Dark Selector — Local AI Agent & MCP Bridge",
-  "path": "${LAUNCHER_SH}",
-  "type": "stdio",
-  "allowed_origins": [
-    "chrome-extension://${EXTENSION_ID}/"
-  ]
-}
-EOF
-)"
+  printf '#!/usr/bin/env bash\n'
+  printf 'exec %q -u %q --extension-id %q "$@"\n' "$PYTHON_BIN" "$NATIVE_HOST_PY" "$EXTENSION_ID"
+} > "$LAUNCHER_SH"
+chmod +x "$LAUNCHER_SH"
+
+# json.dumps builds the manifest from argv, so no value is pasted into JSON text.
+MANIFEST_JSON="$("$PYTHON_BIN" -c '
+import json, sys
+name, path, ext_id = sys.argv[1:4]
+print(json.dumps({
+    "name": name,
+    "description": "Native Dark Selector — Local AI Agent & MCP Bridge",
+    "path": path,
+    "type": "stdio",
+    "allowed_origins": ["chrome-extension://%s/" % ext_id],
+}, indent=2))
+' "$HOST_NAME" "$LAUNCHER_SH" "$EXTENSION_ID")"
 
 INSTALLED=0
 for dir in "${TARGET_DIRS[@]}"; do

@@ -108,10 +108,17 @@ if (-not $PythonPath) {
 New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
 
 # Windows Chrome requires a .exe / .cmd / .bat executable in the native messaging manifest
+# cmd.exe expands %...% even inside quotes, so every % in a path is doubled to stay literal.
+function ConvertTo-CmdLiteral([string]$Value) {
+  if ($Value.Contains('"')) { throw "Path contains a double quote and cannot be used in the launcher: $Value" }
+  return $Value.Replace('%', '%%')
+}
+$cmdPython = ConvertTo-CmdLiteral $PythonPath
+$cmdHostPy = ConvertTo-CmdLiteral $NativeHostPy
 $pyExecLine = if ([System.IO.Path]::GetFileNameWithoutExtension($PythonPath).ToLower() -eq 'py') {
-  "`"$PythonPath`" -3 -u `"$NativeHostPy`" --extension-id $ExtensionId %*"
+  "`"$cmdPython`" -3 -u `"$cmdHostPy`" --extension-id $ExtensionId %*"
 } else {
-  "`"$PythonPath`" -u `"$NativeHostPy`" --extension-id $ExtensionId %*"
+  "`"$cmdPython`" -u `"$cmdHostPy`" --extension-id $ExtensionId %*"
 }
 $cmdContent = "@echo off`r`n$pyExecLine`r`n"
 [System.IO.File]::WriteAllText($LauncherCmd, $cmdContent, [System.Text.UTF8Encoding]::new($false))
