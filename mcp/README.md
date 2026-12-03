@@ -99,22 +99,24 @@ Supports MCP JSON-RPC 2.0 protocol versions `2024-11-05` through `2026-01-26`, t
 
 ### 10 Tools (Read & Write)
 
+<!-- nds:tools-table:start (generated from TOOLS_SPEC / ROUTES by `python mcp/native_dark_mcp.py --write-docs`; do not edit by hand) -->
 | Tool | Read-Only | Destructive | What It Controls |
 |---|---|---|---|
 | `nds_status` | Yes | No | Global mode (`blocklist`/`allowlist`), paused state, rule counts, Chrome bridge status, active tab hostname (never URL or title; nothing for incognito), safety flags |
 | `nds_list_rules` | Yes | No | List and filter all per-site overrides (`light`/`dark`/`force`) with resolved effective actions |
 | `nds_get_site_mode` | Yes | No | Resolve effective mode for any URL or hostname (exact, `www.` alias, parent domain walk, protected URL checks) |
-| `nds_set_site_mode` | No | No | Set a domain/URL to `auto`, `dark`, `force`, or `light` (optional `reload_tabs: true`) |
+| `nds_set_site_mode` | No | No | Set a domain/URL to `auto`, `dark`, `force`, or `light` (optional `reload_tabs: true` reloads that site's open tabs) |
 | `nds_remove_site_rule` | No | No | Remove an explicit per-site override back to `auto` |
 | `nds_set_global_mode` | No | No | Switch between `blocklist` ("Dark Everywhere") and `allowlist` ("Selected Only") |
 | `nds_set_paused` | No | No | Pause, resume, or toggle global dark mode across all tabs without modifying rules |
-| `nds_bulk_rules` | No | Yes** | Batch upsert/delete rules or import an exported JSON snapshot (`merge` vs `replace`) |
-| `nds_export_rules` | Yes | No | Export portable JSON backup compatible with the Chrome popup **Import** button |
-| `nds_preset` | No | Yes* | 1-call macros: `dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults` |
+| `nds_bulk_rules` | No | Yes | Batch upsert/delete rules or import an exported JSON snapshot (`merge` vs `replace`); `replace` and `reload_tabs: true` need `confirm: true`, `dry_run: true` previews the diff |
+| `nds_export_rules` | Yes | No | Export portable JSON backup compatible with the Chrome popup **Import** button (with or without `include_metadata`) |
+| `nds_preset` | No | Yes | 1-call macros: `dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults` (only `reset_defaults` clears rules; it needs `confirm: true`) |
+<!-- nds:tools-table:end -->
 
-*\*Only `reset_defaults` clears existing site rules, and it needs `confirm: true`; all other presets preserve user rules.*
+*`nds_preset`: only `reset_defaults` clears existing site rules, and it needs `confirm: true`; all other presets preserve user rules.*
 
-*\*\*`strategy: "replace"` discards every rule that is not in the supplied `snapshot` or `rules` object; `merge` (the default) only adds, updates, or removes the entries you name. `snapshot` accepts both export shapes: the plain `{ enabled, mode, rules }` object and the `include_metadata=true` wrapper (`{ ..., config: { enabled, mode, rules } }`). A `replace` call whose snapshot has no `rules` object returns `invalid_snapshot`, and a `replace` call with neither `snapshot` nor `rules` returns `missing_rules`; nothing is changed in either case. Pass `rules: {}` to clear all rules on purpose. `replace` and an explicit `reload_tabs: true` need `confirm: true`; `reload_tabs` reloads only open tabs whose host rule the call changed.*
+*`nds_bulk_rules`: `strategy: "replace"` discards every rule that is not in the supplied `snapshot` or `rules` object; `merge` (the default) only adds, updates, or removes the entries you name. `snapshot` accepts both export shapes: the plain `{ enabled, mode, rules }` object and the `include_metadata=true` wrapper (`{ ..., config: { enabled, mode, rules } }`). A `replace` call whose snapshot has no `rules` object returns `invalid_snapshot`, and a `replace` call with neither `snapshot` nor `rules` returns `missing_rules`; nothing is changed in either case. Pass `rules: {}` to clear all rules on purpose. `replace` and an explicit `reload_tabs: true` need `confirm: true`; `reload_tabs` reloads only open tabs whose host rule the call changed.*
 
 **Confirmation and dry run.** `nds_bulk_rules(strategy="replace")`, `nds_bulk_rules(reload_tabs=true)` and `nds_preset(preset="reset_defaults")` change nothing unless the call also passes `confirm: true`; without it they return `confirmation_required` together with the preview (`added` / `updated` / `removed` hosts, `diff` with mode and pause changes, `reload_hosts`). Pass `dry_run: true` to any `nds_bulk_rules` or `nds_preset` call to get the same preview without applying it. `auto_reload_on_bulk: true` in `config.json` is the owner's own opt-in and does not need `confirm`. The same rules apply to `POST /api/v1/rules/bulk` and `POST /api/v1/preset`.
 
@@ -134,6 +136,7 @@ Supports MCP JSON-RPC 2.0 protocol versions `2024-11-05` through `2026-01-26`, t
 
 ## Local REST API v1, OpenAPI 3.1 & SSE
 
+<!-- nds:routes-table:start (generated from TOOLS_SPEC / ROUTES by `python mcp/native_dark_mcp.py --write-docs`; do not edit by hand) -->
 | Method | Route | Purpose |
 |---|---|---|
 | `GET` | `/.well-known/agent.json` | Machine-readable AI agent discovery manifest |
@@ -144,14 +147,16 @@ Supports MCP JSON-RPC 2.0 protocol versions `2024-11-05` through `2026-01-26`, t
 | `GET` | `/api/v1/site?site=<url>` | Resolve effective mode for a URL or hostname |
 | `POST` | `/api/v1/site` | Set site rule (`{"site":"docs.google.com","rule":"light"}`) |
 | `DELETE` | `/api/v1/site` | Remove site override (`{"site":"docs.google.com"}` or `?site=...`) |
+| `POST` | `/api/v1/site/remove` | Remove site override (POST alias of `DELETE /api/v1/site`) |
 | `POST` | `/api/v1/mode` | Switch global mode (`{"mode":"blocklist"}` or `{"mode":"allowlist"}`) |
 | `POST` | `/api/v1/paused` | Pause/resume/toggle (`{"action":"pause"}` or `{"paused":true}`) |
-| `POST` | `/api/v1/rules/bulk` | Batch upsert/remove or snapshot import |
+| `POST` | `/api/v1/rules/bulk` | Batch upsert/remove or snapshot import (`replace` and `reload_tabs` need `confirm: true`; `dry_run: true` previews) |
 | `GET` | `/api/v1/export` | Portable JSON rules export (`?include_metadata=true`); both shapes can be restored with `nds_bulk_rules` or the popup **Import** button |
-| `POST` | `/api/v1/preset` | Apply 1-call preset (`{"preset":"dark_everywhere_safe"}`) |
+| `POST` | `/api/v1/preset` | Apply 1-call preset (`{"preset":"dark_everywhere_safe"}`; `reset_defaults` needs `confirm: true`) |
 | `GET` | `/api/v1/config` | Sanitized bridge configuration (secrets redacted) |
 | `GET` | `/api/v1/events` | Real-time `text/event-stream` SSE (`status`, `state_changed`, `chrome_connected`, `active_tab_changed`) |
 | `POST` | `/api/v1/tool/<name>` | Direct JSON call to any MCP tool |
+<!-- nds:routes-table:end -->
 
 ```bash
 # The token from ~/.config/native-dark-selector/config.json (agent_remote_token)

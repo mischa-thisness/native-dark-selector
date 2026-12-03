@@ -11,16 +11,18 @@
 - **Agent Discovery Manifest:** `http://127.0.0.1:18435/.well-known/agent.json`
 
 ## MCP Tools (10)
-- `nds_status` (read-only): Global mode (`blocklist`/`allowlist`), paused state, rule counts, Chrome bridge status, active tab hostname (never the URL or title), and safety flags
-- `nds_list_rules` (read-only): List/filter all per-site rules (`light`/`dark`/`force`) with effective action resolution
-- `nds_get_site_mode` (read-only): Resolve effective mode for any URL or hostname (exact, `www.` alias, parent inheritance, protected Chrome pages)
-- `nds_set_site_mode`: Set any domain/URL to `auto`, `dark`, `force`, or `light` (syncs live to Chrome with optional tab reload)
-- `nds_remove_site_rule`: Remove a per-site override back to `auto`
+<!-- nds:tools-list:start (generated from TOOLS_SPEC / ROUTES by `python mcp/native_dark_mcp.py --write-docs`; do not edit by hand) -->
+- `nds_status` (read-only): Global mode (`blocklist`/`allowlist`), paused state, rule counts, Chrome bridge status, active tab hostname (never URL or title; nothing for incognito), safety flags
+- `nds_list_rules` (read-only): List and filter all per-site overrides (`light`/`dark`/`force`) with resolved effective actions
+- `nds_get_site_mode` (read-only): Resolve effective mode for any URL or hostname (exact, `www.` alias, parent domain walk, protected URL checks)
+- `nds_set_site_mode`: Set a domain/URL to `auto`, `dark`, `force`, or `light` (optional `reload_tabs: true` reloads that site's open tabs)
+- `nds_remove_site_rule`: Remove an explicit per-site override back to `auto`
 - `nds_set_global_mode`: Switch between `blocklist` ("Dark Everywhere") and `allowlist` ("Selected Only")
-- `nds_set_paused`: Pause, resume, or toggle global dark mode across all tabs without losing rules
-- `nds_bulk_rules` (destructive with `replace`): Batch upsert/remove rules or import an exported JSON snapshot (`merge` or `replace`); accepts both `nds_export_rules` shapes and rejects a `replace` that has no rules object; `replace` and `reload_tabs=true` need `confirm=true`, and `dry_run=true` returns the diff
-- `nds_export_rules` (read-only): Export portable JSON backup compatible with the extension popup Import button
-- `nds_preset`: 1-call macros (`dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults`; `reset_defaults` needs `confirm=true`)
+- `nds_set_paused`: Pause, resume, or toggle global dark mode across all tabs without modifying rules
+- `nds_bulk_rules` (destructive): Batch upsert/delete rules or import an exported JSON snapshot (`merge` vs `replace`); `replace` and `reload_tabs: true` need `confirm: true`, `dry_run: true` previews the diff
+- `nds_export_rules` (read-only): Export portable JSON backup compatible with the Chrome popup **Import** button (with or without `include_metadata`)
+- `nds_preset` (destructive): 1-call macros: `dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults` (only `reset_defaults` clears rules; it needs `confirm: true`)
+<!-- nds:tools-list:end -->
 
 ## MCP Resources (3)
 - `nds://status`

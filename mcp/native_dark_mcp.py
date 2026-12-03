@@ -661,6 +661,9 @@ def unwrap_rules_snapshot(snapshot: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+TOOL_DOCS: Dict[str, str] = {}
+
+
 def _tool_spec(
     name: str,
     title: str,
@@ -671,7 +674,10 @@ def _tool_spec(
     read_only: bool = False,
     destructive: bool = False,
     idempotent: bool = True,
+    doc: str = "",
 ) -> Dict[str, Any]:
+    # One-line Markdown summary for the generated tool tables (--write-docs).
+    TOOL_DOCS[name] = doc or title
     schema: Dict[str, Any] = {
         "type": "object",
         "properties": properties,
@@ -707,6 +713,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         read_only=True,
         idempotent=True,
+        doc="Global mode (`blocklist`/`allowlist`), paused state, rule counts, Chrome bridge status, active tab hostname (never URL or title; nothing for incognito), safety flags",
     ),
     _tool_spec(
         "nds_list_rules",
@@ -730,6 +737,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         read_only=True,
         idempotent=True,
+        doc="List and filter all per-site overrides (`light`/`dark`/`force`) with resolved effective actions",
     ),
     _tool_spec(
         "nds_get_site_mode",
@@ -744,6 +752,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         required=["site"],
         read_only=True,
         idempotent=True,
+        doc="Resolve effective mode for any URL or hostname (exact, `www.` alias, parent domain walk, protected URL checks)",
     ),
     _tool_spec(
         "nds_set_site_mode",
@@ -767,6 +776,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         required=["site", "rule"],
         read_only=False,
         idempotent=True,
+        doc="Set a domain/URL to `auto`, `dark`, `force`, or `light` (optional `reload_tabs: true` reloads that site's open tabs)",
     ),
     _tool_spec(
         "nds_remove_site_rule",
@@ -785,6 +795,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         required=["site"],
         read_only=False,
         idempotent=True,
+        doc="Remove an explicit per-site override back to `auto`",
     ),
     _tool_spec(
         "nds_set_global_mode",
@@ -800,6 +811,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         required=["mode"],
         read_only=False,
         idempotent=True,
+        doc="Switch between `blocklist` (\"Dark Everywhere\") and `allowlist` (\"Selected Only\")",
     ),
     _tool_spec(
         "nds_set_paused",
@@ -818,6 +830,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         read_only=False,
         idempotent=False,
+        doc="Pause, resume, or toggle global dark mode across all tabs without modifying rules",
     ),
     _tool_spec(
         "nds_bulk_rules",
@@ -859,6 +872,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         read_only=False,
         destructive=True,
         idempotent=False,
+        doc="Batch upsert/delete rules or import an exported JSON snapshot (`merge` vs `replace`); `replace` and `reload_tabs: true` need `confirm: true`, `dry_run: true` previews the diff",
     ),
     _tool_spec(
         "nds_export_rules",
@@ -872,6 +886,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         read_only=True,
         idempotent=True,
+        doc="Export portable JSON backup compatible with the Chrome popup **Import** button (with or without `include_metadata`)",
     ),
     _tool_spec(
         "nds_preset",
@@ -902,6 +917,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         read_only=False,
         destructive=True,
         idempotent=True,
+        doc="1-call macros: `dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults` (only `reset_defaults` clears rules; it needs `confirm: true`)",
     ),
 ]
 
@@ -962,6 +978,239 @@ PROMPTS_SPEC: List[Dict[str, Any]] = [
         "arguments": [],
     },
 ]
+
+
+# ---------------------------------------------------------------------------
+# HTTP Route Table (drives request dispatch, /openapi.json and the generated docs)
+# ---------------------------------------------------------------------------
+
+TOOLS_BY_NAME: Dict[str, Dict[str, Any]] = {t["name"]: t for t in TOOLS_SPEC}
+
+
+@dataclass(frozen=True)
+class Route:
+    """One HTTP method + path. `tool` routes call that MCP tool, with arguments from the
+    query string (body='none') or from the JSON body; `special` routes have their own
+    handler in NdsRequestHandler._route."""
+
+    method: str
+    path: str
+    summary: str  # OpenAPI summary
+    doc: str  # Markdown "Purpose" cell in the generated route tables
+    tool: Optional[str] = None
+    special: Optional[str] = None
+    body: str = "none"  # "none" | "required" | "optional"
+    query: Tuple[Tuple[str, Dict[str, Any], bool], ...] = ()  # (name, schema, required)
+    responses: Tuple[Tuple[str, str], ...] = (("200", "OK"),)
+    doc_path: str = ""  # path as shown in the docs (defaults to `path`)
+    discovery: bool = False  # served even when agent_mcp_enabled is false
+
+
+_BOOL = {"type": "boolean"}
+_STR = {"type": "string"}
+
+ROUTES: Tuple[Route, ...] = (
+    Route("GET", "/.well-known/agent.json", "Machine-readable AI agent discovery manifest",
+          "Machine-readable AI agent discovery manifest", special="agent_manifest",
+          responses=(("200", "Agent manifest JSON"),), discovery=True),
+    Route("GET", "/openapi.json", "OpenAPI 3.1.0 specification", "Full OpenAPI 3.1.0 specification",
+          special="openapi", responses=(("200", "OpenAPI JSON"),), discovery=True),
+    Route("GET", "/mcp", "MCP Streamable HTTP transport metadata", "Streamable HTTP MCP JSON-RPC 2.0 endpoint",
+          special="mcp", responses=(("200", "Transport info"),)),
+    Route("POST", "/mcp", "MCP JSON-RPC 2.0 endpoint (tools, resources, prompts)", "Streamable HTTP MCP JSON-RPC 2.0 endpoint",
+          special="mcp", body="required", responses=(("200", "JSON-RPC response"), ("202", "Notification accepted"))),
+    Route("DELETE", "/mcp", "Close MCP session", "Streamable HTTP MCP JSON-RPC 2.0 endpoint",
+          special="mcp", responses=(("204", "Session closed"),)),
+    Route("GET", "/api/v1/status", "Get global mode, paused state, rule counts, and bridge/active-tab status",
+          "Live status snapshot (`?refresh=true` pulls fresh Chrome state)", tool="nds_status",
+          query=(("refresh", _BOOL, False),), responses=(("200", "Status snapshot"),)),
+    Route("GET", "/api/v1/rules", "List and filter per-site dark mode rules",
+          "List/filter rules (`?rule=light&query=google&sort=host`)", tool="nds_list_rules",
+          query=(
+              ("rule", {"type": "string", "enum": ["light", "dark", "force"]}, False),
+              ("query", _STR, False),
+              ("sort", {"type": "string", "enum": ["host", "rule"]}, False),
+          ),
+          responses=(("200", "Rules list & map"),)),
+    Route("GET", "/api/v1/site", "Resolve effective dark mode for a URL or hostname",
+          "Resolve effective mode for a URL or hostname", tool="nds_get_site_mode",
+          query=(("site", _STR, True),), responses=(("200", "Effective resolution"),), doc_path="/api/v1/site?site=<url>"),
+    Route("POST", "/api/v1/site", "Set per-site dark mode rule (auto/dark/force/light)",
+          'Set site rule (`{"site":"docs.google.com","rule":"light"}`)', tool="nds_set_site_mode",
+          body="required", responses=(("200", "Updated site rule"),)),
+    Route("DELETE", "/api/v1/site", "Remove per-site override back to auto",
+          'Remove site override (`{"site":"docs.google.com"}` or `?site=...`)', tool="nds_remove_site_rule",
+          body="required", responses=(("200", "Removal result"),)),
+    Route("POST", "/api/v1/site/remove", "Remove per-site override back to auto (POST alias)",
+          "Remove site override (POST alias of `DELETE /api/v1/site`)", tool="nds_remove_site_rule",
+          body="required", responses=(("200", "Removal result"),)),
+    Route("POST", "/api/v1/mode", "Switch global mode between blocklist and allowlist",
+          'Switch global mode (`{"mode":"blocklist"}` or `{"mode":"allowlist"}`)', tool="nds_set_global_mode",
+          body="required", responses=(("200", "Updated global mode"),)),
+    Route("POST", "/api/v1/paused", "Pause, resume, or toggle global dark mode",
+          'Pause/resume/toggle (`{"action":"pause"}` or `{"paused":true}`)', tool="nds_set_paused",
+          body="optional", responses=(("200", "Updated pause state"),)),
+    Route("POST", "/api/v1/rules/bulk", "Batch upsert/remove rules or import snapshot JSON",
+          "Batch upsert/remove or snapshot import (`replace` and `reload_tabs` need `confirm: true`; `dry_run: true` previews)",
+          tool="nds_bulk_rules", body="required", responses=(("200", "Bulk mutation summary"),)),
+    Route("GET", "/api/v1/export", "Export portable rules JSON backup",
+          "Portable JSON rules export (`?include_metadata=true`); both shapes can be restored with `nds_bulk_rules` or the popup **Import** button",
+          tool="nds_export_rules", query=(("include_metadata", _BOOL, False),), responses=(("200", "Portable backup JSON"),)),
+    Route("POST", "/api/v1/preset", "Apply 1-call preset macro",
+          'Apply 1-call preset (`{"preset":"dark_everywhere_safe"}`; `reset_defaults` needs `confirm: true`)',
+          tool="nds_preset", body="required", responses=(("200", "Preset result"),)),
+    Route("GET", "/api/v1/config", "Get sanitized bridge configuration (secrets redacted)",
+          "Sanitized bridge configuration (secrets redacted)", special="config", responses=(("200", "Sanitized config"),)),
+    Route("GET", "/api/v1/events", "Live Server-Sent Events (SSE) stream of dark mode & bridge state updates",
+          "Real-time `text/event-stream` SSE (`status`, `state_changed`, `chrome_connected`, `active_tab_changed`)",
+          special="sse", responses=(("200", "text/event-stream"),)),
+    Route("POST", "/api/v1/tool/{tool_name}", "Invoke any MCP tool directly over HTTP JSON",
+          "Direct JSON call to any MCP tool", special="tool", body="optional",
+          responses=(("200", "Tool structured output"),), doc_path="/api/v1/tool/<name>"),
+)
+
+ROUTE_INDEX: Dict[Tuple[str, str], Route] = {(r.method, r.path): r for r in ROUTES}
+TOOL_ROUTE_PREFIX = "/api/v1/tool/"
+DISCOVERY_PATHS = frozenset(r.path for r in ROUTES if r.discovery)
+
+
+def match_route(method: str, path: str) -> Tuple[Optional[Route], Optional[str]]:
+    """The ROUTES entry for a request (HEAD counts as GET) and, for /api/v1/tool/<name>, the tool name."""
+    method = "GET" if method == "HEAD" else method
+    hit = ROUTE_INDEX.get((method, path))
+    if hit is not None:
+        return hit, hit.tool
+    if path.startswith(TOOL_ROUTE_PREFIX) and len(path) > len(TOOL_ROUTE_PREFIX):
+        hit = ROUTE_INDEX.get((method, TOOL_ROUTE_PREFIX + "{tool_name}"))
+        if hit is not None:
+            return hit, path[len(TOOL_ROUTE_PREFIX):]
+    return None, None
+
+
+def route_query_args(spec: Route, qs: Dict[str, List[str]]) -> Dict[str, Any]:
+    """Tool arguments from the query string of a body-less tool route."""
+    args: Dict[str, Any] = {}
+    for name, schema, _required in spec.query:
+        if name not in qs:
+            continue
+        raw = qs[name][0]
+        args[name] = raw.lower() in ("1", "true", "yes") if schema.get("type") == "boolean" else raw
+    return args
+
+
+def build_openapi_paths() -> Dict[str, Any]:
+    paths: Dict[str, Any] = {}
+    for r in ROUTES:
+        op: Dict[str, Any] = {"summary": r.summary}
+        params = [
+            {"name": n, "in": "query", **({"required": True} if req else {}), "schema": schema}
+            for n, schema, req in r.query
+        ]
+        if r.special == "tool":
+            params.append(
+                {"name": "tool_name", "in": "path", "required": True, "schema": {"type": "string", "enum": [t["name"] for t in TOOLS_SPEC]}}
+            )
+        if params:
+            op["parameters"] = params
+        if r.tool and r.body != "none":
+            op["requestBody"] = {
+                "required": r.body == "required",
+                "content": {"application/json": {"schema": TOOLS_BY_NAME[r.tool]["inputSchema"]}},
+            }
+        op["responses"] = {code: {"description": desc} for code, desc in r.responses}
+        paths.setdefault(r.path, {})[r.method.lower()] = op
+    return paths
+
+
+# Generated documentation blocks: Markdown between <!-- nds:<block>:start ... --> and
+# <!-- nds:<block>:end --> markers. Regenerate with --write-docs; --check-docs (and the
+# self-test) fail when a block is stale, so the docs cannot drift from TOOLS_SPEC / ROUTES.
+
+def _md_cell(text: str) -> str:
+    return text.replace("|", "\\|")
+
+
+def render_tools_table() -> str:
+    rows = ["| Tool | Read-Only | Destructive | What It Controls |", "|---|---|---|---|"]
+    for t in TOOLS_SPEC:
+        ann = t["annotations"]
+        rows.append(
+            f"| `{t['name']}` | {'Yes' if ann['readOnlyHint'] else 'No'} | {'Yes' if ann['destructiveHint'] else 'No'} | {_md_cell(TOOL_DOCS[t['name']])} |"
+        )
+    return "\n".join(rows)
+
+
+def render_tools_list() -> str:
+    out = []
+    for t in TOOLS_SPEC:
+        ann = t["annotations"]
+        tag = " (read-only)" if ann["readOnlyHint"] else (" (destructive)" if ann["destructiveHint"] else "")
+        out.append(f"- `{t['name']}`{tag}: {TOOL_DOCS[t['name']]}")
+    return "\n".join(out)
+
+
+def render_routes_table() -> str:
+    rows = ["| Method | Route | Purpose |", "|---|---|---|"]
+    merged: List[List[Any]] = []  # [methods, doc_path, doc]; same path + purpose share a row
+    for r in ROUTES:
+        shown = r.doc_path or r.path
+        if merged and merged[-1][1] == shown and merged[-1][2] == r.doc:
+            merged[-1][0].append(r.method)
+        else:
+            merged.append([[r.method], shown, r.doc])
+    for methods, shown, doc in merged:
+        rows.append(f"| `{'/'.join(methods)}` | `{shown}` | {_md_cell(doc)} |")
+    return "\n".join(rows)
+
+
+DOC_BLOCKS: Dict[str, Callable[[], str]] = {
+    "tools-table": render_tools_table,
+    "tools-list": render_tools_list,
+    "routes-table": render_routes_table,
+}
+DOC_FILES: Dict[str, Tuple[str, ...]] = {
+    "README.md": ("tools-table", "routes-table"),
+    "mcp/README.md": ("tools-table", "routes-table"),
+    "llms.txt": ("tools-list",),
+}
+_DOC_BLOCK_RE = re.compile(r"(<!-- nds:([a-z-]+):start[^>]*-->\n)(.*?)(<!-- nds:\2:end -->)", re.DOTALL)
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def sync_generated_docs(root: Optional[Path] = None, *, write: bool = False) -> List[str]:
+    """Compare (or with write=True, rewrite) the generated blocks; return the stale ones."""
+    root = root or repo_root()
+    stale: List[str] = []
+    for rel, blocks in DOC_FILES.items():
+        path = root / rel
+        raw = ""
+        if path.exists():
+            with open(path, encoding="utf-8", newline="") as fh:  # keep CRLF visible
+                raw = fh.read()
+        crlf = "\r\n" in raw
+        text = raw.replace("\r\n", "\n")
+        found = {m.group(2) for m in _DOC_BLOCK_RE.finditer(text)}
+        for name in blocks:
+            if name not in found:
+                stale.append(f"{rel}: missing <!-- nds:{name}:start --> / <!-- nds:{name}:end --> markers")
+
+        def _fill(m: "re.Match[str]") -> str:
+            name = m.group(2)
+            if name not in DOC_BLOCKS:
+                return m.group(0)
+            want = DOC_BLOCKS[name]() + "\n"
+            if m.group(3) != want:
+                stale.append(f"{rel}: block {name} is out of date")
+            return m.group(1) + want + m.group(4)
+
+        new_text = _DOC_BLOCK_RE.sub(_fill, text)
+        if write and new_text != text:
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(new_text.replace("\n", "\r\n") if crlf else new_text)
+    return stale
 
 
 # ---------------------------------------------------------------------------
@@ -2169,105 +2418,7 @@ class NdsEngine:
                 "license": {"name": "MIT"},
             },
             "servers": [{"url": base, "description": "Local Native Dark Selector Bridge"}],
-            "paths": {
-                "/.well-known/agent.json": {
-                    "get": {"summary": "Machine-readable AI agent discovery manifest", "responses": {"200": {"description": "Agent manifest JSON"}}}
-                },
-                "/openapi.json": {
-                    "get": {"summary": "OpenAPI 3.1.0 specification", "responses": {"200": {"description": "OpenAPI JSON"}}}
-                },
-                "/mcp": {
-                    "get": {"summary": "MCP Streamable HTTP transport metadata", "responses": {"200": {"description": "Transport info"}}},
-                    "post": {"summary": "MCP JSON-RPC 2.0 endpoint (tools, resources, prompts)", "responses": {"200": {"description": "JSON-RPC response"}, "202": {"description": "Notification accepted"}}},
-                    "delete": {"summary": "Close MCP session", "responses": {"204": {"description": "Session closed"}}},
-                },
-                "/api/v1/status": {
-                    "get": {"summary": "Get global mode, paused state, rule counts, and bridge/active-tab status", "responses": {"200": {"description": "Status snapshot"}}}
-                },
-                "/api/v1/rules": {
-                    "get": {
-                        "summary": "List and filter per-site dark mode rules",
-                        "parameters": [
-                            {"name": "rule", "in": "query", "schema": {"type": "string", "enum": ["light", "dark", "force"]}},
-                            {"name": "query", "in": "query", "schema": {"type": "string"}},
-                            {"name": "sort", "in": "query", "schema": {"type": "string", "enum": ["host", "rule"]}},
-                        ],
-                        "responses": {"200": {"description": "Rules list & map"}},
-                    }
-                },
-                "/api/v1/site": {
-                    "get": {
-                        "summary": "Resolve effective dark mode for a URL or hostname",
-                        "parameters": [{"name": "site", "in": "query", "required": True, "schema": {"type": "string"}}],
-                        "responses": {"200": {"description": "Effective resolution"}},
-                    },
-                    "post": {
-                        "summary": "Set per-site dark mode rule (auto/dark/force/light)",
-                        "requestBody": {"required": True, "content": {"application/json": {"schema": TOOLS_SPEC[3]["inputSchema"]}}},
-                        "responses": {"200": {"description": "Updated site rule"}},
-                    },
-                    "delete": {
-                        "summary": "Remove per-site override back to auto",
-                        "requestBody": {"required": True, "content": {"application/json": {"schema": TOOLS_SPEC[4]["inputSchema"]}}},
-                        "responses": {"200": {"description": "Removal result"}},
-                    },
-                },
-                "/api/v1/site/remove": {
-                    "post": {
-                        "summary": "Remove per-site override back to auto (POST alias)",
-                        "requestBody": {"required": True, "content": {"application/json": {"schema": TOOLS_SPEC[4]["inputSchema"]}}},
-                        "responses": {"200": {"description": "Removal result"}},
-                    }
-                },
-                "/api/v1/mode": {
-                    "post": {
-                        "summary": "Switch global mode between blocklist and allowlist",
-                        "requestBody": {"required": True, "content": {"application/json": {"schema": TOOLS_SPEC[5]["inputSchema"]}}},
-                        "responses": {"200": {"description": "Updated global mode"}},
-                    }
-                },
-                "/api/v1/paused": {
-                    "post": {
-                        "summary": "Pause, resume, or toggle global dark mode",
-                        "requestBody": {"required": False, "content": {"application/json": {"schema": TOOLS_SPEC[6]["inputSchema"]}}},
-                        "responses": {"200": {"description": "Updated pause state"}},
-                    }
-                },
-                "/api/v1/rules/bulk": {
-                    "post": {
-                        "summary": "Batch upsert/remove rules or import snapshot JSON",
-                        "requestBody": {"required": True, "content": {"application/json": {"schema": TOOLS_SPEC[7]["inputSchema"]}}},
-                        "responses": {"200": {"description": "Bulk mutation summary"}},
-                    }
-                },
-                "/api/v1/export": {
-                    "get": {
-                        "summary": "Export portable rules JSON backup",
-                        "parameters": [{"name": "include_metadata", "in": "query", "schema": {"type": "boolean"}}],
-                        "responses": {"200": {"description": "Portable backup JSON"}},
-                    }
-                },
-                "/api/v1/preset": {
-                    "post": {
-                        "summary": "Apply 1-call preset macro",
-                        "requestBody": {"required": True, "content": {"application/json": {"schema": TOOLS_SPEC[9]["inputSchema"]}}},
-                        "responses": {"200": {"description": "Preset result"}},
-                    }
-                },
-                "/api/v1/config": {
-                    "get": {"summary": "Get sanitized bridge configuration (secrets redacted)", "responses": {"200": {"description": "Sanitized config"}}}
-                },
-                "/api/v1/events": {
-                    "get": {"summary": "Live Server-Sent Events (SSE) stream of dark mode & bridge state updates", "responses": {"200": {"description": "text/event-stream"}}}
-                },
-                "/api/v1/tool/{tool_name}": {
-                    "post": {
-                        "summary": "Invoke any MCP tool directly over HTTP JSON",
-                        "parameters": [{"name": "tool_name", "in": "path", "required": True, "schema": {"type": "string", "enum": [t["name"] for t in TOOLS_SPEC]}}],
-                        "responses": {"200": {"description": "Tool structured output"}},
-                    }
-                },
-            },
+            "paths": build_openapi_paths(),
         }
 
 
@@ -2790,20 +2941,17 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         route = parsed.path.rstrip("/") or "/"
         qs = urllib.parse.parse_qs(parsed.query)
+        # ROUTES is the single route table: it drives this dispatch, /openapi.json and the docs.
+        spec, path_tool = match_route(self.command, route)
 
         # Discovery routes stay readable even when agent_mcp_enabled=false
-        if route == "/.well-known/agent.json":
-            if self.command not in ("GET", "HEAD"):
+        if route in DISCOVERY_PATHS:
+            if spec is None:
                 self._send_json(405, {"ok": False, "error": "method_not_allowed"})
-                return
-            self._send_json(200, self.engine.build_agent_manifest())
-            return
-
-        if route == "/openapi.json":
-            if self.command not in ("GET", "HEAD"):
-                self._send_json(405, {"ok": False, "error": "method_not_allowed"})
-                return
-            self._send_json(200, self.engine.build_openapi_schema())
+            elif spec.special == "agent_manifest":
+                self._send_json(200, self.engine.build_agent_manifest())
+            else:
+                self._send_json(200, self.engine.build_openapi_schema())
             return
 
         # Master kill switch
@@ -2883,59 +3031,27 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, resp, extra_headers=extra)
             return
 
+        if spec is None or (spec.special == "sse" and self.command != "GET"):
+            self._send_json(404, {"ok": False, "error": "not_found", "path": route})
+            return
+
         # Live SSE stream
-        if route == "/api/v1/events" and self.command == "GET":
+        if spec.special == "sse":
             self._handle_sse()
             return
 
-        # REST GET endpoints
-        if self.command in ("GET", "HEAD"):
-            if route == "/api/v1/status":
-                refresh = (qs.get("refresh", ["false"])[0]).lower() in ("1", "true", "yes")
-                self._send_json(200, self.engine.build_status_payload(refresh=refresh))
-                return
-            if route == "/api/v1/rules":
-                rf = qs.get("rule", [None])[0]
-                q = qs.get("query", [None])[0]
-                sb = qs.get("sort", ["host"])[0]
-                ok, payload = self.engine.execute_tool(
-                    "nds_list_rules",
-                    {k: v for k, v in (("rule", rf), ("query", q), ("sort", sb)) if v is not None},
-                )
-                self._send_json(200 if ok else 400, payload)
-                return
-            if route == "/api/v1/site":
-                site = qs.get("site", [""])[0]
-                ok, payload = self.engine.execute_tool("nds_get_site_mode", {"site": site})
-                self._send_json(200 if ok else 400, payload)
-                return
-            if route == "/api/v1/export":
-                inc = (qs.get("include_metadata", ["false"])[0]).lower() in ("1", "true", "yes")
-                ok, payload = self.engine.execute_tool("nds_export_rules", {"include_metadata": inc})
-                self._send_json(200 if ok else 400, payload)
-                return
-            if route == "/api/v1/config":
-                self._send_json(200, self.engine.build_sanitized_config())
-                return
+        if spec.special == "config":
+            self._send_json(200, self.engine.build_sanitized_config())
+            return
 
-        # REST POST / DELETE control endpoints
-        tool_map_post = {
-            "/api/v1/site": "nds_set_site_mode",
-            "/api/v1/site/remove": "nds_remove_site_rule",
-            "/api/v1/mode": "nds_set_global_mode",
-            "/api/v1/paused": "nds_set_paused",
-            "/api/v1/rules/bulk": "nds_bulk_rules",
-            "/api/v1/preset": "nds_preset",
-        }
-        mapped_tool: Optional[str] = None
-        if self.command == "POST":
-            if route in tool_map_post:
-                mapped_tool = tool_map_post[route]
-            elif route.startswith("/api/v1/tool/"):
-                mapped_tool = route[len("/api/v1/tool/"):]
-        elif self.command == "DELETE" and route == "/api/v1/site":
-            mapped_tool = "nds_remove_site_rule"
+        mapped_tool = path_tool
+        # REST GET endpoints: tool arguments come from the query string
+        if mapped_tool and spec.body == "none":
+            ok, payload = self.engine.execute_tool(mapped_tool, route_query_args(spec, qs))
+            self._send_json(200 if ok else 400, payload)
+            return
 
+        # REST POST / DELETE control endpoints: tool arguments come from the JSON body
         if mapped_tool:
             ok_body, body_obj = self._read_json_body()
             if not ok_body:
@@ -3156,6 +3272,34 @@ def run_self_test() -> int:
                 st, _, body = _http_call(base, "GET", "/openapi.json")
                 oa = json.loads(body)
                 check("GET /openapi.json (OpenAPI 3.1.0)", st == 200 and oa.get("openapi") == "3.1.0")
+                check(
+                    "OpenAPI paths and methods are exactly the ROUTES table",
+                    {(m.upper(), p) for p, ops in oa["paths"].items() for m in ops} == {(r.method, r.path) for r in ROUTES},
+                )
+                check(
+                    "OpenAPI request bodies use the schema of the routed tool",
+                    oa["paths"]["/api/v1/site/remove"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+                    == TOOLS_BY_NAME["nds_remove_site_rule"]["inputSchema"]
+                    and oa["paths"]["/api/v1/rules/bulk"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+                    == TOOLS_BY_NAME["nds_bulk_rules"]["inputSchema"],
+                )
+                check(
+                    "Every ROUTES entry dispatches to itself; tool routes name a real tool",
+                    all(match_route(r.method, r.path)[0] is r for r in ROUTES)
+                    and all(r.tool in TOOLS_BY_NAME for r in ROUTES if r.tool)
+                    and match_route("HEAD", "/api/v1/status")[0] is ROUTE_INDEX[("GET", "/api/v1/status")]
+                    and match_route("POST", "/api/v1/tool/nds_status") == (ROUTE_INDEX[("POST", "/api/v1/tool/{tool_name}")], "nds_status")
+                    and match_route("POST", "/api/v1/status") == (None, None),
+                )
+                st, _, body = _http_call(base, "POST", "/api/v1/site/remove", {"site": "never-set.example"})
+                check("POST /api/v1/site/remove (documented alias) is served", st == 200 and json.loads(body).get("existed") is False)
+                if (repo_root() / "README.md").exists():
+                    stale_docs = sync_generated_docs()
+                    check(
+                        "Generated tool/route tables in README.md, mcp/README.md, llms.txt are current (--write-docs)",
+                        not stale_docs,
+                        detail="; ".join(stale_docs),
+                    )
 
                 # 2. Browser Origin CSRF rejection (403)
                 st, _, body = _http_call(base, "GET", "/api/v1/status", headers={"Origin": "https://evil.example"})
@@ -4073,6 +4217,14 @@ def main() -> None:
         help="Print ready-to-paste MCP client JSON config snippet and exit",
     )
     parser.add_argument("--self-test", action="store_true", help="Run isolated end-to-end MCP/REST/SSE/security self-test")
+    docs = parser.add_mutually_exclusive_group()
+    docs.add_argument("--print-docs", action="store_true", help="Print the generated Markdown tool and route tables and exit")
+    docs.add_argument(
+        "--check-docs",
+        action="store_true",
+        help="Exit 1 if the generated tables in README.md, mcp/README.md or llms.txt are out of date",
+    )
+    docs.add_argument("--write-docs", action="store_true", help="Regenerate the tool and route tables in README.md, mcp/README.md and llms.txt")
     parser.add_argument(
         "--init-token",
         action="store_true",
@@ -4082,6 +4234,19 @@ def main() -> None:
 
     if args.self_test:
         sys.exit(run_self_test())
+
+    if args.print_docs:
+        for name, render in DOC_BLOCKS.items():
+            print(f"<!-- nds:{name}:start -->\n{render()}\n<!-- nds:{name}:end -->\n")
+        return
+    if args.check_docs or args.write_docs:
+        stale = sync_generated_docs(write=args.write_docs)
+        for item in stale:
+            print(("updated: " if args.write_docs else "stale: ") + item)
+        if args.check_docs and stale:
+            print("Run: python mcp/native_dark_mcp.py --write-docs")
+            sys.exit(1)
+        return
 
     configure_logging()
 

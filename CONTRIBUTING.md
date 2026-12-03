@@ -35,7 +35,10 @@ python3 -m py_compile mcp/native_dark_mcp.py mcp/native_host.py
 python3 mcp/native_dark_mcp.py --self-test
 python3 mcp/native_host.py --self-test
 
-# 5. Verify shell script syntax (macOS/Linux)
+# 5. Check that the generated tool/route tables in the docs match the code
+python3 mcp/native_dark_mcp.py --check-docs
+
+# 6. Verify shell script syntax (macOS/Linux)
 bash -n scripts/build.sh scripts/install-native-host.sh
 ```
 
@@ -50,4 +53,5 @@ Output archives are created in `dist/` (gitignored).
 
 - Keep PRs focused and well-scoped.
 - Update documentation (`README.md`, `mcp/README.md`, `llms.txt`, `AGENTS.md`, or `skills/native-dark-selector/SKILL.md`) whenever adding or changing tools, REST routes, or extension behavior.
+- Tools and HTTP routes are defined once in `mcp/native_dark_mcp.py` (`TOOLS_SPEC` with each tool's `doc=` summary, and `ROUTES`). That table drives request dispatch and `/openapi.json`; the tool and route tables between `<!-- nds:...:start -->` / `<!-- nds:...:end -->` markers in `README.md`, `mcp/README.md` and `llms.txt` are generated from it. Never edit those blocks by hand: change the code and run `python3 mcp/native_dark_mcp.py --write-docs`.
 - Ensure GitHub Actions CI (`.github/workflows/ci.yml`) passes cleanly.

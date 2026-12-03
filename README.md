@@ -100,18 +100,20 @@ python3 mcp/native_dark_mcp.py --print-config [http|stdio|claude|cursor|antigrav
 
 ### MCP Tools, Resources & Prompts
 
-| Tool | Read-Only | Controls |
-|---|---|---|
-| `nds_status` | Yes | Global mode, paused state, rule counts, Chrome bridge status, active tab hostname (never URL or title), safety flags |
-| `nds_list_rules` | Yes | List and filter per-site rules (`light`/`dark`/`force`) with resolved effective actions |
-| `nds_get_site_mode` | Yes | Resolve effective mode for any URL/hostname (exact, `www.` alias, parent walk, protected check) |
-| `nds_set_site_mode` | No | Set any domain/URL to `auto`, `dark`, `force`, or `light` (optional `reload_tabs`) |
-| `nds_remove_site_rule` | No | Remove an explicit per-site override back to `auto` |
-| `nds_set_global_mode` | No | Switch between `blocklist` ("Dark Everywhere") and `allowlist` ("Selected Only") |
-| `nds_set_paused` | No | Pause, resume, or toggle global dark mode across all tabs without losing rules |
-| `nds_bulk_rules` | No | Batch upsert/remove rules or import an exported JSON snapshot (`merge` vs `replace`; `replace` and `reload_tabs` need `confirm: true`, `dry_run: true` previews) |
-| `nds_export_rules` | Yes | Export portable JSON backup compatible with the Chrome popup **Import** button (with or without `include_metadata`) |
-| `nds_preset` | No | 1-call macros: `dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults` (needs `confirm: true`) |
+<!-- nds:tools-table:start (generated from TOOLS_SPEC / ROUTES by `python mcp/native_dark_mcp.py --write-docs`; do not edit by hand) -->
+| Tool | Read-Only | Destructive | What It Controls |
+|---|---|---|---|
+| `nds_status` | Yes | No | Global mode (`blocklist`/`allowlist`), paused state, rule counts, Chrome bridge status, active tab hostname (never URL or title; nothing for incognito), safety flags |
+| `nds_list_rules` | Yes | No | List and filter all per-site overrides (`light`/`dark`/`force`) with resolved effective actions |
+| `nds_get_site_mode` | Yes | No | Resolve effective mode for any URL or hostname (exact, `www.` alias, parent domain walk, protected URL checks) |
+| `nds_set_site_mode` | No | No | Set a domain/URL to `auto`, `dark`, `force`, or `light` (optional `reload_tabs: true` reloads that site's open tabs) |
+| `nds_remove_site_rule` | No | No | Remove an explicit per-site override back to `auto` |
+| `nds_set_global_mode` | No | No | Switch between `blocklist` ("Dark Everywhere") and `allowlist` ("Selected Only") |
+| `nds_set_paused` | No | No | Pause, resume, or toggle global dark mode across all tabs without modifying rules |
+| `nds_bulk_rules` | No | Yes | Batch upsert/delete rules or import an exported JSON snapshot (`merge` vs `replace`); `replace` and `reload_tabs: true` need `confirm: true`, `dry_run: true` previews the diff |
+| `nds_export_rules` | Yes | No | Export portable JSON backup compatible with the Chrome popup **Import** button (with or without `include_metadata`) |
+| `nds_preset` | No | Yes | 1-call macros: `dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults` (only `reset_defaults` clears rules; it needs `confirm: true`) |
+<!-- nds:tools-table:end -->
 
 - **3 Live Resources (`resources/read`):** `nds://status`, `nds://rules`, `nds://config` *(secret tokens automatically redacted)*.
 - **3 Built-In Prompts (`prompts/get`):** `configure-dark-mode`, `fix-broken-site`, `audit-rules`.
@@ -128,8 +130,27 @@ python3 mcp/native_dark_mcp.py --print-config [http|stdio|claude|cursor|antigrav
 
 All tools are also exposed as standard JSON HTTP endpoints on `http://127.0.0.1:18435`:
 
-- **Discovery & Live Stream:** `GET /.well-known/agent.json`, `GET /openapi.json` (OpenAPI 3.1.0), `GET /api/v1/status`, `GET /api/v1/rules`, `GET /api/v1/site?site=<url>`, `GET /api/v1/export`, `GET /api/v1/config`, `GET /api/v1/events` (`text/event-stream` SSE).
-- **Control (`POST` / `DELETE`):** `POST /api/v1/site`, `DELETE /api/v1/site`, `POST /api/v1/mode`, `POST /api/v1/paused`, `POST /api/v1/rules/bulk`, `POST /api/v1/preset`, `POST /api/v1/tool/<tool_name>`.
+<!-- nds:routes-table:start (generated from TOOLS_SPEC / ROUTES by `python mcp/native_dark_mcp.py --write-docs`; do not edit by hand) -->
+| Method | Route | Purpose |
+|---|---|---|
+| `GET` | `/.well-known/agent.json` | Machine-readable AI agent discovery manifest |
+| `GET` | `/openapi.json` | Full OpenAPI 3.1.0 specification |
+| `GET/POST/DELETE` | `/mcp` | Streamable HTTP MCP JSON-RPC 2.0 endpoint |
+| `GET` | `/api/v1/status` | Live status snapshot (`?refresh=true` pulls fresh Chrome state) |
+| `GET` | `/api/v1/rules` | List/filter rules (`?rule=light&query=google&sort=host`) |
+| `GET` | `/api/v1/site?site=<url>` | Resolve effective mode for a URL or hostname |
+| `POST` | `/api/v1/site` | Set site rule (`{"site":"docs.google.com","rule":"light"}`) |
+| `DELETE` | `/api/v1/site` | Remove site override (`{"site":"docs.google.com"}` or `?site=...`) |
+| `POST` | `/api/v1/site/remove` | Remove site override (POST alias of `DELETE /api/v1/site`) |
+| `POST` | `/api/v1/mode` | Switch global mode (`{"mode":"blocklist"}` or `{"mode":"allowlist"}`) |
+| `POST` | `/api/v1/paused` | Pause/resume/toggle (`{"action":"pause"}` or `{"paused":true}`) |
+| `POST` | `/api/v1/rules/bulk` | Batch upsert/remove or snapshot import (`replace` and `reload_tabs` need `confirm: true`; `dry_run: true` previews) |
+| `GET` | `/api/v1/export` | Portable JSON rules export (`?include_metadata=true`); both shapes can be restored with `nds_bulk_rules` or the popup **Import** button |
+| `POST` | `/api/v1/preset` | Apply 1-call preset (`{"preset":"dark_everywhere_safe"}`; `reset_defaults` needs `confirm: true`) |
+| `GET` | `/api/v1/config` | Sanitized bridge configuration (secrets redacted) |
+| `GET` | `/api/v1/events` | Real-time `text/event-stream` SSE (`status`, `state_changed`, `chrome_connected`, `active_tab_changed`) |
+| `POST` | `/api/v1/tool/<name>` | Direct JSON call to any MCP tool |
+<!-- nds:routes-table:end -->
 
 ```bash
 # The token from ~/.config/native-dark-selector/config.json (agent_remote_token)
