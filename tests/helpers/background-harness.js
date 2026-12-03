@@ -23,10 +23,12 @@ function makeEvent() {
 
 /* options.grantedPermissions: permissions granted at load (e.g. ["nativeMessaging"]).
  * options.failSyncSet: chrome.storage.sync.set rejects (quota) while this is true.
- * options.tabs: open tabs ({ id, url, active }) returned by chrome.tabs.query. */
+ * options.tabs: open tabs ({ id, url, active }) returned by chrome.tabs.query.
+ * options.fakeTimers: background.js gets a setTimeout that only records callbacks; the test
+ * runs them with timers.runNext() (used to step through reconnect backoff without waiting). */
 function loadBackground(options) {
   const opts = options || {};
-  const stored = { sync: {}, local: {} };
+  const stored = { sync: {}, local: {}, session: {} };
   const created = [];
   const connectCalls = [];
   const ports = [];
@@ -72,9 +74,33 @@ function loadBackground(options) {
             for (const fn of events.storageChanged.listeners) fn(changes, name);
           }, 0);
         }
+      },
+      async remove(key) {
+        delete stored[name][key];
       }
     };
   }
+
+  // Fake timers: pending callbacks in creation order, run on demand.
+  const timers = {
+    pending: [],
+    nextId: 1,
+    setTimeout(fn, delay) {
+      const id = timers.nextId++;
+      timers.pending.push({ id, fn, delay });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.pending = timers.pending.filter((t) => t.id !== id);
+    },
+    /* Run the oldest pending callback; resolves with its delay, or null when none is pending. */
+    async runNext() {
+      const t = timers.pending.shift();
+      if (!t) return null;
+      await t.fn();
+      return t.delay;
+    }
+  };
 
   const runtime = {
     id: EXT_ID,
@@ -117,6 +143,7 @@ function loadBackground(options) {
     storage: {
       sync: storageArea("sync"),
       local: storageArea("local"),
+      session: storageArea("session"),
       onChanged: events.storageChanged
     },
     tabs: {
@@ -164,8 +191,8 @@ function loadBackground(options) {
     chrome,
     console,
     crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000000" },
-    setTimeout,
-    clearTimeout,
+    setTimeout: opts.fakeTimers ? timers.setTimeout : setTimeout,
+    clearTimeout: opts.fakeTimers ? timers.clearTimeout : clearTimeout,
     URL
   };
   context.globalThis = context;
@@ -210,6 +237,7 @@ function loadBackground(options) {
     granted,
     control,
     syncConnectNative,
+    timers,
     send
   };
 }

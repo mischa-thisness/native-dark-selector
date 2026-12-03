@@ -14,7 +14,8 @@ const BRIDGE_PERMISSION = { permissions: ["nativeMessaging"] };
 
 let nativePort = null;
 // "disabled" (nativeMessaging not granted) | "connecting" (port open, no hello_ack yet) |
-// "connected" | "not_installed" | "disconnected"
+// "connected" | "not_installed" | "disconnected" (a retry is scheduled) |
+// "error" (the host kept exiting at startup; retried only on an MCP click or browser start)
 let bridgeStatus = "disconnected";
 // Only what the host reported in hello_ack: null until then, and null when the host could
 // not bind its HTTP port (it then runs sync only).
@@ -25,6 +26,17 @@ let bridgeConfigErrors = [];
 const bridgeStatusWaiters = [];
 let reconnectTimer = null;
 let reconnectAttempt = 0;
+// Retry delays after a failed connection. They only grow while the host fails soon after it
+// is started; a connection that stayed up for BRIDGE_STABLE_MS starts over at the first delay.
+const BRIDGE_RECONNECT_DELAYS_MS = [2000, 5000, 15000, 60000, 300000];
+const BRIDGE_STABLE_MS = 10000;
+// After this many connections in a row that failed at startup, stop retrying (status "error").
+const BRIDGE_MAX_FAST_FAILURES = 5;
+// chrome.storage.session key that keeps the "error" stop across service-worker restarts, so a
+// worker woken by a tab event does not start another round of launches. Cleared on browser
+// restart, on an MCP click and when the permission is granted again.
+const BRIDGE_HALT_KEY = "nds_bridge_halt";
+let bridgeConnectedAt = 0; // Date.now() of the current port's hello_ack, 0 before it
 // Active-tab pushes are debounced and skipped when the host already has the same snapshot.
 const ACTIVE_TAB_PUSH_DELAY_MS = 250;
 let activeTabPushTimer = null;
@@ -600,13 +612,58 @@ async function executeNativeCommand(command, payload) {
 
 function scheduleBridgeReconnect() {
   if (reconnectTimer) return;
-  const delays = [2000, 5000, 15000, 30000];
+  const delays = BRIDGE_RECONNECT_DELAYS_MS;
   const delay = delays[Math.min(reconnectAttempt, delays.length - 1)];
   reconnectAttempt += 1;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     startNativeBridge(false);
   }, delay);
+}
+
+function clearReconnectTimer() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+/* Stop retrying a host that cannot start; only a forced retry (MCP click, browser start,
+ * permission granted) connects again. */
+function haltNativeBridge(reason) {
+  clearReconnectTimer();
+  bridgeLastError = reason;
+  setBridgeStatus("error");
+  const area = chrome.storage && chrome.storage.session;
+  if (area) {
+    area.set({ [BRIDGE_HALT_KEY]: { error: reason, at: new Date().toISOString() } }).catch((err) => {
+      NDS.logDebug("bridge halt save", err);
+    });
+  }
+}
+
+/* The stored stop from an earlier worker in this browser session, or null. */
+async function readBridgeHalt() {
+  const area = chrome.storage && chrome.storage.session;
+  if (!area) return null;
+  try {
+    const res = await area.get(BRIDGE_HALT_KEY);
+    const halt = res && res[BRIDGE_HALT_KEY];
+    return halt && typeof halt === "object" ? halt : null;
+  } catch (err) {
+    NDS.logDebug("bridge halt read", err);
+    return null;
+  }
+}
+
+async function clearBridgeHalt() {
+  const area = chrome.storage && chrome.storage.session;
+  if (!area) return;
+  try {
+    await area.remove(BRIDGE_HALT_KEY);
+  } catch (err) {
+    NDS.logDebug("bridge halt clear", err);
+  }
 }
 
 function bridgeStatusInfo() {
@@ -652,7 +709,12 @@ function waitForBridgeOutcome(timeoutMs) {
 
 function connectNativeBridge(forceRetry) {
   if (nativePort) return true;
-  if (bridgeStatus === "not_installed" && !forceRetry) return false;
+  if ((bridgeStatus === "not_installed" || bridgeStatus === "error") && !forceRetry) return false;
+  if (forceRetry) {
+    // A user or browser action: start a fresh round of retries.
+    clearReconnectTimer();
+    reconnectAttempt = 0;
+  }
   if (!chrome.runtime || typeof chrome.runtime.connectNative !== "function") {
     setBridgeStatus("not_installed");
     return false;
@@ -661,6 +723,7 @@ function connectNativeBridge(forceRetry) {
   try {
     const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
     nativePort = port;
+    bridgeConnectedAt = 0;
     // connectNative returns before the host has started (or failed to): stay "connecting"
     // until hello_ack arrives.
     setBridgeStatus("connecting");
@@ -669,7 +732,9 @@ function connectNativeBridge(forceRetry) {
     port.onMessage.addListener(async (msg) => {
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "hello_ack") {
-        reconnectAttempt = 0;
+        // The retry counter is reset when this connection has stayed up (see onDisconnect),
+        // not here: a host that acks and then dies at once is still failing at startup.
+        bridgeConnectedAt = Date.now();
         applyHostHttpState(msg);
         bridgeConfigErrors = Array.isArray(msg.configErrors) ? msg.configErrors.map(String).slice(0, 10) : [];
         setBridgeStatus("connected");
@@ -709,10 +774,12 @@ function connectNativeBridge(forceRetry) {
       const err = chrome.runtime.lastError;
       const rawMsg = err && err.message ? String(err.message) : "";
       const errMsg = rawMsg.toLowerCase();
-      if (nativePort === port) {
-        nativePort = null;
-        lastActiveTabKey = null;
-      }
+      // A port this worker already replaced or closed: its end changes nothing.
+      if (nativePort !== port) return;
+      nativePort = null;
+      lastActiveTabKey = null;
+      const stable = bridgeConnectedAt > 0 && Date.now() - bridgeConnectedAt >= BRIDGE_STABLE_MS;
+      bridgeConnectedAt = 0;
       bridgeServerUrl = null;
       bridgeHttpListening = null;
       bridgeLastError = rawMsg || "Native host exited";
@@ -724,6 +791,20 @@ function connectNativeBridge(forceRetry) {
         errMsg.includes("not registered")
       ) {
         setBridgeStatus("not_installed");
+        return;
+      }
+      if (errMsg.includes("failed to start native messaging host")) {
+        // The registered launcher cannot be run (moved checkout, missing file): retrying
+        // only relaunches the same failure.
+        haltNativeBridge(bridgeLastError);
+        return;
+      }
+      if (stable) reconnectAttempt = 0;
+      if (reconnectAttempt + 1 >= BRIDGE_MAX_FAST_FAILURES) {
+        // e.g. "Native host has exited." on every launch: a broken install, not a hiccup.
+        haltNativeBridge(
+          `${bridgeLastError} (failed ${reconnectAttempt + 1} times in a row; stopped retrying)`
+        );
         return;
       }
       setBridgeStatus("disconnected");
@@ -771,16 +852,28 @@ async function startNativeBridge(forceRetry) {
     setBridgeStatus("disabled");
     return false;
   }
+  if (forceRetry) {
+    await clearBridgeHalt();
+  } else {
+    const halt = await readBridgeHalt();
+    if (halt) {
+      // An earlier worker in this browser session gave up on the host; do not relaunch it.
+      clearReconnectTimer();
+      bridgeLastError = typeof halt.error === "string" && halt.error ? halt.error : "Native host kept exiting";
+      setBridgeStatus("error");
+      return false;
+    }
+  }
+  if (nativePort) return true; // connected by a concurrent call meanwhile
   return connectNativeBridge(forceRetry);
 }
 
 /* The user revoked nativeMessaging: close the port and stop retrying. */
 function stopNativeBridge() {
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
+  clearReconnectTimer();
+  clearBridgeHalt();
   reconnectAttempt = 0;
+  bridgeConnectedAt = 0;
   const port = nativePort;
   nativePort = null;
   lastActiveTabKey = null;

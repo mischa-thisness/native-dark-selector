@@ -289,6 +289,15 @@
         text: "AI/MCP bridge is off. Click MCP to allow native messaging and connect to the local host (installed with scripts/install-native-host)."
       };
     }
+    if (status === "error") {
+      return {
+        live: false,
+        text:
+          `Native MCP host keeps failing at startup, so the extension stopped relaunching it` +
+          `${info.lastError ? `: ${info.lastError}` : ""}. Check native-host.log in the state folder or re-run ` +
+          "scripts/install-native-host, then click MCP to retry."
+      };
+    }
     if (status === "not_installed") {
       return {
         live: false,
@@ -307,8 +316,10 @@
     if (!bridgeStatusBtn) return;
     const { live, text } = describeBridge(info);
     const syncOnly = Boolean(info && info.status === "connected" && !live);
+    const failed = Boolean(info && info.status === "error");
     bridgeStatusBtn.classList.toggle("connected", live);
-    bridgeStatusBtn.textContent = live ? "MCP Live" : syncOnly ? "MCP Sync" : "MCP";
+    bridgeStatusBtn.classList.toggle("error", failed);
+    bridgeStatusBtn.textContent = live ? "MCP Live" : syncOnly ? "MCP Sync" : failed ? "MCP Error" : "MCP";
     bridgeStatusBtn.title =
       live || (info && info.status === "disabled")
         ? text
