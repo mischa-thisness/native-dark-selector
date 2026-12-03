@@ -932,7 +932,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             },
             "confirm": {
                 "type": "boolean",
-                "description": "Required (true) for strategy 'replace' and for reload_tabs=true. Without it the call changes nothing and returns error 'confirmation_required' with the preview.",
+                "description": "Required (true) for strategy 'replace', for a merge that removes more than 10 rules or every rule, and for reload_tabs=true. Without it the call changes nothing and returns error 'confirmation_required' with the preview.",
             },
             "dry_run": {
                 "type": "boolean",
@@ -990,6 +990,10 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         doc="1-call macros: `dark_everywhere_safe`, `allowlist_minimal`, `pause_all`, `resume_all`, `reset_defaults` (only `reset_defaults` clears rules; it needs `confirm: true`)",
     ),
 ]
+
+# nds_bulk_rules(strategy=merge) needs confirm=true when it would delete more rules than this,
+# or every rule, at once.
+BULK_REMOVE_CONFIRM_THRESHOLD = 10
 
 MUTATING_TOOLS = frozenset(t["name"] for t in TOOLS_SPEC if not t["annotations"]["readOnlyHint"])
 
@@ -2155,6 +2159,10 @@ class NdsEngine:
             needs_confirm = []
             if strategy == "replace":
                 needs_confirm.append("strategy=replace")
+            elif len(removed) > BULK_REMOVE_CONFIRM_THRESHOLD or (len(removed) > 1 and not next_rules):
+                # A merge whose remove list (or 'auto' entries) deletes many rules, or all of
+                # them, is a replace by another name.
+                needs_confirm.append(f"remove={len(removed)}")
             if params.get("reload_tabs") is True:
                 needs_confirm.append("reload_tabs=true")
             preview = {
@@ -4074,6 +4082,13 @@ def run_self_test() -> int:
                 )
                 r = call_tool("nds_bulk_rules", {"strategy": "replace", "snapshot": exp, "confirm": True})
                 check("Tool nds_bulk_rules (replace snapshot)", r["structuredContent"]["mode"] == "allowlist" and r["structuredContent"]["total_rules"] == 2)
+                r = call_tool("nds_bulk_rules", {"strategy": "merge", "remove": sorted(exp["rules"])})
+                check(
+                    "A merge that removes every rule needs confirm, like replace",
+                    r["isError"] and r["structuredContent"]["requires_confirm"] == [f"remove={len(exp['rules'])}"]
+                    and engine.load_state()["rules"] == exp["rules"],
+                    detail=repr(r["structuredContent"]),
+                )
 
                 # 6b. Restoring the include_metadata export must not wipe the rules
                 exp_meta = call_tool("nds_export_rules", {"include_metadata": True})["structuredContent"]
