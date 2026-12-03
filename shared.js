@@ -48,10 +48,17 @@
     "chrome.google.com"
   ]);
 
+  // A normalized rule key: a bracketed IPv6 literal, or dot-separated labels of
+  // [a-z0-9_-] (Unicode names arrive punycoded from the URL parser). "*", empty labels
+  // and other characters the URL parser lets through never match a real tab, so they are
+  // rejected. mcp/native_dark_mcp.py applies the same rule (tests/fixtures/rule_engine_cases.json).
+  const VALID_HOST_RE = /^(?:\[[0-9a-f:.]+\]|[a-z0-9_-]+(?:\.[a-z0-9_-]+)*)$/;
+
   function normalizeHost(input) {
     if (!input || typeof input !== "string") return null;
     const trimmed = input.trim();
-    if (!trimmed) return null;
+    // The URL parser silently drops tabs and newlines inside the input; refuse them instead.
+    if (!trimmed || /\s/.test(trimmed)) return null;
 
     if (/^(chrome|chrome-extension|edge|brave|about|devtools|view-source|data|javascript):/i.test(trimmed)) {
       return null;
@@ -65,8 +72,8 @@
       if (url.protocol !== "http:" && url.protocol !== "https:") {
         return null;
       }
-      let host = url.hostname.toLowerCase().replace(/\.$/, "");
-      if (!host) return null;
+      const host = url.hostname.toLowerCase().replace(/\.$/, "");
+      if (!host || !VALID_HOST_RE.test(host)) return null;
       return host;
     } catch (_) {
       return null;
@@ -100,8 +107,10 @@
     if (raw && raw.rules && typeof raw.rules === "object" && !Array.isArray(raw.rules)) {
       for (const [k, v] of Object.entries(raw.rules)) {
         const host = normalizeHost(k);
-        if (host && (v === "light" || v === "dark" || v === "force")) {
-          cfg.rules[host] = v;
+        // Case-insensitive, like sanitize_extension_config in Python ("Dark" -> "dark").
+        const value = typeof v === "string" ? v.toLowerCase() : "";
+        if (host && (value === "light" || value === "dark" || value === "force")) {
+          cfg.rules[host] = value;
         }
       }
     }
@@ -129,19 +138,21 @@
   function findMatchingRule(hostname, rules) {
     if (!hostname || !rules) return { rule: null, matchedHost: null };
     const host = hostname.toLowerCase();
+    // Own keys only: a host named "constructor" must not match Object.prototype.
+    const has = (key) => Object.prototype.hasOwnProperty.call(rules, key) && Boolean(rules[key]);
 
     // 1. Exact host match
-    if (rules[host]) {
+    if (has(host)) {
       return { rule: rules[host], matchedHost: host };
     }
 
     // 2. Toggle leading www. alias for exact match
     const noWww = host.startsWith("www.") ? host.slice(4) : null;
-    if (noWww && rules[noWww]) {
+    if (noWww && has(noWww)) {
       return { rule: rules[noWww], matchedHost: noWww };
     }
     const withWww = !host.startsWith("www.") ? "www." + host : null;
-    if (withWww && rules[withWww]) {
+    if (withWww && has(withWww)) {
       return { rule: rules[withWww], matchedHost: withWww };
     }
 
@@ -149,7 +160,7 @@
     const parts = (noWww || host).split(".");
     for (let i = 1; i < parts.length - 1; i++) {
       const parent = parts.slice(i).join(".");
-      if (rules[parent]) {
+      if (has(parent)) {
         return { rule: rules[parent], matchedHost: parent };
       }
     }

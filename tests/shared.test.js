@@ -112,3 +112,39 @@ for (const mode of ["blocklist", "allowlist"]) {
     assert.deepStrictEqual(next, { enabled: true, mode, rules });
   });
 }
+
+// Parity fixture shared with tests/test_parity.py (mcp/native_dark_mcp.py must agree).
+const CASES = require(path.join(__dirname, "fixtures", "rule_engine_cases.json"));
+
+test("fixture: normalizeHost", () => {
+  for (const [input, expected] of CASES.normalize) {
+    assert.strictEqual(NDS.normalizeHost(input), expected, JSON.stringify(input));
+    if (expected && expected !== "local-file") {
+      // A normalized host is a fixed point: a stored rule key survives every round trip.
+      assert.strictEqual(NDS.normalizeHost(expected), expected, `round trip of ${JSON.stringify(expected)}`);
+    }
+  }
+});
+
+test("fixture: isProtectedUrl", () => {
+  for (const [input, expected] of CASES.is_protected) {
+    assert.strictEqual(NDS.isProtectedUrl(input), expected, JSON.stringify(input));
+  }
+});
+
+test("fixture: sanitizeConfig", () => {
+  for (const { name, input, expected } of CASES.sanitize) {
+    assert.deepStrictEqual(NDS.sanitizeConfig(input), expected, name);
+  }
+});
+
+test("fixture: resolveEffectiveAction", () => {
+  for (const c of CASES.resolve) {
+    const r = NDS.resolveEffectiveAction(c.config, c.host);
+    assert.deepStrictEqual(
+      { action: r.action, rule: r.rule, matched_host: r.matchedHost, effective_dark: r.effectiveDark },
+      { action: c.action, rule: c.rule, matched_host: c.matched_host, effective_dark: c.effective_dark },
+      c.name
+    );
+  }
+});

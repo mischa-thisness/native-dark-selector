@@ -44,6 +44,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -391,7 +392,149 @@ def default_port() -> int:
 # ---------------------------------------------------------------------------
 
 
+# shared.js leans on the browser's WHATWG URL parser; these helpers reproduce the parts
+# that decide a host: percent-decoding, IDNA (punycode), IPv4 number forms, IPv6
+# brackets and port validation. tests/fixtures/rule_engine_cases.json is run against
+# both implementations.
+
+# WHATWG "forbidden domain code points" (C0 controls and DEL are checked separately).
+_FORBIDDEN_DOMAIN_CHARS = frozenset(" #%/:<>?@[\\]^|")
+# Rule keys: dot-separated [a-z0-9_-] labels, or a bracketed IPv6 literal (see VALID_HOST_RE in shared.js).
+_RULE_HOST_RE = re.compile(r"^(?:\[[0-9a-f:.]+\]|[a-z0-9_-]+(?:\.[a-z0-9_-]+)*)$")
+_SPECIAL_SCHEMES = ("http", "https", "file")
+
+
+def _whatwg_ipv4_number(part: str) -> Optional[int]:
+    if part[:2] in ("0x", "0X"):
+        digits, base = part[2:], 16
+    elif len(part) > 1 and part.startswith("0"):
+        digits, base = part[1:], 8
+    else:
+        digits, base = part, 10
+    if digits == "":
+        return 0
+    allowed = "0123456789abcdefABCDEF"[: 22 if base == 16 else base]
+    if not all(ch in allowed for ch in digits):
+        return None
+    return int(digits, base)
+
+
+def _whatwg_ends_in_number(host: str) -> bool:
+    parts = host.split(".")
+    if parts[-1] == "" and len(parts) > 1:
+        parts.pop()
+    last = parts[-1]
+    if last and last.isascii() and last.isdigit():
+        return True
+    return last != "" and _whatwg_ipv4_number(last) is not None
+
+
+def _whatwg_ipv4(host: str) -> Optional[str]:
+    """The WHATWG IPv4 parser: 127.1, 0x7f.0.0.1 and 2130706433 all mean 127.0.0.1."""
+    parts = host.split(".")
+    if parts[-1] == "" and len(parts) > 1:
+        parts.pop()
+    if len(parts) > 4 or "" in parts:
+        return None
+    numbers = [_whatwg_ipv4_number(p) for p in parts]
+    if any(n is None for n in numbers):
+        return None
+    if any(n > 255 for n in numbers[:-1]) or numbers[-1] >= 256 ** (5 - len(numbers)):
+        return None
+    value = numbers[-1]
+    for i, n in enumerate(numbers[:-1]):
+        value += n * 256 ** (3 - i)
+    return ".".join(str((value >> shift) & 0xFF) for shift in (24, 16, 8, 0))
+
+
+def _whatwg_ipv6(literal: str) -> Optional[str]:
+    """Serialize an IPv6 literal like the URL parser does (RFC 5952 compression, hex only)."""
+    if "%" in literal:  # zone IDs are not allowed in URLs
+        return None
+    try:
+        value = int(ipaddress.IPv6Address(literal))
+    except ValueError:
+        return None
+    pieces = [(value >> (112 - 16 * i)) & 0xFFFF for i in range(8)]
+    best_start, best_len, i = -1, 1, 0
+    while i < 8:
+        if pieces[i] == 0:
+            j = i
+            while j < 8 and pieces[j] == 0:
+                j += 1
+            if j - i > best_len:
+                best_start, best_len = i, j - i
+            i = j
+        else:
+            i += 1
+    if best_start < 0:
+        return ":".join(f"{p:x}" for p in pieces)
+    head = ":".join(f"{p:x}" for p in pieces[:best_start])
+    tail = ":".join(f"{p:x}" for p in pieces[best_start + best_len :])
+    return f"{head}::{tail}"
+
+
+def _domain_to_ascii(host: str) -> Optional[str]:
+    """Approximates UTS #46 ToASCII as browsers use it: NFKC mapping, lowercase, punycode."""
+    host = unicodedata.normalize("NFKC", host).lower()
+    host = host.replace("\u3002", ".")  # ideographic full stop separates labels too
+    if host.isascii():
+        return host
+    labels = []
+    for label in host.split("."):
+        if label.isascii():
+            labels.append(label)
+            continue
+        try:
+            labels.append("xn--" + unicodedata.normalize("NFC", label).encode("punycode").decode("ascii"))
+        except UnicodeError:
+            return None
+    return ".".join(labels)
+
+
+def _url_host(parsed: urllib.parse.SplitResult) -> Optional[str]:
+    """The host of an http(s) URL as the browser's URL parser reports it, or None where
+    that parser would reject the URL (bad port, bad IPv6 literal, forbidden characters)."""
+    try:
+        parsed.port  # raises ValueError for a non-numeric or out-of-range port
+    except ValueError:
+        return None
+    netloc = parsed.netloc.rpartition("@")[2]
+    if netloc.startswith("["):
+        close = netloc.find("]")
+        rest = netloc[close + 1 :] if close > 0 else "x"
+        if close < 0 or (rest and not rest.startswith(":")):
+            return None
+        literal = _whatwg_ipv6(netloc[1:close])
+        return f"[{literal}]" if literal else None
+    host = urllib.parse.unquote(parsed.hostname or "", errors="replace")
+    if not host or "\ufffd" in host:
+        return None
+    ascii_host = _domain_to_ascii(host)
+    if not ascii_host or any(ch in _FORBIDDEN_DOMAIN_CHARS or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ascii_host):
+        return None
+    if _whatwg_ends_in_number(ascii_host):
+        return _whatwg_ipv4(ascii_host)
+    return ascii_host
+
+
+def _split_url(candidate: str) -> urllib.parse.SplitResult:
+    parsed = urllib.parse.urlsplit(candidate)
+    scheme = (parsed.scheme or "").lower()
+    if scheme in _SPECIAL_SCHEMES and "\\" in candidate:
+        # The URL parser treats "\" as "/" in http(s) and file URLs.
+        candidate = candidate.replace("\\", "/")
+        parsed = urllib.parse.urlsplit(candidate)
+    if scheme in ("http", "https"):
+        # ...and skips any number of slashes before an http(s) host ("https:////a.example").
+        rest = candidate.split(":", 1)[1].lstrip("/")
+        if candidate.split(":", 1)[1] != "//" + rest:
+            parsed = urllib.parse.urlsplit(f"{scheme}://{rest}")
+    return parsed
+
+
 def normalize_host(raw: Any) -> Optional[str]:
+    """Rule key for a URL or bare hostname; mirrors normalizeHost in shared.js."""
     if not raw or not isinstance(raw, str):
         return None
     trimmed = raw.strip()
@@ -402,17 +545,16 @@ def normalize_host(raw: Any) -> Optional[str]:
 
     try:
         candidate = trimmed if "://" in trimmed else f"https://{trimmed}"
-        parsed = urllib.parse.urlsplit(candidate)
+        parsed = _split_url(candidate)
         scheme = (parsed.scheme or "").lower()
         if scheme == "file":
             return "local-file"
         if scheme not in ("http", "https"):
             return None
-        host = (parsed.hostname or "").lower().rstrip(".")
-        if not host:
-            return None
-        # Basic sanity check against invalid characters
-        if not re.match(r"^[a-z0-9._:-]+$", host):
+        host = _url_host(parsed)
+        if host and host.endswith("."):
+            host = host[:-1]
+        if not host or not _RULE_HOST_RE.match(host):
             return None
         return host
     except Exception:
@@ -420,20 +562,27 @@ def normalize_host(raw: Any) -> Optional[str]:
 
 
 def is_protected_url(url_str: Any) -> bool:
+    """True for a URL the extension cannot act on; mirrors isProtectedUrl in shared.js.
+
+    Takes a full URL: anything that does not parse as one (a bare hostname included) is
+    protected, as in the browser. Use is_protected_site() for agent input that may be a
+    bare hostname.
+    """
     if not url_str or not isinstance(url_str, str):
         return True
     trimmed = url_str.strip()
     if PROTECTED_SCHEMES_RE.match(trimmed):
         return True
     try:
-        candidate = trimmed if "://" in trimmed else f"https://{trimmed}"
-        parsed = urllib.parse.urlsplit(candidate)
+        parsed = _split_url(trimmed)
         scheme = (parsed.scheme or "").lower()
         if scheme == "file":
             return False
         if scheme not in ("http", "https"):
             return True
-        host = (parsed.hostname or "").lower().rstrip(".")
+        host = _url_host(parsed)
+        if not host:
+            return True
         if host == "chromewebstore.google.com":
             return True
         if host == "chrome.google.com" and (parsed.path or "").startswith("/webstore"):
@@ -441,6 +590,16 @@ def is_protected_url(url_str: Any) -> bool:
         return False
     except Exception:
         return True
+
+
+def is_protected_site(site: Any) -> bool:
+    """is_protected_url for agent input, which may be a URL or a bare hostname."""
+    if not site or not isinstance(site, str):
+        return True
+    trimmed = site.strip()
+    if PROTECTED_SCHEMES_RE.match(trimmed) or "://" in trimmed:
+        return is_protected_url(trimmed)
+    return is_protected_url(f"https://{trimmed}")
 
 
 def sanitize_extension_config(raw: Any) -> Dict[str, Any]:
@@ -2222,7 +2381,7 @@ class NdsEngine:
             if not raw_site or not isinstance(raw_site, str):
                 return False, {"ok": False, "error": "missing_site", "message": "Provide a URL or hostname in 'site'."}
             st = self.load_state()
-            if is_protected_url(raw_site):
+            if is_protected_site(raw_site):
                 return True, {
                     "ok": True,
                     "input": raw_site,
@@ -2262,7 +2421,7 @@ class NdsEngine:
             raw_site = params.get("site")
             rule = str(params.get("rule", "")).strip().lower()
             reload_tabs = bool(params.get("reload_tabs", False))
-            if not raw_site or not isinstance(raw_site, str) or is_protected_url(raw_site):
+            if not raw_site or not isinstance(raw_site, str) or is_protected_site(raw_site):
                 return False, {
                     "ok": False,
                     "error": "invalid_or_protected_site",
@@ -2482,7 +2641,7 @@ class NdsEngine:
                     for k, v in snap_rules.items():
                         h = normalize_host(k)
                         rv = str(v).lower() if isinstance(v, str) else ""
-                        if h and not is_protected_url(k) and rv in ("light", "dark", "force"):
+                        if h and not is_protected_site(k) and rv in ("light", "dark", "force"):
                             next_rules[h] = rv
                         else:
                             invalid_entries.append({"site": k, "rule": v})
@@ -2494,7 +2653,7 @@ class NdsEngine:
                 for k, v in rules_in.items():
                     h = normalize_host(k)
                     rv = str(v).lower() if isinstance(v, str) else ""
-                    if not h or is_protected_url(k) or rv not in ("light", "dark", "force", "auto"):
+                    if not h or is_protected_site(k) or rv not in ("light", "dark", "force", "auto"):
                         invalid_entries.append({"site": k, "rule": v})
                         continue
                     if rv == "auto":

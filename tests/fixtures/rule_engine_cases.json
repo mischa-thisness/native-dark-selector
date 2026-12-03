@@ -1,0 +1,452 @@
+{
+  "_comment": "Shared rule-engine cases: tests/shared.test.js runs them against shared.js and tests/test_parity.py against mcp/native_dark_mcp.py. shared.js (the browser's behaviour) is the reference; update this file with every rule-engine change.",
+  "normalize": [
+    ["bücher.de", "xn--bcher-kva.de"],
+    ["https://BÜCHER.de/x", "xn--bcher-kva.de"],
+    ["faß.de", "xn--fa-hia.de"],
+    ["http://[::1]/", "[::1]"],
+    ["[::1]", "[::1]"],
+    ["[0:0:0:0:0:0:0:1]:8080", "[::1]"],
+    ["[::ffff:1.2.3.4]", "[::ffff:102:304]"],
+    ["[fe80::1%25eth0]", null],
+    ["[2001:db8:0:0:1:0:0:1]", "[2001:db8::1:0:0:1]"],
+    ["[1:0:0:2:0:0:0:3]", "[1:0:0:2::3]"],
+    ["*.example.com", null],
+    ["example.com:abc", null],
+    ["example.com:99999", null],
+    ["example.com:", "example.com"],
+    ["example.com:8080", "example.com"],
+    ["127.1", "127.0.0.1"],
+    ["0x7f.0.0.1", "127.0.0.1"],
+    ["1.2.3.4.", "1.2.3.4"],
+    ["example.123", null],
+    ["ex%41mple.com", "example.com"],
+    ["a..b", null],
+    ["example.com..", null],
+    [".example.com", null],
+    ["a_b.example.com", "a_b.example.com"],
+    ["exa mple.com", null],
+    ["exa\tmple.com", null],
+    ["user@Example.com", "example.com"],
+    ["EXAMPLE.COM.", "example.com"],
+    ["a!b.com", null],
+    ["☃.net", "xn--n3h.net"],
+    ["例え.テスト", "xn--r8jz45g.xn--zckzah"],
+    ["example。com", "example.com"],
+    ["ｅｘａｍｐｌｅ.com", "example.com"],
+    ["256.1.1.1", null],
+    ["1.2.3.256", null],
+    ["999999999999", null],
+    ["2130706433", "127.0.0.1"],
+    ["0x", "0.0.0.0"],
+    ["0x.0x.0x.0x", "0.0.0.0"],
+    ["1.0x", "1.0.0.0"],
+    ["xn--bcher-kva.de", "xn--bcher-kva.de"],
+    ["constructor", "constructor"],
+    ["https://example.com\\path", "example.com"],
+    ["http://example.com:65535/", "example.com"],
+    ["http://example.com:65536/", null],
+    ["https://", null],
+    ["http://user:pw@host.example:81/p?q#f", "host.example"],
+    ["localhost", "localhost"],
+    ["LOCALHOST.", "localhost"],
+    ["09.1.1.1", null],
+    ["08", null],
+    ["1.2.3.4.5", null],
+    ["a.b.c.0x1g", "a.b.c.0x1g"],
+    ["http://[::1]x/", null],
+    ["[::1", null],
+    ["sub.docs.google.com", "sub.docs.google.com"],
+    ["file:///tmp/x", "local-file"],
+    ["chrome://flags", null],
+    ["ftp://example.com", null],
+    ["data:text/html,x", null],
+    ["javascript:alert(1)", null],
+    ["-a-.com", "-a-.com"],
+    ["xn--.com", "xn--.com"],
+    ["example.com/path?x=1", "example.com"],
+    ["//example.com", "example.com"],
+    ["ÖBB.at", "xn--bb-eka.at"],
+    ["İstanbul.tr", "xn--istanbul-o0e.tr"],
+    ["https:example.com", null],
+    ["https:///example.com", "example.com"],
+    ["http:\\\\example.com/x", "http"],
+    ["https://chrome.google.com\\webstore", "chrome.google.com"],
+    ["https:chromewebstore.google.com", null],
+    ["http://0x7f.1/", "127.0.0.1"],
+    ["HTTPS://Example.COM", "example.com"],
+    ["http://example.com#frag", "example.com"],
+    ["http://%", null],
+    ["http://a%2Eb.com", "a.b.com"],
+    ["http://xn--zca.de", "xn--zca.de"],
+    ["http://exa%00mple.com", null],
+    ["http://[::]", "[::]"],
+    ["http://[::1]:99999/", null],
+    ["https://[1:2:3:4:5:6:7:8]/", "[1:2:3:4:5:6:7:8]"],
+    ["https://[0:0:1:0:0:1:0:0]/", "[::1:0:0:1:0:0]"]
+  ],
+  "is_protected": [
+    ["chrome://extensions", true],
+    ["chrome-extension://abc/popup.html", true],
+    ["edge://settings", true],
+    ["about:blank", true],
+    ["view-source:https://example.com", true],
+    ["devtools://devtools/x", true],
+    ["data:text/html,x", true],
+    ["javascript:alert(1)", true],
+    ["ftp://example.com/", true],
+    ["file:///tmp/index.html", false],
+    ["https://example.com", false],
+    ["http://example.com:8080/x", false],
+    ["https://chromewebstore.google.com/detail/x", true],
+    ["https://CHROMEWEBSTORE.google.com/x", true],
+    ["https://chrome.google.com/webstore/detail/x", true],
+    ["https://chrome.google.com/other", false],
+    ["example.com", true],
+    ["chrome.google.com/webstore", true],
+    ["https://", true],
+    ["https://exa mple.com", true],
+    ["https://example.com:99999/", true],
+    ["https://[::1]/", false],
+    ["https://*.example.com/", false],
+    ["", true],
+    ["  https://chromewebstore.google.com  ", true],
+    ["https:chromewebstore.google.com", true]
+  ],
+  "sanitize": [
+    {
+      "name": "rule values are case-insensitive; keys are normalized; invalid keys and values are dropped",
+      "input": {
+        "enabled": true,
+        "mode": "blocklist",
+        "rules": {
+          "Example.COM": "Dark",
+          "https://Docs.Example.com/x": "light",
+          "*.wild.example": "light",
+          "[::1]": "force",
+          "bücher.de": "LIGHT",
+          "auto.example": "auto",
+          "num.example": 1,
+          "chrome://flags": "dark",
+          "a..b": "dark",
+          "ex.example:abc": "dark"
+        }
+      },
+      "expected": {
+        "enabled": true,
+        "mode": "blocklist",
+        "rules": {
+          "example.com": "dark",
+          "docs.example.com": "light",
+          "[::1]": "force",
+          "xn--bcher-kva.de": "light"
+        }
+      }
+    },
+    {
+      "name": "wrong types fall back to the defaults",
+      "input": {
+        "enabled": "yes",
+        "mode": "darkest",
+        "rules": [
+          "x.example"
+        ]
+      },
+      "expected": {
+        "enabled": true,
+        "mode": "blocklist",
+        "rules": {}
+      }
+    },
+    {
+      "name": "null input",
+      "input": null,
+      "expected": {
+        "enabled": true,
+        "mode": "blocklist",
+        "rules": {}
+      }
+    },
+    {
+      "name": "paused allowlist is kept",
+      "input": {
+        "enabled": false,
+        "mode": "allowlist",
+        "rules": {
+          "x.example": "force"
+        }
+      },
+      "expected": {
+        "enabled": false,
+        "mode": "allowlist",
+        "rules": {
+          "x.example": "force"
+        }
+      }
+    }
+  ],
+  "resolve": [
+    {
+      "name": "exact rule",
+      "config": {
+        "enabled": true,
+        "mode": "blocklist",
+        "rules": {
+          "docs.google.com": "light",
+          "example.com": "force",
+          "www.alias.example": "dark",
+          "[::1]": "light",
+          "xn--bcher-kva.de": "light"
+        }
+      },
+      "host": "docs.google.com",
+      "action": "opt-out",
+      "rule": "light",
+      "matched_host": "docs.google.com",
+      "effective_dark": false
+    },
+    {
+      "name": "parent walk",
+      "config": {
+        "enabled": true,
+        "mode": "blocklist",
+        "rules": {
+          "docs.google.com": "light",
+          "example.com": "force",
+          "www.alias.example": "dark",
+          "[::1]": "light",
+          "xn--bcher-kva.de": "light"
+        }
+      },
+      "host": "a.b.docs.google.com",
+      "action": "opt-out",
+      "rule": "light",
+      "matched_host": "docs.google.com",
+      "effective_dark": false
+    },
+    {
+      "name": "www alias: www. host uses the bare rule",
+      "config": {
+        "enabled": true,
+        "mode": "blocklist",
+        "rules": {
+          "docs.google.com": "light",
+          "example.com": "force",
+          "www.alias.example": "dark",
+          "[::1]": "light",
+          "xn--bcher-kva.de": "light"
+        }
+      },
+      "host": "www.example.com",
+      "action": "force-dark",
+      "rule": "force",
+      "matched_host": "example.com",
+      "effective_dark": true
+    },
+    {
+      "name": "www alias: bare host uses the www. rule",
+      "config": {
+        "enabled": true,
+        "mode": "blocklist",
+        "rules": {
+          "docs.google.com": "light",
+          "example.com": "force",
+          "www.alias.example": "dark",
+          "[::1]": "light",
+          "xn--bcher-kva.de": "light"
+        }
+      },
+      "host": "alias.example",
+      "action": "native-dark",
+      "rule": "dark",
+      "matched_host": "www.alias.example",
+      "effective_dark": true
+    },
+    {
+      "name": "no rule in blocklist",
+      "config": {
+        "enabled": true,
+        "mode": "blocklist",
+        "rules": {
+          "docs.google.com": "light",
+          "example.com": "force",
+          "www.alias.example": "dark",
+          "[::1]": "light",
+          "xn--bcher-kva.de": "light"
+        }
+      },
+      "host": "other.org",
+      "action": "native-dark",
+      "rule": null,
+      "matched_host": null,
+      "effective_dark": true
+    },
+    {
+      "name": "IPv6 literal rule",
+      "config": {
+        "enabled": true,
+        "mode": "blocklist",
+        "rules": {
+          "docs.google.com": "light",
+          "example.com": "force",
+          "www.alias.example": "dark",
+          "[::1]": "light",
+          "xn--bcher-kva.de": "light"
+        }
+      },
+      "host": "[::1]",
+      "action": "opt-out",
+      "rule": "light",
+      "matched_host": "[::1]",
+      "effective_dark": false
+    },
+    {
+      "name": "IDN rule (punycode key)",
+      "config": {
+        "enabled": true,
+        "mode": "blocklist",
+        "rules": {
+          "docs.google.com": "light",
+          "example.com": "force",
+          "www.alias.example": "dark",
+          "[::1]": "light",
+          "xn--bcher-kva.de": "light"
+        }
+      },
+      "host": "xn--bcher-kva.de",
+      "action": "opt-out",
+      "rule": "light",
+      "matched_host": "xn--bcher-kva.de",
+      "effective_dark": false
+    },
+    {
+      "name": "host that is an Object.prototype key",
+      "config": {
+        "enabled": true,
+        "mode": "blocklist",
+        "rules": {
+          "docs.google.com": "light",
+          "example.com": "force",
+          "www.alias.example": "dark",
+          "[::1]": "light",
+          "xn--bcher-kva.de": "light"
+        }
+      },
+      "host": "constructor",
+      "action": "native-dark",
+      "rule": null,
+      "matched_host": null,
+      "effective_dark": true
+    },
+    {
+      "name": "empty host",
+      "config": {
+        "enabled": true,
+        "mode": "blocklist",
+        "rules": {
+          "docs.google.com": "light",
+          "example.com": "force",
+          "www.alias.example": "dark",
+          "[::1]": "light",
+          "xn--bcher-kva.de": "light"
+        }
+      },
+      "host": "",
+      "action": "native-dark",
+      "rule": null,
+      "matched_host": null,
+      "effective_dark": false
+    },
+    {
+      "name": "paused keeps the matched rule but opts out",
+      "config": {
+        "enabled": false,
+        "mode": "blocklist",
+        "rules": {
+          "docs.google.com": "light",
+          "example.com": "force",
+          "www.alias.example": "dark",
+          "[::1]": "light",
+          "xn--bcher-kva.de": "light"
+        }
+      },
+      "host": "docs.google.com",
+      "action": "smart-opt-out",
+      "rule": "light",
+      "matched_host": "docs.google.com",
+      "effective_dark": false
+    },
+    {
+      "name": "paused with no rule",
+      "config": {
+        "enabled": false,
+        "mode": "blocklist",
+        "rules": {
+          "docs.google.com": "light",
+          "example.com": "force",
+          "www.alias.example": "dark",
+          "[::1]": "light",
+          "xn--bcher-kva.de": "light"
+        }
+      },
+      "host": "other.org",
+      "action": "smart-opt-out",
+      "rule": null,
+      "matched_host": null,
+      "effective_dark": false
+    },
+    {
+      "name": "allowlist without a rule stays light",
+      "config": {
+        "enabled": true,
+        "mode": "allowlist",
+        "rules": {
+          "docs.google.com": "light",
+          "example.com": "force",
+          "www.alias.example": "dark",
+          "[::1]": "light",
+          "xn--bcher-kva.de": "light"
+        }
+      },
+      "host": "other.org",
+      "action": "smart-opt-out",
+      "rule": null,
+      "matched_host": null,
+      "effective_dark": false
+    },
+    {
+      "name": "allowlist with a force rule",
+      "config": {
+        "enabled": true,
+        "mode": "allowlist",
+        "rules": {
+          "docs.google.com": "light",
+          "example.com": "force",
+          "www.alias.example": "dark",
+          "[::1]": "light",
+          "xn--bcher-kva.de": "light"
+        }
+      },
+      "host": "sub.example.com",
+      "action": "force-dark",
+      "rule": "force",
+      "matched_host": "example.com",
+      "effective_dark": true
+    },
+    {
+      "name": "mixed-case rule value in stored config",
+      "config": {
+        "enabled": true,
+        "mode": "allowlist",
+        "rules": {
+          "case.example": "Dark"
+        }
+      },
+      "host": "case.example",
+      "action": "native-dark",
+      "rule": "dark",
+      "matched_host": "case.example",
+      "effective_dark": true
+    }
+  ]
+}

@@ -9,6 +9,7 @@ Thank you for contributing! Native Dark Selector stays fast, zero-dependency, an
    - The MCP server (`mcp/native_dark_mcp.py`) and Chrome Native Messaging Host (`mcp/native_host.py`) use **Python 3.11+ standard library only** (CI tests 3.11 and the latest release) (zero `pip` packages).
 2. **Exact JS <-> Python Parity:**
    - Domain normalization (`normalizeHost` / `normalize_host`), protected URL checks (`isProtectedUrl` / `is_protected_url`), and inheritance matching (`findMatchingRule` / `find_matching_rule` — exact host -> `www.` alias -> parent domain walk) MUST behave identically in `shared.js` and `mcp/native_dark_mcp.py`.
+   - `shared.js` (the browser's URL parser) is the reference. `tests/fixtures/rule_engine_cases.json` holds the shared cases for normalization, protected URLs, config sanitizing and resolution; `tests/shared.test.js` and `tests/test_parity.py` run it against each side. Add a row whenever you change either engine.
 3. **Unpacked Extension Safety:**
    - The extension MUST always load cleanly via `chrome://extensions` -> **Load unpacked** even when the optional Native Messaging Host is not installed.
 4. **Zero PII & Zero Secrets:**

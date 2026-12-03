@@ -44,6 +44,7 @@ Licensed under the [MIT License](LICENSE).
   - Chrome's native `WebContentsForceDark` flag renders dark pages directly inside Blink/Skia without heavy JavaScript DOM rewriting — Native Dark Selector gives you instant, zero-reload per-site and global control via `color-scheme` and `<meta name="color-scheme">` at `document_start` across all frames.
 - **Per-Site 4-Way Selector (`Auto` / `Dark` / `Force` / `Light`):**
   - **`Auto`**: Inherits your global mode (with exact -> `www.` alias -> parent domain inheritance).
+  - Rules are keyed by hostname as the browser reports it: Unicode domains are stored punycoded (`bücher.de` -> `xn--bcher-kva.de`), IPv6 literals keep their brackets (`[::1]`), and ports and paths are ignored. A rule for `example.com` already covers its subdomains, so wildcards such as `*.example.com` are rejected.
   - **`Dark`**: Runs Chrome's native `WebContentsForceDark` filter with zero CSS/JS injection overhead.
   - **`Force`**: Strips `<meta name="color-scheme" content="only light">` and enforces `color-scheme: normal !important` so Chrome's native filter darkens even pages that explicitly opt out.
   - **`Light`**: Injects `color-scheme: only light !important` at `document_start` (instant live toggle, zero reload) to cleanly exempt canvas/design/office apps or broken pages.
