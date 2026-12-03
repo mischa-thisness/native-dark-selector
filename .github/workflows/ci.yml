@@ -118,3 +118,95 @@ jobs:
               sys.exit(1)
           print("Hygiene & secret scan PASSED (0 leaks)")
           '
+
+  installers:
+    # Runs each native-host installer for real on a throwaway home directory, checks what it
+    # wrote, runs the installed copy's self-test, then uninstalls with purge.
+    name: Native host installer round trip (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install, verify and uninstall (macOS / Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git ls-files -s scripts/install-native-host.sh | cut -c1-6)" = "100755"
+          export HOME="$RUNNER_TEMP/home"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          mkdir -p "$HOME"
+          ./scripts/install-native-host.sh
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, sys
+          home = pathlib.Path(os.environ["HOME"])
+          if sys.platform == "darwin":
+              mdir = home / "Library/Application Support/Google/Chrome/NativeMessagingHosts"
+              host_root = home / "Library/Application Support/native-dark-selector/host"
+          else:
+              mdir = home / ".config/google-chrome/NativeMessagingHosts"
+              host_root = home / ".local/share/native-dark-selector/host"
+          manifest = json.loads((mdir / "com.native_dark_selector.host.json").read_text(encoding="utf-8"))
+          assert manifest["allowed_origins"] == ["chrome-extension://gahpeifhefgehkjjbnjhflncnoonkhkl/"], manifest
+          launcher = pathlib.Path(manifest["path"])
+          assert launcher.is_file() and os.access(launcher, os.X_OK), launcher
+          text = launcher.read_text(encoding="utf-8")
+          assert " -I -u " in text and "native-dark-selector/host/" in text.replace("\\ ", " "), text
+          versions = [p for p in host_root.iterdir() if p.is_dir()]
+          assert len(versions) == 1, versions
+          for line in (versions[0] / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+              digest, name = line.split("  ", 1)
+              assert hashlib.sha256((versions[0] / name).read_bytes()).hexdigest() == digest, name
+          assert (home / ".config/native-dark-selector/config.json").is_file()
+          print("installed host verified:", versions[0])
+          PY
+          if [[ "$(uname -s)" == "Darwin" ]]; then
+            host_root="$HOME/Library/Application Support/native-dark-selector/host"
+          else
+            host_root="$XDG_DATA_HOME/native-dark-selector/host"
+          fi
+          host_dir="$(find "$host_root" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          python3 -I "$host_dir/native_host.py" --self-test
+          test -z "$(git status --porcelain)"
+          ./scripts/install-native-host.sh --uninstall --purge
+          test ! -e "$HOME/.config/native-dark-selector"
+          test ! -e "$XDG_DATA_HOME/native-dark-selector"
+          test ! -e "$HOME/Library/Application Support/native-dark-selector"
+          test ! -e "$HOME/.config/google-chrome/NativeMessagingHosts/com.native_dark_selector.host.json"
+          test ! -e "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.native_dark_selector.host.json"
+
+      - name: Install, verify and uninstall (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP 'home'
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'localappdata'
+          New-Item -ItemType Directory -Force -Path $env:USERPROFILE, $env:LOCALAPPDATA | Out-Null
+          ./scripts/install-native-host.ps1
+          $key = 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.native_dark_selector.host'
+          $manifestPath = (Get-Item -LiteralPath $key).GetValue('')
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if (@($manifest.allowed_origins)[0] -ne 'chrome-extension://gahpeifhefgehkjjbnjhflncnoonkhkl/') { throw "bad manifest: $manifestPath" }
+          $launcher = Get-Content -LiteralPath $manifest.path -Raw
+          if ($launcher -notmatch 'chcp 65001' -or $launcher -notmatch ' -I -u ') { throw "unexpected launcher: $launcher" }
+          $hostDirs = @(Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'native-dark-selector\host') -Directory)
+          if ($hostDirs.Count -ne 1) { throw "expected one installed host version, found $($hostDirs.Count)" }
+          if ($launcher -notlike "*$($hostDirs[0].FullName)*") { throw "launcher does not run the installed copy" }
+          python -I (Join-Path $hostDirs[0].FullName 'native_host.py') --self-test
+          if ($LASTEXITCODE -ne 0) { throw "installed host self-test failed" }
+          if (git status --porcelain) { throw "the installer changed the checkout" }
+          ./scripts/install-native-host.ps1 -Uninstall -Purge
+          if (Test-Path -LiteralPath $key) { throw "registry key left behind" }
+          if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'native-dark-selector')) { throw "installed host left behind" }
+          if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.config\native-dark-selector')) { throw "config directory left behind" }

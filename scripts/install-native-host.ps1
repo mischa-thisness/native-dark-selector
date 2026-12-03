@@ -2,7 +2,8 @@
 <#
 .SYNOPSIS
   Install or uninstall the Native Dark Selector Chrome Native Messaging Host on Windows
-  (no Administrator privileges required; installs under HKCU for Chrome, Brave, Edge, Chromium).
+  (no Administrator privileges required; registers under HKCU for Chrome, and for Brave, Edge
+  and Chromium when they are installed).
 .EXAMPLE
   .\scripts\install-native-host.ps1
   .\scripts\install-native-host.ps1 -ExtensionId gahpeifhefgehkjjbnjhflncnoonkhkl
@@ -30,12 +31,37 @@ $ManifestPath = Join-Path $ConfigDir "$HostName.json"
 $DataRoot = Join-Path $env:LOCALAPPDATA 'native-dark-selector'
 $HostRoot = Join-Path $DataRoot 'host'
 
-$RegPaths = @(
-  "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName",
-  "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$HostName",
-  "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$HostName",
-  "HKCU:\Software\Chromium\NativeMessagingHosts\$HostName"
+# Vendor is the browser's registry key (HKCU or HKLM), AppExe its App Paths entry and
+# UserData its profile folder under %LOCALAPPDATA%. Chrome (all channels share its key) is
+# always registered; the others only when one of those is found.
+$Browsers = @(
+  [pscustomobject]@{ Name = 'Chrome'; Vendor = 'Software\Google\Chrome'; AppExe = 'chrome.exe'; UserData = 'Google\Chrome\User Data'; Always = $true },
+  [pscustomobject]@{ Name = 'Brave'; Vendor = 'Software\BraveSoftware\Brave-Browser'; AppExe = 'brave.exe'; UserData = 'BraveSoftware\Brave-Browser\User Data'; Always = $false },
+  [pscustomobject]@{ Name = 'Edge'; Vendor = 'Software\Microsoft\Edge'; AppExe = 'msedge.exe'; UserData = 'Microsoft\Edge\User Data'; Always = $false },
+  [pscustomobject]@{ Name = 'Chromium'; Vendor = 'Software\Chromium'; AppExe = ''; UserData = 'Chromium\User Data'; Always = $false }
 )
+function Get-HostRegPath($Browser) { "HKCU:\$($Browser.Vendor)\NativeMessagingHosts\$HostName" }
+function Test-BrowserPresent($Browser) {
+  if ($Browser.Always) { return $true }
+  foreach ($root in @('HKCU:\', 'HKLM:\', 'HKLM:\SOFTWARE\WOW6432Node\')) {
+    $key = if ($root -like '*WOW6432Node*') { $root + ($Browser.Vendor -replace '^Software\\', '') } else { $root + $Browser.Vendor }
+    if (-not (Test-Path -LiteralPath $key)) { continue }
+    # A key holding nothing but NativeMessagingHosts may have been created by a host installer
+    # (including older versions of this one), not by the browser.
+    $item = Get-Item -LiteralPath $key
+    $subkeys = @(Get-ChildItem -LiteralPath $key -ErrorAction SilentlyContinue |
+      Where-Object { $_.PSChildName -ne 'NativeMessagingHosts' })
+    if ($subkeys.Count -gt 0 -or @($item.Property).Count -gt 0) { return $true }
+  }
+  if ($Browser.AppExe) {
+    foreach ($root in @('HKCU:\', 'HKLM:\')) {
+      if (Test-Path -LiteralPath "${root}Software\Microsoft\Windows\CurrentVersion\App Paths\$($Browser.AppExe)") { return $true }
+    }
+  }
+  return (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA $Browser.UserData))
+}
+# Uninstall removes the key for every browser, found or not.
+$RegPaths = @($Browsers | ForEach-Object { Get-HostRegPath $_ })
 
 if ($Uninstall) {
   foreach ($rp in $RegPaths) {
@@ -222,14 +248,22 @@ $manifestObj = [ordered]@{
 $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
 [System.IO.File]::WriteAllText($ManifestPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))
 
-foreach ($rp in $RegPaths) {
+$Registered = 0
+foreach ($b in $Browsers) {
+  $rp = Get-HostRegPath $b
+  # A key left by an earlier install is refreshed even if the browser is no longer detected.
+  if (-not (Test-BrowserPresent $b) -and -not (Test-Path -LiteralPath $rp)) {
+    Write-Host "Skipped $($b.Name): not found (re-run this installer after installing it)."
+    continue
+  }
   New-Item -Path $rp -Force | Out-Null
   Set-ItemProperty -Path $rp -Name '(default)' -Value $ManifestPath
   Write-Host "Registered: $rp"
+  $Registered++
 }
 
 Write-Host ""
-Write-Host "Native Dark Selector Native Messaging Host installed!"
+Write-Host "Native Dark Selector Native Messaging Host installed ($Registered browser target(s))!"
 Write-Host "  Manifest : $ManifestPath"
 Write-Host "  Launcher : $LauncherCmd"
 Write-Host "  Host     : $InstallDir (re-run this installer after updating the checkout)"
