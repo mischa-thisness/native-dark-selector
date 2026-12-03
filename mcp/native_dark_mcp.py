@@ -2691,7 +2691,7 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
                         extra_headers=extra,
                     )
                     return
-                responses =[r for r in (self.engine.handle_rpc(item) for item in req_obj) if r is not None]
+                responses = [r for r in (self.engine.handle_rpc(item) for item in req_obj) if r is not None]
                 if not responses:
                     self._send_empty(202, extra_headers=extra)
                 else:
