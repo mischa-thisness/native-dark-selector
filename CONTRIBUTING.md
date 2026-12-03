@@ -25,6 +25,9 @@ node --check background.js
 node --check content.js
 node --check popup.js
 
+# 1b. Run the extension tests (service worker loaded with a mocked chrome object)
+node --test tests/*.test.js
+
 # 2. Validate manifest.json and example config JSON
 python3 -c "import json; json.load(open('manifest.json')); json.load(open('config/config.example.json')); print('JSON OK')"
 

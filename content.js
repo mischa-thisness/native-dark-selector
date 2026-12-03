@@ -213,6 +213,15 @@
     }
   }
 
+  const KNOWN_ACTIONS = new Set(["native-dark", "force-dark", "opt-out", "smart-opt-out"]);
+
+  /* Apply an action the service worker already resolved for the tab's top-level site. */
+  function applyResolvedAction(action) {
+    if (typeof action === "string" && KNOWN_ACTIONS.has(action)) {
+      applyAction(action);
+    }
+  }
+
   function applyFromConfig(rawCfg) {
     const host = getHostForResolution();
     if (!host) return;
@@ -233,9 +242,7 @@
       chrome.runtime.sendMessage({ type: "GET_TOP_HOST" }, (resp) => {
         if (chrome.runtime.lastError || !resp || !resp.hostname) return;
         topHostname = resp.hostname;
-        if (resp.config) {
-          applyFromConfig(resp.config);
-        }
+        applyResolvedAction(resp.action);
       });
     } catch (err) {
       // Ignore if context invalidated
@@ -251,11 +258,12 @@
   });
 
   // 4. Direct message channel from popup / service worker for instant zero-latency updates & inspection
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || typeof msg !== "object") return;
+    if (!sender || sender.id !== chrome.runtime.id) return;
     if (msg.type === "APPLY_CONFIG") {
-      if (msg.topHostname) topHostname = msg.topHostname;
-      applyFromConfig(msg.config);
+      if (typeof msg.topHostname === "string" && msg.topHostname) topHostname = msg.topHostname;
+      applyResolvedAction(msg.action);
       sendResponse({ ok: true, action: currentAction });
       return;
     }

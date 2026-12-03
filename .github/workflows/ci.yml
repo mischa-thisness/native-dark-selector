@@ -58,6 +58,9 @@ jobs:
             console.log("shared.js unit tests PASSED");
           '
 
+      - name: Extension service-worker tests (Node, mocked chrome)
+        run: node --test tests/*.test.js
+
       - name: Validate JSON manifests & check no private keys
         run: |
           python3 -c '

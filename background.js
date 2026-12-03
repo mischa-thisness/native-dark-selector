@@ -244,9 +244,11 @@ async function applyToTab(tab, cfg) {
   if (!host) return;
 
   try {
+    // Every frame of the tab follows the top-level site's rule, so send only that resolved
+    // action (not the full rule set) to all frames.
     await chrome.tabs.sendMessage(tab.id, {
       type: "APPLY_CONFIG",
-      config: cfg,
+      action: NDS.resolveEffectiveAction(cfg, host).action,
       topHostname: host
     });
   } catch (err) {
@@ -726,22 +728,58 @@ chrome.commands.onCommand.addListener(async (command) => {
   }
 });
 
+/* The only chrome:// pages the popup opens. */
+const POPUP_CHROME_URLS = new Set([
+  "chrome://flags/#enable-force-dark",
+  "chrome://extensions/shortcuts"
+]);
+
+/* True only for messages from this extension's own popup page. Content scripts run inside
+ * every site's renderer (all frames), so they always carry sender.tab and never match. */
+function isFromPopup(sender) {
+  return Boolean(
+    sender &&
+      sender.id === chrome.runtime.id &&
+      !sender.tab &&
+      typeof sender.url === "string" &&
+      sender.url.startsWith(chrome.runtime.getURL("popup.html"))
+  );
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== "object") return;
+  if (!sender || sender.id !== chrome.runtime.id) return;
 
   if (msg.type === "GET_TOP_HOST") {
+    // Sub-frame content scripts ask which rule applies to the tab's top-level site. Reply with
+    // that hostname and the action resolved here, never the full rule set.
+    if (!sender.tab || typeof sender.tab.url !== "string") return;
     loadConfig().then((cfg) => {
-      const topUrl = sender && sender.tab ? sender.tab.url : "";
+      const topUrl = sender.tab.url;
+      const hostname = NDS.isProtectedUrl(topUrl) ? null : NDS.normalizeHost(topUrl);
       sendResponse({
-        hostname: NDS.normalizeHost(topUrl),
-        config: cfg
+        hostname,
+        action: hostname ? NDS.resolveEffectiveAction(cfg, hostname).action : null
       });
+    }).catch((err) => {
+      NDS.logDebug("GET_TOP_HOST", err);
+      sendResponse(null);
     });
     return true;
   }
 
-  if (msg.type === "OPEN_CHROME_URL" && typeof msg.url === "string" && msg.url.startsWith("chrome://")) {
-    chrome.tabs.create({ url: msg.url }).then(() => sendResponse({ ok: true }));
+  // Everything below controls browser-level actions and is accepted only from the popup.
+  if (!isFromPopup(sender)) return;
+
+  if (msg.type === "OPEN_CHROME_URL") {
+    if (typeof msg.url !== "string" || !POPUP_CHROME_URLS.has(msg.url)) {
+      sendResponse({ ok: false, error: "url_not_allowed" });
+      return;
+    }
+    chrome.tabs.create({ url: msg.url }).then(
+      () => sendResponse({ ok: true }),
+      (err) => sendResponse({ ok: false, error: String(err && err.message ? err.message : err) })
+    );
     return true;
   }
 
