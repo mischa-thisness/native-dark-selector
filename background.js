@@ -528,6 +528,15 @@ function bridgeStatusInfo() {
   };
 }
 
+/* HTTP bridge state as the host reports it in hello_ack and bridge_status. */
+function applyHostHttpState(msg) {
+  bridgeServerUrl = typeof msg.serverUrl === "string" && msg.serverUrl ? msg.serverUrl : null;
+  bridgeHttpListening = typeof msg.httpListening === "boolean" ? msg.httpListening : Boolean(bridgeServerUrl);
+  bridgeLastError = bridgeHttpListening
+    ? null
+    : `HTTP bridge not listening${msg.httpError ? ` (${String(msg.httpError)})` : ""}; running sync only`;
+}
+
 function setBridgeStatus(status) {
   bridgeStatus = status;
   if (status === "connecting") return;
@@ -569,13 +578,14 @@ function connectNativeBridge(forceRetry) {
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "hello_ack") {
         reconnectAttempt = 0;
-        bridgeServerUrl = typeof msg.serverUrl === "string" && msg.serverUrl ? msg.serverUrl : null;
-        bridgeHttpListening = typeof msg.httpListening === "boolean" ? msg.httpListening : Boolean(bridgeServerUrl);
+        applyHostHttpState(msg);
         bridgeConfigErrors = Array.isArray(msg.configErrors) ? msg.configErrors.map(String).slice(0, 10) : [];
-        bridgeLastError = bridgeHttpListening
-          ? null
-          : `HTTP bridge not listening${msg.httpError ? ` (${String(msg.httpError)})` : ""}; running sync only`;
         setBridgeStatus("connected");
+        return;
+      }
+      if (msg.type === "bridge_status") {
+        // A sync-only host kept retrying the port and has now bound it (or lost it).
+        applyHostHttpState(msg);
         return;
       }
       if (msg.type === "ping") {

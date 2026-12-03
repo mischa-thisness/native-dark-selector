@@ -217,7 +217,30 @@ class NativeHostBridge:
         self._pending_lock = threading.Lock()
         self._pending: Dict[str, Tuple[threading.Event, Dict[str, Any]]] = {}
         self._connected = False
+        # Serializes hello_ack with report_http_state so a late bind is never lost.
+        self._http_state_lock = threading.Lock()
+        self._hello_acked = False
+        self._profile_id: Optional[str] = None
         self.engine.attach_bridge(self.send_command, self.is_connected)
+
+    def report_http_state(self, server_url: Optional[str]) -> None:
+        """The HTTP bridge was bound (or lost) after start: update the extension's view."""
+        with self._http_state_lock:
+            self.server_url = server_url
+            if not self._hello_acked:
+                return  # hello_ack, still to come, carries it
+            write_native_message(
+                self.out_stream,
+                self._write_lock,
+                {
+                    "type": "bridge_status",
+                    "serverUrl": self.server_url,
+                    "httpListening": bool(self.engine.http_listening),
+                    "httpError": self.engine.http_error,
+                    "profileId": self._profile_id,
+                    "ts": utc_now_iso(),
+                },
+            )
 
     def is_connected(self) -> bool:
         return self._connected
@@ -308,22 +331,26 @@ class NativeHostBridge:
             )
 
         checked = self.engine.load_server_config_checked()
-        write_native_message(
-            self.out_stream,
-            self._write_lock,
-            {
-                "type": "hello_ack",
-                "hostVersion": SERVER_VERSION,
-                # null when the HTTP port could not be bound: the host then runs sync only.
-                "serverUrl": self.server_url,
-                "httpListening": bool(self.engine.http_listening),
-                "httpError": self.engine.http_error,
-                "profileId": profile_id,
-                "configOk": not checked.errors,
-                "configErrors": list(checked.errors),
-                "ts": utc_now_iso(),
-            },
-        )
+        with self._http_state_lock:
+            self._profile_id = profile_id
+            write_native_message(
+                self.out_stream,
+                self._write_lock,
+                {
+                    "type": "hello_ack",
+                    "hostVersion": SERVER_VERSION,
+                    # null when the HTTP port could not be bound: the host then runs sync only
+                    # and sends bridge_status if a background retry binds it later.
+                    "serverUrl": self.server_url,
+                    "httpListening": bool(self.engine.http_listening),
+                    "httpError": self.engine.http_error,
+                    "profileId": profile_id,
+                    "configOk": not checked.errors,
+                    "configErrors": list(checked.errors),
+                    "ts": utc_now_iso(),
+                },
+            )
+            self._hello_acked = True
         self.engine.broadcast_sse("chrome_connected", self.engine.build_status_payload(refresh=False))
 
     def handle_incoming(self, msg: Dict[str, Any]) -> None:
@@ -608,9 +635,7 @@ def run_self_test() -> int:
         import urllib.request
 
         http_server = NdsHttpServer(("127.0.0.1", 0), engine)
-        threading.Thread(
-            target=http_server.serve_forever, kwargs={"poll_interval": HTTP_POLL_INTERVAL}, daemon=True
-        ).start()
+        threading.Thread(target=_serve_http, args=(http_server,), daemon=True).start()
         try:
             port = http_server.server_address[1]
             started = time.monotonic()
@@ -619,17 +644,63 @@ def run_self_test() -> int:
             elapsed = time.monotonic() - started
             assert status == 200 and elapsed < 1.0, f"HTTP bridge slow with poll interval {HTTP_POLL_INTERVAL}: {status} in {elapsed:.2f}s"
         finally:
-            # As in main(): the daemon serving thread and its socket end with the process.
-            http_server.stop_event.set()
+            close_http_bridge(http_server)
         print(f"[PASS] HTTP bridge answers immediately with a {HTTP_POLL_INTERVAL:g} s poll interval")
+
+        # 4. A host that finds the port taken keeps retrying, binds once it is free, tells the
+        #    extension with bridge_status, and releases the port as soon as it is stopped.
+        with tempfile.TemporaryDirectory(prefix="nds-native-host-bind-") as bind_tmp:
+            squatter = NdsHttpServer(("127.0.0.1", 0), engine)  # the exiting host / another profile
+            busy_port = squatter.server_address[1]
+            bind_engine = NdsEngine(state_dir=Path(bind_tmp), runtime_mode="http")
+            bind_engine.save_server_config({"http_port": busy_port})
+            r_fd, w_fd = os.pipe()
+            with os.fdopen(r_fd, "rb") as status_r, os.fdopen(w_fd, "wb") as status_w:
+                late_bridge = NativeHostBridge(bind_engine, io.BytesIO(), status_w, server_url=None)
+                late_bridge._hello_acked = True  # hello_ack already went out with serverUrl null
+                keeper = HttpBridgeKeeper(bind_engine, on_change=late_bridge.report_http_state, delays=(0.05,), slow_delay=0.1)
+                try:
+                    assert keeper.start() is None and bind_engine.http_listening is False, "Bound a port that was taken"
+                    squatter.server_close()  # the other host exits
+                    status = read_native_message(status_r)
+                    assert status is not None and status.get("type") == "bridge_status", status
+                    assert status.get("httpListening") is True and str(status.get("serverUrl")).endswith(f":{busy_port}/mcp"), status
+                    assert bind_engine.http_listening is True and late_bridge.server_url == status["serverUrl"]
+                finally:
+                    keeper.stop()
+            free_again = NdsHttpServer(("127.0.0.1", busy_port), engine)  # stop() released the port at once
+            free_again.server_close()
+        print("[PASS] Port taken: the host retries in the background, reports the late bind, and frees the port on stop")
     return 0
 
 
-def start_http_bridge(engine: NdsEngine) -> Tuple[Optional[NdsHttpServer], Optional[str]]:
-    """Bind the loopback HTTP bridge. Never raises: on failure the host runs sync only.
+def _serve_http(http_server: NdsHttpServer) -> None:
+    """serve_forever() for the bridge thread; a listener closed on purpose ends it quietly."""
+    try:
+        http_server.serve_forever(poll_interval=HTTP_POLL_INTERVAL)
+    except (OSError, ValueError):
+        if not http_server.stop_event.is_set():
+            raise
+
+
+def close_http_bridge(http_server: NdsHttpServer) -> None:
+    """Release the port at once: end SSE streams and close the listening socket.
+
+    shutdown() would wait up to HTTP_POLL_INTERVAL first. Closing the socket under the running
+    select() ends the serving thread with an error that _serve_http swallows.
+    """
+    http_server.stop_event.set()
+    try:
+        http_server.socket.close()
+    except OSError:
+        pass
+
+
+def start_http_bridge(engine: NdsEngine, *, quiet: bool = False) -> Tuple[Optional[NdsHttpServer], Optional[str]]:
+    """Bind the loopback HTTP bridge once. Never raises: on failure the host runs sync only.
 
     Returns (server or None, MCP URL or None). The bind result is recorded on the engine
-    so nds_status and hello_ack can report it.
+    so nds_status and hello_ack can report it. `quiet` logs a failure at DEBUG (retries).
     """
     cfg = engine.load_server_config()  # validated: http_host and http_port are well-formed
     host = str(cfg.get("http_host", DEFAULT_HOST))
@@ -637,25 +708,98 @@ def start_http_bridge(engine: NdsEngine) -> Tuple[Optional[NdsHttpServer], Optio
     bind_err = remote_bind_error(host, cfg)
     if bind_err:
         # The browser starts this host with no flags, so fall back to loopback instead of failing.
-        LOG.warning("%s Falling back to %s.", bind_err, DEFAULT_HOST)
+        LOG.log(logging.DEBUG if quiet else logging.WARNING, "%s Falling back to %s.", bind_err, DEFAULT_HOST)
         host = DEFAULT_HOST
     try:
         http_server = NdsHttpServer((host, port), engine)
     except Exception as exc:  # OSError (port busy), socket.gaierror, anything else: never kill the host
         # Another Chrome profile or standalone --http server may already own the port.
         reason = f"{type(exc).__name__}: {exc}"
-        LOG.warning("HTTP bridge %s unavailable (%s); running sync only.", http_base_url(host, port), reason)
+        LOG.log(
+            logging.DEBUG if quiet else logging.WARNING,
+            "HTTP bridge %s unavailable (%s); running sync only and retrying in the background.",
+            http_base_url(host, port),
+            reason,
+        )
         engine.set_http_listener(False, reason)
         return None, None
     # The host lives as long as the browser holds the native port, usually the whole
     # session. The default 0.5 s poll would wake this thread twice a second even when no
-    # agent ever connects; the interval only bounds how long shutdown() waits, and main()
-    # does not call shutdown() at exit.
-    threading.Thread(
-        target=http_server.serve_forever, kwargs={"poll_interval": HTTP_POLL_INTERVAL}, daemon=True
-    ).start()
+    # agent ever connects; the interval only bounds how long shutdown() waits, and the
+    # host closes the listening socket directly instead (close_http_bridge).
+    threading.Thread(target=_serve_http, args=(http_server,), daemon=True).start()
     engine.set_http_listener(True)
+    engine.mark_active_profile()
     return http_server, f"{engine._bound_url}/mcp"
+
+
+# Bind retry delays (seconds). The first ones cover a reload, where the previous host is still
+# exiting; after that the port belongs to another profile or server and is re-checked slowly,
+# so this host takes over when that one goes away.
+BIND_RETRY_DELAYS: Tuple[float, ...] = (0.25, 0.5, 1.0, 1.5, 2.0, 3.0)
+BIND_RETRY_SLOW_SECONDS = 30.0
+
+
+class HttpBridgeKeeper:
+    """Owns the HTTP bridge: binds it, keeps retrying while the port is taken, closes it at exit."""
+
+    def __init__(
+        self,
+        engine: NdsEngine,
+        *,
+        on_change: Optional[Any] = None,
+        delays: Tuple[float, ...] = BIND_RETRY_DELAYS,
+        slow_delay: float = BIND_RETRY_SLOW_SECONDS,
+    ) -> None:
+        self.engine = engine
+        self.on_change = on_change  # called with the MCP URL once a retry binds
+        self.delays = delays
+        self.slow_delay = slow_delay
+        self.server: Optional[NdsHttpServer] = None
+        self.url: Optional[str] = None
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> Optional[str]:
+        """Try once now; on failure keep retrying in a daemon thread. Returns the URL if bound."""
+        server, url = start_http_bridge(self.engine)
+        with self._lock:
+            self.server, self.url = server, url
+        if server is None:
+            self._thread = threading.Thread(target=self._retry_loop, daemon=True)
+            self._thread.start()
+        return url
+
+    def _retry_loop(self) -> None:
+        attempt = 0
+        while True:
+            delay = self.delays[attempt] if attempt < len(self.delays) else self.slow_delay
+            attempt += 1
+            if self._stop.wait(delay):
+                return
+            server, url = start_http_bridge(self.engine, quiet=True)
+            if server is None:
+                continue
+            with self._lock:
+                if self._stop.is_set():
+                    close_http_bridge(server)
+                    return
+                self.server, self.url = server, url
+            LOG.warning("HTTP bridge bound on retry %d: %s", attempt, url)
+            if self.on_change is not None:
+                try:
+                    self.on_change(url)
+                except Exception as exc:  # reporting must never kill the bridge
+                    LOG.warning("Could not report the HTTP bridge state (%s)", type(exc).__name__)
+            return
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._lock:
+            server, self.server = self.server, None
+        if server is not None:
+            close_http_bridge(server)
 
 
 def main() -> None:
@@ -693,18 +837,18 @@ def main() -> None:
         sys.exit(1)
     LOG.log(logging.WARNING if verdict == "warn" else logging.DEBUG, "Native messaging origin: %s", origin_msg)
 
-    http_server, server_url = start_http_bridge(engine)
-
-    bridge = NativeHostBridge(engine, sys.stdin.buffer, sys.stdout.buffer, server_url=server_url)
+    bridge = NativeHostBridge(engine, sys.stdin.buffer, sys.stdout.buffer, server_url=None)
+    # A retry that binds the port later updates hello_ack, or tells the extension if it was sent.
+    keeper = HttpBridgeKeeper(engine, on_change=bridge.report_http_state)
+    server_url = keeper.start()
+    if server_url:
+        bridge.server_url = server_url
     try:
         bridge.run_loop()
     finally:
-        if http_server is not None:
-            # The process exits next and the serving thread is a daemon: end SSE streams
-            # and let exit close the listening socket. shutdown() would wait up to
-            # HTTP_POLL_INTERVAL, and server_close() under a running select() makes the
-            # serving thread fail with a traceback.
-            http_server.stop_event.set()
+        # Close the listening socket first, so the host the browser starts next (after an
+        # extension reload) can bind the port right away; then the process exits.
+        keeper.stop()
 
 
 if __name__ == "__main__":
