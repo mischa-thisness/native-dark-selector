@@ -119,6 +119,7 @@ from native_dark_mcp import (  # noqa: E402
     SERVER_VERSION,
     NdsEngine,
     NdsHttpServer,
+    StateFileError,
     atomic_write_json,
     clean_profile_id,
     configure_logging,
@@ -363,7 +364,13 @@ class NativeHostBridge:
         # Hostname-only snapshot, kept in memory (null for incognito or no focused tab).
         self.engine.set_active_tab(active_tab)
 
-        local_st = self.engine.load_state()
+        try:
+            local_st = self.engine.load_state()
+        except StateFileError as exc:
+            # Nothing trustworthy to push: Chrome's config replaces the bad file (a corrupt one
+            # is kept aside by ingest_chrome_sync).
+            LOG.warning("%s; taking the browser's config instead.", exc)
+            local_st = {}
         local_updated = local_st.get("updated_at")
         last_sync = local_st.get("last_chrome_sync")
         has_pending_local_edits = (
@@ -472,7 +479,12 @@ class NativeHostBridge:
                 msg = read_native_message(self.in_stream)
                 if msg is None:
                     break
-                self.handle_incoming(msg)
+                try:
+                    self.handle_incoming(msg)
+                except Exception:
+                    # One failed write (disk full, a file held open on Windows) must not end the
+                    # session: the browser would restart the host and loop through reconnects.
+                    LOG.exception("Error while handling a %r message from the browser", msg.get("type"))
         finally:
             self._connected = False
             self.engine.set_active_tab(None)
@@ -482,7 +494,10 @@ class NativeHostBridge:
                     holder["result"] = {"ok": False, "error": "chrome_disconnected"}
                     ev.set()
                 self._pending.clear()
-            self.engine.broadcast_sse("chrome_disconnected", self.engine.build_status_payload(refresh=False))
+            try:
+                self.engine.broadcast_sse("chrome_disconnected", self.engine.build_status_payload(refresh=False))
+            except Exception as exc:  # e.g. StateFileError: the disconnect itself has been handled
+                LOG.warning("Could not announce the browser disconnect (%s)", type(exc).__name__)
 
 
 def run_self_test() -> int:
@@ -630,6 +645,62 @@ def run_self_test() -> int:
             assert clean_profile_id("../../etc/passwd") is None and clean_profile_id("short") is None
             assert clean_profile_id(" ABCDEF12-x ") == "abcdef12-x"
         print("[PASS] Per-profile state: profiles never share state.json; legacy file migrates; HTTP owner recorded")
+
+        # 1e. A failing handler does not end the read loop, and a corrupt state.json is replaced
+        #     by the browser's config on hello (a copy of the bad file is kept).
+        with tempfile.TemporaryDirectory(prefix="nds-native-host-err-") as err_tmp:
+            err_dir = Path(err_tmp)
+            err_engine = NdsEngine(state_dir=err_dir, runtime_mode="http")
+            real_ingest = err_engine.ingest_chrome_sync
+            failures = {"left": 1}
+
+            def failing_ingest(*a: Any, **kw: Any) -> Dict[str, Any]:
+                if failures["left"] > 0:
+                    failures["left"] -= 1
+                    raise PermissionError(13, "simulated sharing violation")
+                return real_ingest(*a, **kw)
+
+            err_engine.ingest_chrome_sync = failing_ingest  # type: ignore[method-assign]
+            sync_msg = {"type": "state_sync", "config": {"enabled": True, "mode": "blocklist", "rules": {"x.example": "dark"}}}
+            err_out = io.BytesIO()
+            saved_stderr, sys.stderr = sys.stderr, io.StringIO()
+            try:
+                NativeHostBridge(
+                    err_engine,
+                    io.BytesIO(frame(json.dumps(sync_msg).encode("utf-8")) + frame(ping) + frame(json.dumps(sync_msg).encode("utf-8"))),
+                    err_out,
+                    server_url=None,
+                ).run_loop()
+            finally:
+                sys.stderr = saved_stderr
+            err_out.seek(0)
+            pong = read_native_message(err_out)
+            assert pong is not None and pong.get("type") == "pong", f"Read loop died after a handler error: {pong}"
+            assert err_engine.load_state()["rules"] == {"x.example": "dark"}, "Later state_sync was not applied"
+
+            pid_c = "cccccccc-profile-c"
+            bad_path = profile_state_dir(err_dir, pid_c) / "state.json"
+            bad_path.parent.mkdir(parents=True, exist_ok=True)
+            bad_path.write_text("{truncated", encoding="utf-8")
+            corrupt_hello = dict(hello, profileId=pid_c, config={"enabled": True, "mode": "blocklist", "rules": {"c.example": "light"}})
+            c_out = io.BytesIO()
+            saved_stderr, sys.stderr = sys.stderr, io.StringIO()
+            try:
+                NativeHostBridge(
+                    NdsEngine(state_dir=err_dir, runtime_mode="http"),
+                    io.BytesIO(frame(json.dumps(corrupt_hello).encode("utf-8"))),
+                    c_out,
+                    server_url=None,
+                ).run_loop()
+            finally:
+                sys.stderr = saved_stderr
+            c_out.seek(0)
+            assert (read_native_message(c_out) or {}).get("type") == "hello_ack", "No hello_ack over a corrupt state.json"
+            c_rules = json.loads(bad_path.read_text(encoding="utf-8"))["rules"]
+            kept = list(bad_path.parent.glob("state.json.corrupt-*"))
+            assert c_rules == {"c.example": "light"} and len(kept) == 1, (c_rules, kept)
+            assert kept[0].read_text(encoding="utf-8") == "{truncated"
+        print("[PASS] Handler errors do not end the read loop; a corrupt state.json is rebuilt from the browser")
 
         # 2. Verify bidirectional live command dispatch -> Chrome command_result roundtrip using OS pipes
         c2h_r_fd, c2h_w_fd = os.pipe()

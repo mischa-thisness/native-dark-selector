@@ -85,6 +85,7 @@ STDIO_PROXY_CONNECT_TIMEOUT = 0.5  # seconds to open the TCP connection
 STDIO_PROXY_READ_TIMEOUT = 30.0  # seconds to wait for a reply (tool calls may wait on Chrome)
 STDIO_PROXY_REPROBE_SECONDS = 15.0  # after a failed connect, run offline this long before retrying
 STDIO_PROXY_IDLE_SECONDS = 10.0  # reconnect before the server's HTTP_SOCKET_TIMEOUT drops an idle connection
+JSONRPC_INTERNAL_ERROR = -32603
 JSONRPC_SERVER_ERROR = -32001  # JSON-RPC implementation-defined server error (refusals, bridge failures)
 
 # Server identity proof. Port 18435 is unprivileged, so whatever listens there may not be the
@@ -661,13 +662,58 @@ def atomic_write_json(path: Path, data: Dict[str, Any], *, mode: int = 0o600) ->
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
-        os.replace(tmp_path, path)
-    except BaseException:
+        _replace_with_retry(tmp_path, path)
+    finally:
+        # Gone after a successful rename; otherwise never leave the temp file behind.
         try:
             tmp_path.unlink()
         except OSError:
             pass
-        raise
+
+
+# On Windows, os.replace fails with a sharing violation (PermissionError) while another process
+# (the other MCP process reading state.json, an antivirus or backup scanner) has the target open.
+# Those holds are brief, so the rename is retried a few times before giving up.
+REPLACE_RETRY_DELAYS: Tuple[float, ...] = (0.02, 0.05, 0.1, 0.2, 0.4)
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    for delay in REPLACE_RETRY_DELAYS if os.name == "nt" else ():
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    os.replace(src, dst)
+
+
+class StateFileError(Exception):
+    """state.json exists but could not be used: unreadable (I/O) or corrupt (not a JSON object).
+
+    Raised instead of returning an empty rule set, which a later bulk edit, preset or offline
+    reconcile would otherwise push into Chrome and so wipe every rule.
+    """
+
+    def __init__(self, path: Path, reason: str, *, corrupt: bool) -> None:
+        self.path = path
+        self.reason = reason
+        self.corrupt = corrupt
+        what = "is not valid state JSON" if corrupt else "could not be read"
+        super().__init__(f"{display_path(path)} {what} ({reason})")
+
+    def payload(self) -> Dict[str, Any]:
+        hint = (
+            "Nothing was changed. Fix or delete the file; once the browser connects, the extension's "
+            "config replaces it and the bad file is kept as state.json.corrupt-<time>."
+            if self.corrupt
+            else "Nothing was changed. The file is held or unreadable; retry shortly."
+        )
+        return {
+            "ok": False,
+            "error": "state_file_corrupt" if self.corrupt else "state_file_unreadable",
+            "message": str(self),
+            "hint": hint,
+        }
 
 
 def append_audit_record(path: Path, record: Dict[str, Any]) -> None:
@@ -1536,36 +1582,80 @@ class NdsEngine:
     def is_agent_mcp_enabled(self) -> bool:
         return bool(self.load_server_config().get("agent_mcp_enabled", True))
 
+    def _read_state_file(self) -> Optional[Dict[str, Any]]:
+        """The parsed state.json; None when it does not exist (first run).
+
+        Raises StateFileError when it exists but cannot be read (after a few retries, for a
+        file another process holds open) or does not hold a JSON object.
+        """
+        path = self.state_path
+        text: Optional[str] = None
+        for delay in (*REPLACE_RETRY_DELAYS[:3], None):
+            try:
+                text = path.read_text(encoding="utf-8")
+                break
+            except FileNotFoundError:
+                return None
+            except UnicodeDecodeError as exc:
+                raise StateFileError(path, f"not UTF-8: {exc.reason}", corrupt=True) from exc
+            except OSError as exc:
+                if delay is None:
+                    raise StateFileError(path, f"{type(exc).__name__}: {exc.strerror or exc}", corrupt=False) from exc
+                time.sleep(delay)
+        try:
+            raw = json.loads(text or "")
+        except (ValueError, RecursionError) as exc:
+            raise StateFileError(path, f"{type(exc).__name__}: {exc}", corrupt=True) from exc
+        if not isinstance(raw, dict):
+            raise StateFileError(path, f"top level is {type(raw).__name__}, not an object", corrupt=True)
+        return raw
+
     def load_state(self) -> Dict[str, Any]:
+        """state.json as a clean state dict; defaults only when the file does not exist yet.
+
+        A corrupt or unreadable file raises StateFileError: returning an empty rule set here
+        would let the next bulk edit, preset or offline reconcile wipe the user's rules.
+        """
         with self._lock:
             st = copy.deepcopy(DEFAULT_STATE)
             try:
-                if self.state_path.exists():
-                    raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-                    if isinstance(raw, dict):
-                        if "active_tab" in raw:
-                            self._scrub_legacy_active_tab(raw)
-                        clean = sanitize_extension_config(raw)
-                        st.update(
-                            {
-                                "schema_version": 1,
-                                "enabled": clean["enabled"],
-                                "mode": clean["mode"],
-                                "rules": clean["rules"],
-                                "updated_at": raw.get("updated_at"),
-                                "updated_by": raw.get("updated_by", "unknown"),
-                                "last_chrome_sync": raw.get("last_chrome_sync"),
-                                "extension_version": raw.get("extension_version"),
-                            }
-                        )
-                self._last_state_error = None
-            except Exception as exc:
-                # Loads as an empty rule set. Log once per distinct problem, not per request.
-                reason = f"{type(exc).__name__}: {getattr(exc, 'strerror', None) or exc}"
-                if reason != self._last_state_error:
-                    self._last_state_error = reason
-                    LOG.warning("state.json could not be loaded (%s); using an empty rule set", reason)
+                raw = self._read_state_file()
+            except StateFileError as exc:
+                # Log once per distinct problem, not per request.
+                if exc.reason != self._last_state_error:
+                    self._last_state_error = exc.reason
+                    LOG.error("%s; refusing to use it as an empty rule set.", exc)
+                raise
+            self._last_state_error = None
+            if raw is not None:
+                if "active_tab" in raw:
+                    self._scrub_legacy_active_tab(raw)
+                clean = sanitize_extension_config(raw)
+                st.update(
+                    {
+                        "schema_version": 1,
+                        "enabled": clean["enabled"],
+                        "mode": clean["mode"],
+                        "rules": clean["rules"],
+                        "updated_at": raw.get("updated_at"),
+                        "updated_by": raw.get("updated_by", "unknown"),
+                        "last_chrome_sync": raw.get("last_chrome_sync"),
+                        "extension_version": raw.get("extension_version"),
+                    }
+                )
             return st
+
+    def _quarantine_state_file(self) -> Optional[Path]:
+        """Move a corrupt state.json aside (state.json.corrupt-<time>) before it is replaced."""
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        target = self.state_path.with_name(f"{self.state_path.name}.corrupt-{stamp}")
+        try:
+            _replace_with_retry(self.state_path, target)
+        except OSError as exc:
+            LOG.warning("Could not keep a copy of the corrupt state.json (%s)", type(exc).__name__)
+            return None
+        LOG.warning("Kept the corrupt state.json as %s; rebuilding it from the extension's config.", display_path(target))
+        return target
 
     def _scrub_legacy_active_tab(self, raw: Dict[str, Any]) -> None:
         # Releases before the hostname-only snapshot stored the active tab's full URL and
@@ -1606,7 +1696,15 @@ class NdsEngine:
         with self._lock:
             if active_tab is not _ACTIVE_TAB_UNSET:
                 self.set_active_tab(active_tab)
-            st = self.load_state()
+            try:
+                st = self.load_state()
+            except StateFileError as exc:
+                # Chrome's config is authoritative, so it may replace a bad file; keep a copy
+                # of a corrupt one for the user. An unreadable one is simply overwritten.
+                if exc.corrupt:
+                    self._quarantine_state_file()
+                st = copy.deepcopy(DEFAULT_STATE)
+                self._last_state_error = None
             clean = sanitize_extension_config(chrome_cfg)
             now = utc_now_iso()
             st["enabled"] = clean["enabled"]
@@ -1852,13 +1950,16 @@ class NdsEngine:
 
     def execute_tool(self, name: str, args: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any]]:
         params = args if isinstance(args, dict) else {}
-        if name not in MUTATING_TOOLS:
-            return self._execute_tool(name, params)
-        before = self.load_state()
-        ok, payload = self._execute_tool(name, params)
-        if ok and not payload.get("dry_run"):
-            self._audit(name, params, before, payload)
-        return ok, payload
+        try:
+            if name not in MUTATING_TOOLS:
+                return self._execute_tool(name, params)
+            before = self.load_state()
+            ok, payload = self._execute_tool(name, params)
+            if ok and not payload.get("dry_run"):
+                self._audit(name, params, before, payload)
+            return ok, payload
+        except StateFileError as exc:
+            return False, exc.payload()
 
     def _execute_tool(self, name: str, params: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
         if name == "nds_status":
@@ -2421,6 +2522,20 @@ class NdsEngine:
     # -- MCP JSON-RPC 2.0 Dispatcher --
 
     def handle_rpc(self, req: Any) -> Optional[Dict[str, Any]]:
+        """One JSON-RPC message. An unexpected error becomes a -32603 reply, never a dead transport."""
+        try:
+            return self._handle_rpc(req)
+        except Exception as exc:
+            LOG.exception("Internal error while handling a JSON-RPC request")
+            if not isinstance(req, dict) or "id" not in req:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req.get("id"),
+                "error": {"code": JSONRPC_INTERNAL_ERROR, "message": "Internal error", "data": {"error": type(exc).__name__}},
+            }
+
+    def _handle_rpc(self, req: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(req, dict):
             return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
 
@@ -3637,8 +3752,13 @@ def serve_stdio(
                     emit(_live_reply_to_rpc(req, status, body))
                     continue
 
-            with engine.caller("stdio-offline"):
-                emit(_handle_offline_message(engine, req))
+            try:
+                with engine.caller("stdio-offline"):
+                    reply = _handle_offline_message(engine, req)
+            except Exception as exc:  # e.g. a disk error: answer this line, keep serving the next
+                LOG.exception("Stdio: internal error while handling a request offline")
+                reply = _rpc_error_reply(req, JSONRPC_INTERNAL_ERROR, "Internal error", {"error": type(exc).__name__})
+            emit(reply)
     finally:
         if proxy is not None:
             proxy.close()
@@ -4605,6 +4725,95 @@ def run_self_test() -> int:
                         and chrome_cfg.get("rules") == {"user-popup.example": "light", "agent.example": "dark"}
                         and live_engine.load_state()["rules"] == chrome_cfg["rules"],
                         detail=repr(chrome_cfg),
+                    )
+
+                # A corrupt state.json is never read as "no rules"; Chrome's config replaces it.
+                with tempfile.TemporaryDirectory(prefix="nds-selftest-corrupt-") as bad_tmp:
+                    bad_engine = NdsEngine(state_dir=Path(bad_tmp), runtime_mode="stdio")
+                    bad_engine.save_state({"enabled": True, "mode": "blocklist", "rules": {"keep.example": "light"}})
+                    bad_text = '{"enabled": true, "rules": {"keep.example": "light"'
+                    bad_engine.state_path.write_text(bad_text, encoding="utf-8")
+                    ok_bad, bad_payload = bad_engine.execute_tool("nds_set_site_mode", {"site": "new.example", "rule": "dark"})
+                    ok_preset, _ = bad_engine.execute_tool("nds_preset", {"preset": "pause_all"})
+                    check(
+                        "A corrupt state.json refuses writes instead of loading as an empty rule set",
+                        not ok_bad
+                        and not ok_preset
+                        and bad_payload.get("error") == "state_file_corrupt"
+                        and bad_engine.state_path.read_text(encoding="utf-8") == bad_text,
+                        detail=repr(bad_payload),
+                    )
+                    rpc_reply = bad_engine.handle_rpc(
+                        {"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": "nds://status"}}
+                    )
+                    check(
+                        "An internal error becomes a JSON-RPC -32603 reply",
+                        isinstance(rpc_reply, dict)
+                        and rpc_reply.get("id") == 7
+                        and (rpc_reply.get("error") or {}).get("code") == JSONRPC_INTERNAL_ERROR,
+                        detail=repr(rpc_reply),
+                    )
+                    bad_engine.ingest_chrome_sync({"enabled": True, "mode": "blocklist", "rules": {"chrome.example": "force"}})
+                    kept = sorted(Path(bad_tmp).glob("state.json.corrupt-*"))
+                    check(
+                        "Chrome's config replaces a corrupt state.json and the bad file is kept aside",
+                        bad_engine.load_state()["rules"] == {"chrome.example": "force"}
+                        and len(kept) == 1
+                        and kept[0].read_text(encoding="utf-8") == bad_text,
+                        detail=repr(kept),
+                    )
+
+                    # Offline stdio keeps answering after an unexpected error on one line.
+                    def boom() -> bool:
+                        raise OSError("simulated disk error")
+
+                    bad_engine.is_agent_mcp_enabled = boom  # type: ignore[method-assign]
+                    stdio_out = io.StringIO()
+                    serve_stdio(
+                        bad_engine,
+                        disable_proxy=True,
+                        in_stream=io.StringIO('{"jsonrpc":"2.0","id":1,"method":"ping"}\n{"jsonrpc":"2.0","id":2,"method":"ping"}\n'),
+                        out_stream=stdio_out,
+                    )
+                    stdio_replies = [json.loads(x) for x in stdio_out.getvalue().splitlines()]
+                    check(
+                        "serve_stdio answers -32603 for a failed line and keeps serving",
+                        [r.get("id") for r in stdio_replies] == [1, 2]
+                        and all((r.get("error") or {}).get("code") == JSONRPC_INTERNAL_ERROR for r in stdio_replies),
+                        detail=repr(stdio_replies),
+                    )
+
+                    # atomic_write_json: a held target is retried on Windows; no temp file is left.
+                    real_replace = os.replace
+                    held = {"left": 2}
+
+                    def flaky_replace(src: Any, dst: Any) -> None:
+                        if held["left"] > 0:
+                            held["left"] -= 1
+                            raise PermissionError(13, "simulated sharing violation")
+                        real_replace(src, dst)
+
+                    target = Path(bad_tmp) / "retry.json"
+                    os.replace = flaky_replace  # type: ignore[assignment]
+                    try:
+                        retry_err: Optional[BaseException] = None
+                        try:
+                            atomic_write_json(target, {"n": 1})
+                        except PermissionError as exc:
+                            retry_err = exc
+                        held["left"] = 99
+                        try:
+                            atomic_write_json(target, {"n": 2})
+                        except PermissionError:
+                            pass
+                    finally:
+                        os.replace = real_replace  # type: ignore[assignment]
+                    leftovers = list(Path(bad_tmp).glob(".*.tmp"))
+                    retried_ok = retry_err is None and json.loads(target.read_text(encoding="utf-8")) == {"n": 1}
+                    check(
+                        "atomic_write_json retries a held target on Windows and never leaves a temp file",
+                        (retried_ok if os.name == "nt" else isinstance(retry_err, PermissionError)) and not leftovers,
+                        detail=repr((retry_err, leftovers)),
                     )
 
                 v6_server: Optional[NdsHttpServer] = None

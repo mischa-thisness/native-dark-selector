@@ -84,6 +84,7 @@ How the stdio server routes each message:
 - `NDS_MCP_URL` may point at another bridge, but with a token set it must be a loopback address or `https://`; a plain `http://` URL to any other host is refused (the stdio server then runs offline) so the token never crosses the network unencrypted.
 - `--no-proxy` skips the bridge and always uses `state.json`.
 - Offline mode reads and writes the state of the browser profile whose native host last owned the HTTP port (`profiles/active-profile.json` in the state directory; each profile keeps its own `profiles/<profile-id>/state.json`), so offline edits reach that profile when its browser next connects.
+- A `state.json` that exists but cannot be parsed is never treated as "no rules": tools answer `state_file_corrupt` (or `state_file_unreadable` for an I/O error) and change nothing. Fix or delete the file; when the browser next connects, the extension's config replaces it and the bad file is kept as `state.json.corrupt-<time>`.
 
 ```json
 {
