@@ -212,7 +212,7 @@ native-dark-selector/
 │   ├── install-native-host.sh      # macOS & Linux user-scope Native Messaging Host installer
 │   ├── build.ps1                   # Windows release zip packager
 │   └── build.sh                    # macOS & Linux release zip packager
-├── tests/                          # node:test suites (extension scripts with mocked chrome / DOM)
+├── tests/                          # node:test suites (shared.js, extension scripts with mocked chrome / DOM) + Python unittest
 ├── config/
 │   └── config.example.json         # ~/.config/native-dark-selector/config.json schema
 ├── .github/workflows/ci.yml        # Automated JS/JSON/Python/MCP self-test & PII CI pipeline

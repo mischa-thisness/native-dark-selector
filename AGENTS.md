@@ -24,3 +24,4 @@ Read `README.md` and `mcp/README.md` for architecture, Chrome Native Messaging b
   - `python3 -m py_compile mcp/native_dark_mcp.py mcp/native_host.py`
   - `python3 mcp/native_dark_mcp.py --self-test`
   - `python3 mcp/native_host.py --self-test`
+  - `node --test tests/*.test.js` and `python3 -m unittest discover -s tests -v` (stdlib runners; the unittest suite also runs both self-tests)

@@ -25,7 +25,8 @@ node --check background.js
 node --check content.js
 node --check popup.js
 
-# 1b. Run the extension tests (scripts loaded with a mocked chrome object and DOM)
+# 1b. Run the JS tests: shared.js helpers, and the extension scripts loaded with a mocked
+#     chrome object and DOM (node:test, no npm packages)
 node --test tests/*.test.js
 
 # 2. Validate manifest.json and example config JSON
@@ -34,9 +35,11 @@ python3 -c "import json; json.load(open('manifest.json')); json.load(open('confi
 # 3. Compile Python modules
 python3 -m py_compile mcp/native_dark_mcp.py mcp/native_host.py
 
-# 4. Run isolated end-to-end MCP, REST, SSE & security self-tests (zero mutation to ~/.config)
-python3 mcp/native_dark_mcp.py --self-test
-python3 mcp/native_host.py --self-test
+# 4. Run the Python unittest suite (stdlib unittest). It includes the isolated end-to-end
+#    MCP, REST, SSE & security self-tests of both modules (temp state dir, zero mutation to
+#    ~/.config); `python3 mcp/native_dark_mcp.py --self-test` and
+#    `python3 mcp/native_host.py --self-test` still run them on their own.
+python3 -m unittest discover -s tests -v
 
 # 5. Check that the generated tool/route tables in the docs match the code
 python3 mcp/native_dark_mcp.py --check-docs

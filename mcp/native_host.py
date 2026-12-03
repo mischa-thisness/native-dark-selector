@@ -35,7 +35,7 @@ import tempfile
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Callable, Dict, List, Optional, Tuple
 
 # Same floor as native_dark_mcp.MIN_PYTHON, checked here so the message names this script.
 if sys.version_info < (3, 11):
@@ -592,6 +592,33 @@ class NativeHostBridge:
                 LOG.warning("Could not announce the browser disconnect (%s)", type(exc).__name__)
 
 
+class SelfTestFailure(AssertionError):
+    pass
+
+
+def _check(cond: Any, detail: Any = "") -> None:
+    # An explicit raise, not `assert`: `python -O` strips assert statements, and the
+    # self-test must never pass because nothing was checked.
+    if not cond:
+        raise SelfTestFailure(str(detail) if detail != "" else "self-test check failed")
+
+
+def _start_checked_thread(target: Callable[[], None]) -> Tuple[threading.Thread, List[BaseException]]:
+    """Run target in a daemon thread and collect what it raises (a thread's failure would
+    otherwise only be printed, and the self-test would go on and pass)."""
+    errors: List[BaseException] = []
+
+    def runner() -> None:
+        try:
+            target()
+        except BaseException as exc:  # recorded and re-checked by the caller after join()
+            errors.append(exc)
+
+    thread = threading.Thread(target=runner, daemon=True)
+    thread.start()
+    return thread, errors
+
+
 def run_self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="nds-native-host-test-") as tmp:
         engine = NdsEngine(state_dir=Path(tmp), runtime_mode="http")
@@ -620,11 +647,11 @@ def run_self_test() -> int:
         out_buf.seek(0)
         ack = read_native_message(out_buf)
         st = engine.load_state()
-        assert ack is not None and ack.get("type") == "hello_ack", f"Bad hello_ack: {ack}"
-        assert st["rules"].get("docs.google.com") == "light", f"State did not sync: {st}"
-        assert ack.get("configOk") is True and ack.get("configErrors") == [], f"Bad config report: {ack}"
+        _check(ack is not None and ack.get("type") == "hello_ack", f"Bad hello_ack: {ack}")
+        _check(st["rules"].get("docs.google.com") == "light", f"State did not sync: {st}")
+        _check(ack.get("configOk") is True and ack.get("configErrors") == [], f"Bad config report: {ack}")
         # This hello has no "protocol" field (a build from before it existed): accepted as protocol 1.
-        assert ack.get("protocol") == NATIVE_PROTOCOL_VERSION and ack.get("protocolOk") is True, f"Bad protocol: {ack}"
+        _check(ack.get("protocol") == NATIVE_PROTOCOL_VERSION and ack.get("protocolOk") is True, f"Bad protocol: {ack}")
         print("[PASS] Native Messaging 4-byte framing + hello/hello_ack + state sync")
 
         # 1-proto. An extension speaking another protocol is told so; nothing it sent is applied
@@ -643,14 +670,14 @@ def run_self_test() -> int:
             alien_bridge.run_loop()
             alien_out.seek(0)
             alien_ack = read_native_message(alien_out)
-            assert alien_ack is not None and alien_ack.get("type") == "hello_ack", f"No hello_ack: {alien_ack}"
-            assert alien_ack.get("protocolOk") is False and alien_ack.get("protocol") == NATIVE_PROTOCOL_VERSION, alien_ack
-            assert alien_ack.get("serverUrl") is None, f"Incompatible session advertised a URL: {alien_ack}"
-            assert engine.load_state()["rules"] == rules_before, "Frames of an unknown protocol reached state.json"
+            _check(alien_ack is not None and alien_ack.get("type") == "hello_ack", f"No hello_ack: {alien_ack}")
+            _check(alien_ack.get("protocolOk") is False and alien_ack.get("protocol") == NATIVE_PROTOCOL_VERSION, alien_ack)
+            _check(alien_ack.get("serverUrl") is None, f"Incompatible session advertised a URL: {alien_ack}")
+            _check(engine.load_state()["rules"] == rules_before, "Frames of an unknown protocol reached state.json")
             ok_cmd, res_cmd = alien_bridge.send_command("get_config", {})
-            assert not ok_cmd and res_cmd.get("error") == "protocol_mismatch", res_cmd
-            assert not alien_bridge.is_connected()
-        assert engine.build_status_payload()["bridge"]["last_bridge_error"]["error"] == "protocol_mismatch"
+            _check(not ok_cmd and res_cmd.get("error") == "protocol_mismatch", res_cmd)
+            _check(not alien_bridge.is_connected())
+        _check(engine.build_status_payload()["bridge"]["last_bridge_error"]["error"] == "protocol_mismatch")
         engine.last_bridge_error = None
         print("[PASS] hello with another protocol version is refused without touching state")
 
@@ -660,16 +687,16 @@ def run_self_test() -> int:
         NativeHostBridge(engine, io.BytesIO(struct.pack("<I", len(raw_hello)) + raw_hello), unbound_out, server_url=None).run_loop()
         unbound_out.seek(0)
         unbound_ack = read_native_message(unbound_out)
-        assert unbound_ack is not None and unbound_ack.get("serverUrl") is None, f"Unbound host advertised a URL: {unbound_ack}"
-        assert unbound_ack.get("httpListening") is False and "port in use" in str(unbound_ack.get("httpError")), unbound_ack
+        _check(unbound_ack is not None and unbound_ack.get("serverUrl") is None, f"Unbound host advertised a URL: {unbound_ack}")
+        _check(unbound_ack.get("httpListening") is False and "port in use" in str(unbound_ack.get("httpError")), unbound_ack)
         status_bridge = engine.build_status_payload()["bridge"]
-        assert status_bridge["http_listening"] is False and status_bridge["http_error"], status_bridge
+        _check(status_bridge["http_listening"] is False and status_bridge["http_error"], status_bridge)
         engine.set_http_listener(True)
         print("[PASS] hello_ack and nds_status report an unbound HTTP bridge (sync only)")
 
         disk_text = engine.state_path.read_text(encoding="utf-8")
-        assert "SECRET" not in disk_text and "active_tab" not in disk_text, f"Active tab reached state.json: {disk_text}"
-        assert engine.get_active_tab() is None, "Active tab must be cleared when Chrome disconnects"
+        _check("SECRET" not in disk_text and "active_tab" not in disk_text, f"Active tab reached state.json: {disk_text}")
+        _check(engine.get_active_tab() is None, "Active tab must be cleared when Chrome disconnects")
         print("[PASS] Active tab snapshot stays out of state.json and is cleared on disconnect")
 
         # 1b. Oversized and malformed frames are skipped, not fatal
@@ -688,10 +715,10 @@ def run_self_test() -> int:
         probe = io.BytesIO(bad_frames + frame(ping))
         saved_stderr, sys.stderr = sys.stderr, io.StringIO()
         try:
-            assert read_native_message(probe) == {"type": "ping"}, "Bad frames were not skipped"
-            assert read_native_message(probe) is None, "Expected EOF after the last frame"
+            _check(read_native_message(probe) == {"type": "ping"}, "Bad frames were not skipped")
+            _check(read_native_message(probe) is None, "Expected EOF after the last frame")
             truncated = io.BytesIO(struct.pack("<I", MAX_NATIVE_MSG_BYTES + 5) + b"abc")
-            assert read_native_message(truncated) is None, "Truncated oversized frame must end the stream"
+            _check(read_native_message(truncated) is None, "Truncated oversized frame must end the stream")
 
             skip_out = io.BytesIO()
             skip_bridge = NativeHostBridge(
@@ -703,15 +730,15 @@ def run_self_test() -> int:
             sys.stderr = saved_stderr
         skip_out.seek(0)
         skip_ack = read_native_message(skip_out)
-        assert skip_ack is not None and skip_ack.get("type") == "hello_ack", f"Host died on bad frames: {skip_ack}"
-        assert "oversized" in skipped_log and "malformed" in skipped_log, f"Skips were not logged: {skipped_log!r}"
+        _check(skip_ack is not None and skip_ack.get("type") == "hello_ack", f"Host died on bad frames: {skip_ack}")
+        _check("oversized" in skipped_log and "malformed" in skipped_log, f"Skips were not logged: {skipped_log!r}")
         print("[PASS] Oversized and malformed frames are skipped; the host keeps running")
 
         # 1c. With the kill switch off, offline agent edits are not pushed into Chrome on hello
         with tempfile.TemporaryDirectory(prefix="nds-native-host-ks-") as ks_tmp:
             ks_engine = NdsEngine(state_dir=Path(ks_tmp), runtime_mode="http")
             ok_edit, _ = ks_engine.execute_tool("nds_set_site_mode", {"site": "agent-edit.example", "rule": "force"})
-            assert ok_edit and ks_engine.load_state().get("updated_by") == "mcp", "Offline edit was not recorded"
+            _check(ok_edit and ks_engine.load_state().get("updated_by") == "mcp", "Offline edit was not recorded")
             ks_engine.save_server_config({"agent_mcp_enabled": False})
             ks_out = io.BytesIO()
             saved_stderr, sys.stderr = sys.stderr, io.StringIO()
@@ -727,8 +754,8 @@ def run_self_test() -> int:
                     break
                 sent_types.append(m.get("type"))
             ks_rules = ks_engine.load_state()["rules"]
-            assert sent_types == ["hello_ack"], f"Agent edits were pushed with the kill switch off: {sent_types}"
-            assert "agent-edit.example" not in ks_rules and ks_rules.get("docs.google.com") == "light", ks_rules
+            _check(sent_types == ["hello_ack"], f"Agent edits were pushed with the kill switch off: {sent_types}")
+            _check("agent-edit.example" not in ks_rules and ks_rules.get("docs.google.com") == "light", ks_rules)
         print("[PASS] Kill switch off: pending offline agent edits are dropped, Chrome's config is kept")
 
         # 1d. Each browser profile keeps its own state.json; the HTTP owner is recorded for stdio
@@ -748,9 +775,9 @@ def run_self_test() -> int:
             eng_a.set_http_listener(True)  # profile A owns the HTTP port
             a_out = io.BytesIO()
             NativeHostBridge(eng_a, io.BytesIO(hello_for(pid_a, {"a.example": "light"})), a_out, server_url=None).run_loop()
-            assert not (pr_dir / "state.json").exists(), "The shared state.json of an older release was not migrated"
+            _check(not (pr_dir / "state.json").exists(), "The shared state.json of an older release was not migrated")
             a_out.seek(0)
-            assert (read_native_message(a_out) or {}).get("profileId") == pid_a, "hello_ack does not echo the profile"
+            _check((read_native_message(a_out) or {}).get("profileId") == pid_a, "hello_ack does not echo the profile")
 
             eng_b = NdsEngine(state_dir=pr_dir, runtime_mode="http")
             eng_b.set_http_listener(False, "OSError: port in use")  # profile B runs sync only
@@ -758,13 +785,13 @@ def run_self_test() -> int:
 
             a_rules = json.loads((profile_state_dir(pr_dir, pid_a) / "state.json").read_text(encoding="utf-8"))["rules"]
             b_rules = json.loads((profile_state_dir(pr_dir, pid_b) / "state.json").read_text(encoding="utf-8"))["rules"]
-            assert a_rules == {"a.example": "light"} and b_rules == {"b.example": "force"}, (a_rules, b_rules)
-            assert read_active_profile(pr_dir) == pid_a, "A sync-only host took over the active profile"
+            _check(a_rules == {"a.example": "light"} and b_rules == {"b.example": "force"}, (a_rules, b_rules))
+            _check(read_active_profile(pr_dir) == pid_a, "A sync-only host took over the active profile")
             offline = NdsEngine(state_dir=pr_dir, runtime_mode="stdio")
-            assert offline.load_state()["rules"] == {"a.example": "light"}, "stdio offline mode reads the wrong profile"
-            assert eng_b.build_status_payload()["bridge"]["profile_id"] == pid_b
-            assert clean_profile_id("../../etc/passwd") is None and clean_profile_id("short") is None
-            assert clean_profile_id(" ABCDEF12-x ") == "abcdef12-x"
+            _check(offline.load_state()["rules"] == {"a.example": "light"}, "stdio offline mode reads the wrong profile")
+            _check(eng_b.build_status_payload()["bridge"]["profile_id"] == pid_b)
+            _check(clean_profile_id("../../etc/passwd") is None and clean_profile_id("short") is None)
+            _check(clean_profile_id(" ABCDEF12-x ") == "abcdef12-x")
         print("[PASS] Per-profile state: profiles never share state.json; legacy file migrates; HTTP owner recorded")
 
         # 1e. A failing handler does not end the read loop, and a corrupt state.json is replaced
@@ -796,8 +823,8 @@ def run_self_test() -> int:
                 sys.stderr = saved_stderr
             err_out.seek(0)
             pong = read_native_message(err_out)
-            assert pong is not None and pong.get("type") == "pong", f"Read loop died after a handler error: {pong}"
-            assert err_engine.load_state()["rules"] == {"x.example": "dark"}, "Later state_sync was not applied"
+            _check(pong is not None and pong.get("type") == "pong", f"Read loop died after a handler error: {pong}")
+            _check(err_engine.load_state()["rules"] == {"x.example": "dark"}, "Later state_sync was not applied")
 
             pid_c = "cccccccc-profile-c"
             bad_path = profile_state_dir(err_dir, pid_c) / "state.json"
@@ -816,11 +843,11 @@ def run_self_test() -> int:
             finally:
                 sys.stderr = saved_stderr
             c_out.seek(0)
-            assert (read_native_message(c_out) or {}).get("type") == "hello_ack", "No hello_ack over a corrupt state.json"
+            _check((read_native_message(c_out) or {}).get("type") == "hello_ack", "No hello_ack over a corrupt state.json")
             c_rules = json.loads(bad_path.read_text(encoding="utf-8"))["rules"]
             kept = list(bad_path.parent.glob("state.json.corrupt-*"))
-            assert c_rules == {"c.example": "light"} and len(kept) == 1, (c_rules, kept)
-            assert kept[0].read_text(encoding="utf-8") == "{truncated"
+            _check(c_rules == {"c.example": "light"} and len(kept) == 1, (c_rules, kept))
+            _check(kept[0].read_text(encoding="utf-8") == "{truncated")
         print("[PASS] Handler errors do not end the read loop; a corrupt state.json is rebuilt from the browser")
 
         # 2. Verify bidirectional live command dispatch -> Chrome command_result roundtrip using OS pipes
@@ -839,15 +866,15 @@ def run_self_test() -> int:
             fake_chrome_lock = threading.Lock()
             write_native_message(c2h_w, fake_chrome_lock, hello)
             ack2 = read_native_message(h2c_r)
-            assert ack2 and ack2.get("type") == "hello_ack"
+            _check(ack2 and ack2.get("type") == "hello_ack")
             live_tab = engine.build_status_payload()["active_tab"]
-            assert live_tab and live_tab.get("hostname") == "docs.google.com", f"Bad live active tab: {live_tab}"
-            assert "url" not in live_tab and "title" not in live_tab, f"Page data leaked: {live_tab}"
+            _check(live_tab and live_tab.get("hostname") == "docs.google.com", f"Bad live active tab: {live_tab}")
+            _check("url" not in live_tab and "title" not in live_tab, f"Page data leaked: {live_tab}")
 
             # Simulate Chrome responding to outbound command in a background thread
             def fake_chrome_responder() -> None:
                 cmd_msg = read_native_message(h2c_r)
-                assert cmd_msg and cmd_msg.get("type") == "command" and cmd_msg.get("command") == "set_site_mode"
+                _check(cmd_msg and cmd_msg.get("type") == "command" and cmd_msg.get("command") == "set_site_mode")
                 write_native_message(
                     c2h_w,
                     fake_chrome_lock,
@@ -867,12 +894,12 @@ def run_self_test() -> int:
                     },
                 )
 
-            resp_thread = threading.Thread(target=fake_chrome_responder, daemon=True)
-            resp_thread.start()
+            resp_thread, resp_errors = _start_checked_thread(fake_chrome_responder)
 
             ok, tool_res = engine.execute_tool("nds_set_site_mode", {"site": "figma.com", "rule": "light"})
             resp_thread.join(timeout=3.0)
-            assert ok and tool_res.get("chrome_synced") is True, f"Live command failed: {tool_res}"
+            _check(not resp_thread.is_alive() and not resp_errors, f"Fake Chrome responder failed: {resp_errors!r}")
+            _check(ok and tool_res.get("chrome_synced") is True, f"Live command failed: {tool_res}")
             print("[PASS] Bidirectional live Chrome command/command_result roundtrip")
 
             c2h_w.close()
@@ -900,12 +927,12 @@ def run_self_test() -> int:
             lock_loop.start()
             chrome_lock = threading.Lock()
             write_native_message(l_c2h_w, chrome_lock, dict(hello, profileId="dddddddd-profile-d"))
-            assert (read_native_message(l_h2c_r) or {}).get("type") == "hello_ack"
+            _check((read_native_message(l_h2c_r) or {}).get("type") == "hello_ack")
             synced_cfg = {"enabled": True, "mode": "blocklist", "rules": {"docs.google.com": "light", "lock.example": "dark"}}
 
             def sync_then_reply() -> None:
                 cmd = read_native_message(l_h2c_r)
-                assert cmd and cmd.get("type") == "command"
+                _check(cmd and cmd.get("type") == "command")
                 # The extension's storage.onChanged state_sync usually overtakes the reply.
                 write_native_message(l_c2h_w, chrome_lock, {"type": "state_sync", "config": synced_cfg})
                 write_native_message(
@@ -914,16 +941,16 @@ def run_self_test() -> int:
                     {"type": "command_result", "reqId": cmd["reqId"], "ok": True, "result": {"ok": True, "config": synced_cfg}},
                 )
 
-            responder = threading.Thread(target=sync_then_reply, daemon=True)
-            responder.start()
             started = time.monotonic()
+            responder, responder_errors = _start_checked_thread(sync_then_reply)
             ok_l, res_l = lock_engine.execute_tool("nds_set_site_mode", {"site": "lock.example", "rule": "dark"})
             elapsed = time.monotonic() - started
             responder.join(timeout=3.0)
-            assert ok_l and res_l.get("chrome_synced") is True and elapsed < 2.0, f"Read loop stalled: {res_l} in {elapsed:.2f}s"
+            _check(not responder.is_alive() and not responder_errors, f"Fake Chrome responder failed: {responder_errors!r}")
+            _check(ok_l and res_l.get("chrome_synced") is True and elapsed < 2.0, f"Read loop stalled: {res_l} in {elapsed:.2f}s")
             l_c2h_w.close()
             lock_loop.join(timeout=5.0)
-            assert lock_engine.load_state()["rules"] == synced_cfg["rules"], lock_engine.load_state()["rules"]
+            _check(lock_engine.load_state()["rules"] == synced_cfg["rules"], lock_engine.load_state()["rules"])
             for fh in (l_c2h_r, l_h2c_r, l_h2c_w):
                 fh.close()
         print("[PASS] A state_sync during a pending tool call is applied after it; the read loop never waits")
@@ -943,9 +970,9 @@ def run_self_test() -> int:
             late_loop.start()
             t_lock = threading.Lock()
             write_native_message(t_c2h_w, t_lock, dict(hello, profileId="eeeeeeee-profile-e"))
-            assert (read_native_message(t_h2c_r) or {}).get("type") == "hello_ack"
+            _check((read_native_message(t_h2c_r) or {}).get("type") == "hello_ack")
             ok_t, res_t = late_bridge.send_command("set_site_mode", {"host": "late.example", "rule": "dark"}, timeout=0.2)
-            assert not ok_t and res_t.get("error") == "chrome_command_timeout", res_t
+            _check(not ok_t and res_t.get("error") == "chrome_command_timeout", res_t)
             late_cmd = read_native_message(t_h2c_r)
             late_cfg = {"enabled": True, "mode": "blocklist", "rules": {"docs.google.com": "light", "late.example": "dark"}}
             write_native_message(
@@ -955,7 +982,7 @@ def run_self_test() -> int:
             )
             t_c2h_w.close()
             late_loop.join(timeout=5.0)
-            assert late_engine.load_state()["rules"] == late_cfg["rules"], late_engine.load_state()["rules"]
+            _check(late_engine.load_state()["rules"] == late_cfg["rules"], late_engine.load_state()["rules"])
             for fh in (t_c2h_r, t_h2c_r, t_h2c_w):
                 fh.close()
         print("[PASS] A late command_result is applied as a state_sync instead of being dropped")
@@ -969,7 +996,7 @@ def run_self_test() -> int:
             rp_engine.use_profile(rp_pid)
             rp_engine.ingest_chrome_sync({"enabled": True, "mode": "blocklist", "rules": {"docs.google.com": "light"}})
             ok_rp, _ = rp_engine.execute_tool("nds_set_site_mode", {"site": "agent-offline.example", "rule": "force"})
-            assert ok_rp and rp_engine.load_state()["pending"] == {"rules": {"agent-offline.example": "force"}}
+            _check(ok_rp and rp_engine.load_state()["pending"] == {"rules": {"agent-offline.example": "force"}})
             chrome_now = {"enabled": True, "mode": "blocklist", "rules": {"docs.google.com": "light", "other-device.example": "dark"}}
             r_c2h_r_fd, r_c2h_w_fd = os.pipe()
             r_h2c_r_fd, r_h2c_w_fd = os.pipe()
@@ -982,11 +1009,11 @@ def run_self_test() -> int:
             rp_loop.start()
             r_lock = threading.Lock()
             write_native_message(r_c2h_w, r_lock, dict(hello, profileId=rp_pid, config=chrome_now))
-            assert (read_native_message(r_h2c_r) or {}).get("type") == "hello_ack"
+            _check((read_native_message(r_h2c_r) or {}).get("type") == "hello_ack")
             replay_cmd = read_native_message(r_h2c_r) or {}
-            assert replay_cmd.get("command") == "bulk_set_rules", f"Offline edits were pushed as a whole config: {replay_cmd}"
+            _check(replay_cmd.get("command") == "bulk_set_rules", f"Offline edits were pushed as a whole config: {replay_cmd}")
             rp_payload = replay_cmd.get("payload") or {}
-            assert rp_payload.get("strategy") == "merge" and rp_payload.get("rules") == {"agent-offline.example": "force"}, rp_payload
+            _check(rp_payload.get("strategy") == "merge" and rp_payload.get("rules") == {"agent-offline.example": "force"}, rp_payload)
             merged = {"enabled": True, "mode": "blocklist", "rules": dict(chrome_now["rules"], **rp_payload["rules"])}
             write_native_message(
                 r_c2h_w,
@@ -999,7 +1026,7 @@ def run_self_test() -> int:
             r_c2h_w.close()
             rp_loop.join(timeout=5.0)
             rp_state = rp_engine.load_state()
-            assert rp_state["pending"] is None and rp_state["rules"] == merged["rules"], rp_state
+            _check(rp_state["pending"] is None and rp_state["rules"] == merged["rules"], rp_state)
             for fh in (r_c2h_r, r_h2c_r, r_h2c_w):
                 fh.close()
         print("[PASS] hello replays pending offline edits as a merge; a rule from another device survives")
@@ -1007,15 +1034,15 @@ def run_self_test() -> int:
         # 2b. Caller origin check (argv[1] from Chrome) against the configured extension ID
         good_id, other_id = "a" * 32, "b" * 32
         win_args = [f"chrome-extension://{good_id}/", "--parent-window=0"]
-        assert find_caller_origin(win_args) == f"chrome-extension://{good_id}/"
-        assert find_caller_origin(["--parent-window=0"]) is None
-        assert check_caller_origin(win_args[0], [good_id], enforce=True)[0] == "ok"
-        assert check_caller_origin(f"chrome-extension://{other_id}/", [good_id, other_id], enforce=True)[0] == "ok"
-        assert check_caller_origin(f"chrome-extension://{other_id}/", [good_id], enforce=True)[0] == "refuse"
-        assert check_caller_origin("chrome-extension://not-an-id/", [good_id], enforce=True)[0] == "refuse"
-        assert check_caller_origin(f"chrome-extension://{good_id}x/", [good_id], enforce=True)[0] == "refuse"
-        assert check_caller_origin(f"chrome-extension://{other_id}/", [good_id], enforce=False)[0] == "warn"
-        assert check_caller_origin(None, [good_id], enforce=True)[0] == "ok"
+        _check(find_caller_origin(win_args) == f"chrome-extension://{good_id}/")
+        _check(find_caller_origin(["--parent-window=0"]) is None)
+        _check(check_caller_origin(win_args[0], [good_id], enforce=True)[0] == "ok")
+        _check(check_caller_origin(f"chrome-extension://{other_id}/", [good_id, other_id], enforce=True)[0] == "ok")
+        _check(check_caller_origin(f"chrome-extension://{other_id}/", [good_id], enforce=True)[0] == "refuse")
+        _check(check_caller_origin("chrome-extension://not-an-id/", [good_id], enforce=True)[0] == "refuse")
+        _check(check_caller_origin(f"chrome-extension://{good_id}x/", [good_id], enforce=True)[0] == "refuse")
+        _check(check_caller_origin(f"chrome-extension://{other_id}/", [good_id], enforce=False)[0] == "warn")
+        _check(check_caller_origin(None, [good_id], enforce=True)[0] == "ok")
         print("[PASS] Caller extension origin is checked; mismatches are refused when the launcher pins the ID")
 
         # 3. The long serve_forever poll interval does not delay requests.
@@ -1029,7 +1056,7 @@ def run_self_test() -> int:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/.well-known/agent.json", timeout=5.0) as resp:
                 status = resp.status
             elapsed = time.monotonic() - started
-            assert status == 200 and elapsed < 1.0, f"HTTP bridge slow with poll interval {HTTP_POLL_INTERVAL}: {status} in {elapsed:.2f}s"
+            _check(status == 200 and elapsed < 1.0, f"HTTP bridge slow with poll interval {HTTP_POLL_INTERVAL}: {status} in {elapsed:.2f}s")
         finally:
             close_http_bridge(http_server)
         print(f"[PASS] HTTP bridge answers immediately with a {HTTP_POLL_INTERVAL:g} s poll interval")
@@ -1047,12 +1074,12 @@ def run_self_test() -> int:
                 late_bridge._hello_acked = True  # hello_ack already went out with serverUrl null
                 keeper = HttpBridgeKeeper(bind_engine, on_change=late_bridge.report_http_state, delays=(0.05,), slow_delay=0.1)
                 try:
-                    assert keeper.start() is None and bind_engine.http_listening is False, "Bound a port that was taken"
+                    _check(keeper.start() is None and bind_engine.http_listening is False, "Bound a port that was taken")
                     squatter.server_close()  # the other host exits
                     status = read_native_message(status_r)
-                    assert status is not None and status.get("type") == "bridge_status", status
-                    assert status.get("httpListening") is True and str(status.get("serverUrl")).endswith(f":{busy_port}/mcp"), status
-                    assert bind_engine.http_listening is True and late_bridge.server_url == status["serverUrl"]
+                    _check(status is not None and status.get("type") == "bridge_status", status)
+                    _check(status.get("httpListening") is True and str(status.get("serverUrl")).endswith(f":{busy_port}/mcp"), status)
+                    _check(bind_engine.http_listening is True and late_bridge.server_url == status["serverUrl"])
                 finally:
                     keeper.stop()
             free_again = NdsHttpServer(("127.0.0.1", busy_port), engine)  # stop() released the port at once
@@ -1062,24 +1089,24 @@ def run_self_test() -> int:
         # 5. Installed copies are checked against SHA256SUMS before any code is loaded.
         with tempfile.TemporaryDirectory(prefix="nds-native-host-install-") as inst_tmp:
             inst = Path(inst_tmp)
-            assert verify_install_integrity(inst) is None, "A directory without SHA256SUMS must not be checked"
+            _check(verify_install_integrity(inst) is None, "A directory without SHA256SUMS must not be checked")
             for name in INSTALL_REQUIRED_FILES:
                 (inst / name).write_bytes((_SCRIPT_DIR / name).read_bytes())
             sums = "".join(
                 f"{hashlib.sha256((inst / n).read_bytes()).hexdigest()}  {n}\n" for n in INSTALL_REQUIRED_FILES
             )
             (inst / INSTALL_SUMS_FILE).write_text(sums, encoding="utf-8")
-            assert verify_install_integrity(inst) is None, verify_install_integrity(inst)
+            _check(verify_install_integrity(inst) is None, verify_install_integrity(inst))
             with open(inst / "native_dark_mcp.py", "ab") as fh:
                 fh.write(b"\n# tampered\n")
             err = verify_install_integrity(inst)
-            assert err and "native_dark_mcp.py" in err, err
+            _check(err and "native_dark_mcp.py" in err, err)
             (inst / INSTALL_SUMS_FILE).write_text(sums.splitlines()[0] + "\n", encoding="utf-8")
             err = verify_install_integrity(inst)
-            assert err and "does not list" in err, err
+            _check(err and "does not list" in err, err)
             (inst / INSTALL_SUMS_FILE).write_text("not-a-digest native_host.py\n", encoding="utf-8")
             err = verify_install_integrity(inst)
-            assert err and "malformed" in err, err
+            _check(err and "malformed" in err, err)
         print("[PASS] Installed host files are verified against SHA256SUMS; edits and gaps are refused")
     return 0
 

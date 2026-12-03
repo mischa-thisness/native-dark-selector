@@ -36,34 +36,7 @@ jobs:
           node --check content.js
           node --check popup.js
 
-      - name: Shared rule-resolution unit tests (Node)
-        run: |
-          node -e '
-            const assert = require("assert");
-            const NDS = require("./shared.js");
-            assert.strictEqual(NDS.normalizeHost("https://Docs.Google.com/doc/1"), "docs.google.com");
-            assert.strictEqual(NDS.normalizeHost("chrome://flags"), null);
-            assert.strictEqual(NDS.normalizeHost("file:///tmp/index.html"), "local-file");
-            assert.strictEqual(NDS.isProtectedUrl("chrome://extensions"), true);
-            assert.strictEqual(NDS.isProtectedUrl("https://chromewebstore.google.com/detail/x"), true);
-            assert.strictEqual(NDS.isProtectedUrl("https://example.com"), false);
-            const cfg = { enabled: true, mode: "blocklist", rules: { "docs.google.com": "light", "example.com": "force" } };
-            assert.strictEqual(NDS.resolveEffectiveAction(cfg, "sub.docs.google.com").action, "opt-out");
-            assert.strictEqual(NDS.resolveEffectiveAction(cfg, "www.example.com").action, "force-dark");
-            assert.strictEqual(NDS.resolveEffectiveAction(cfg, "other.org").action, "native-dark");
-            const paused = { ...cfg, enabled: false };
-            assert.strictEqual(NDS.resolveEffectiveAction(paused, "other.org").action, "smart-opt-out");
-            const wrapped = { ok: true, schema_version: 1, config: cfg };
-            assert.strictEqual(NDS.extractImportConfig(cfg), cfg);
-            assert.strictEqual(NDS.extractImportConfig(wrapped), cfg);
-            assert.strictEqual(Object.keys(NDS.sanitizeConfig(NDS.extractImportConfig(wrapped)).rules).length, 2);
-            for (const bad of [null, [], {}, "x", 1, { rules: [] }, { rules: null }, { config: {} }, { config: { rules: "x" } }, { ok: true, schema_version: 1 }]) {
-              assert.strictEqual(NDS.extractImportConfig(bad), null);
-            }
-            console.log("shared.js unit tests PASSED");
-          '
-
-      - name: Extension script tests (Node, mocked chrome and DOM)
+      - name: Extension and shared.js tests (node:test, mocked chrome and DOM)
         run: node --test tests/*.test.js
 
       - name: Validate JSON manifests & check no private keys
@@ -80,11 +53,10 @@ jobs:
           print("JSON & key hygiene checks PASSED")
           '
 
-      - name: Python syntax compile & isolated MCP/Native Host self-tests
+      - name: Python syntax compile, unittest suite (incl. both --self-tests) & docs check
         run: |
           python3 -m py_compile mcp/native_dark_mcp.py mcp/native_host.py
-          python3 mcp/native_dark_mcp.py --self-test
-          python3 mcp/native_host.py --self-test
+          python3 -m unittest discover -s tests -v
           python3 mcp/native_dark_mcp.py --check-docs
 
       - name: Shell script syntax check
