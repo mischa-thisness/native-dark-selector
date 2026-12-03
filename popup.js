@@ -39,12 +39,26 @@
     render();
   }
 
+  function errorText(err) {
+    return String(err && err.message ? err.message : err || "unknown error");
+  }
+
+  /* Returns true once saved. On failure (for example the sync quota) the previous config
+   * stays in place and the real error is shown instead of being dropped. */
   async function saveState(next) {
     const sanitized = NDS.sanitizeConfig(next);
     // Adopt the new config only once the write succeeded, so the popup never shows unsaved state.
-    await chrome.storage.sync.set({ [NDS.STORAGE_KEY]: sanitized });
+    try {
+      await chrome.storage.sync.set({ [NDS.STORAGE_KEY]: sanitized });
+    } catch (err) {
+      NDS.logDebug("popup saveState", err);
+      render();
+      siteNote.textContent = `Could not save: ${errorText(err)}. Nothing was changed.`;
+      return false;
+    }
     config = sanitized;
     render();
+    return true;
   }
 
   function render() {
@@ -213,8 +227,8 @@
       let parsed;
       try {
         parsed = JSON.parse(await file.text());
-      } catch (_) {
-        siteNote.textContent = "Invalid JSON file.";
+      } catch (err) {
+        siteNote.textContent = `Invalid JSON file: ${errorText(err)}`;
         return;
       }
       const source = NDS.extractImportConfig(parsed);
@@ -236,10 +250,8 @@
         siteNote.textContent = "Import cancelled. Nothing was changed.";
         return;
       }
-      try {
-        await saveState(incoming);
-      } catch (_) {
-        siteNote.textContent = "Import failed: the rules could not be saved. Nothing was changed.";
+      if (!(await saveState(incoming))) {
+        siteNote.textContent = `Import failed: ${siteNote.textContent}`;
         return;
       }
       siteNote.textContent = `Imported ${plural(incomingCount)}.`;
@@ -256,14 +268,46 @@
     chrome.runtime.sendMessage({ type: "OPEN_CHROME_URL", url: "chrome://extensions/shortcuts" });
   });
 
+  /* One line describing the bridge, built only from what the service worker reports. */
+  function describeBridge(info) {
+    const status = info && info.status;
+    const configNote =
+      info && Array.isArray(info.configErrors) && info.configErrors.length
+        ? ` Bridge config.json is invalid, agent API disabled: ${info.configErrors[0]}`
+        : "";
+    if (status === "connected" && info.httpListening && info.serverUrl) {
+      return { live: true, text: `AI/MCP bridge live at ${info.serverUrl}.${configNote}` };
+    }
+    if (status === "connected") {
+      return {
+        live: false,
+        text: `Native host connected, but ${info.lastError || "its HTTP bridge is not listening"}.${configNote}`
+      };
+    }
+    if (status === "connecting") {
+      return { live: false, text: "Native MCP host is starting…" };
+    }
+    if (status === "not_installed") {
+      return {
+        live: false,
+        text:
+          "Native MCP host not installed (run scripts/install-native-host to enable live AI bridge)." +
+          (info && info.lastError ? ` Last error: ${info.lastError}` : "")
+      };
+    }
+    return {
+      live: false,
+      text: `Native MCP host disconnected${info && info.lastError ? `: ${info.lastError}` : ""}. Click MCP to retry.`
+    };
+  }
+
   function renderBridgeStatus(info) {
     if (!bridgeStatusBtn) return;
-    const connected = Boolean(info && info.status === "connected");
-    bridgeStatusBtn.classList.toggle("connected", connected);
-    bridgeStatusBtn.textContent = connected ? "MCP Live" : "MCP";
-    bridgeStatusBtn.title = connected
-      ? `AI/MCP Bridge connected (${info.serverUrl || "http://127.0.0.1:18435/mcp"})`
-      : "Optional AI/MCP Native Host not connected (click to retry; see mcp/README.md to install)";
+    const { live, text } = describeBridge(info);
+    const syncOnly = Boolean(info && info.status === "connected" && !live);
+    bridgeStatusBtn.classList.toggle("connected", live);
+    bridgeStatusBtn.textContent = live ? "MCP Live" : syncOnly ? "MCP Sync" : "MCP";
+    bridgeStatusBtn.title = live ? text : `${text} (click to retry; see mcp/README.md to install)`;
   }
 
   function refreshBridgeStatus() {
@@ -273,22 +317,26 @@
         if (chrome.runtime.lastError) return;
         renderBridgeStatus(resp);
       });
-    } catch (_) {}
+    } catch (err) {
+      NDS.logDebug("popup GET_BRIDGE_STATUS", err);
+    }
   }
 
   if (bridgeStatusBtn) {
     bridgeStatusBtn.addEventListener("click", () => {
+      bridgeStatusBtn.textContent = "MCP…";
       try {
         chrome.runtime.sendMessage({ type: "RECONNECT_BRIDGE" }, (resp) => {
-          if (chrome.runtime.lastError) return;
-          renderBridgeStatus(resp);
-          if (resp && resp.status === "connected") {
-            siteNote.textContent = `AI/MCP bridge live at ${resp.serverUrl || "http://127.0.0.1:18435/mcp"}.`;
-          } else {
-            siteNote.textContent = "Native MCP host not installed (run scripts/install-native-host to enable live AI bridge).";
+          if (chrome.runtime.lastError) {
+            siteNote.textContent = `Could not reach the extension service worker: ${chrome.runtime.lastError.message}`;
+            return;
           }
+          renderBridgeStatus(resp);
+          siteNote.textContent = describeBridge(resp).text;
         });
-      } catch (_) {}
+      } catch (err) {
+        siteNote.textContent = `Could not reach the extension service worker: ${errorText(err)}`;
+      }
     });
   }
 

@@ -26,8 +26,9 @@
       if (window.top && window.top !== window && window.top.location && window.top.location.hostname) {
         return NDS.normalizeHost(window.top.location.href);
       }
-    } catch (_) {
+    } catch (err) {
       // Cross-origin iframe; topHostname will arrive asynchronously from background.js
+      NDS.logDebug("content: top frame not readable", err);
     }
     return NDS.normalizeHost(location.href);
   }
@@ -148,8 +149,9 @@
           isNativeDark = true;
         }
       }
-    } catch (_) {
+    } catch (err) {
       // Ignore early layout errors
+      NDS.logDebug("content: color-scheme probe", err);
     } finally {
       if (styleEl) styleEl.disabled = prevDisabled;
     }
@@ -235,8 +237,9 @@
           applyFromConfig(resp.config);
         }
       });
-    } catch (_) {
+    } catch (err) {
       // Ignore if context invalidated
+      NDS.logDebug("content: GET_TOP_HOST", err);
     }
   }
 

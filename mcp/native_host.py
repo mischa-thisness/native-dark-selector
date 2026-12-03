@@ -253,13 +253,19 @@ class NativeHostBridge:
                 reason="chrome_hello",
             )
 
+        checked = self.engine.load_server_config_checked()
         write_native_message(
             self.out_stream,
             self._write_lock,
             {
                 "type": "hello_ack",
                 "hostVersion": SERVER_VERSION,
+                # null when the HTTP port could not be bound: the host then runs sync only.
                 "serverUrl": self.server_url,
+                "httpListening": bool(self.engine.http_listening),
+                "httpError": self.engine.http_error,
+                "configOk": not checked.errors,
+                "configErrors": list(checked.errors),
                 "ts": utc_now_iso(),
             },
         )
@@ -351,7 +357,21 @@ def run_self_test() -> int:
         st = engine.load_state()
         assert ack is not None and ack.get("type") == "hello_ack", f"Bad hello_ack: {ack}"
         assert st["rules"].get("docs.google.com") == "light", f"State did not sync: {st}"
+        assert ack.get("configOk") is True and ack.get("configErrors") == [], f"Bad config report: {ack}"
         print("[PASS] Native Messaging 4-byte framing + hello/hello_ack + state sync")
+
+        # 1a. A host that could not bind its HTTP port says so instead of advertising a URL
+        engine.set_http_listener(False, "OSError: port in use")
+        unbound_out = io.BytesIO()
+        NativeHostBridge(engine, io.BytesIO(struct.pack("<I", len(raw_hello)) + raw_hello), unbound_out, server_url=None).run_loop()
+        unbound_out.seek(0)
+        unbound_ack = read_native_message(unbound_out)
+        assert unbound_ack is not None and unbound_ack.get("serverUrl") is None, f"Unbound host advertised a URL: {unbound_ack}"
+        assert unbound_ack.get("httpListening") is False and "port in use" in str(unbound_ack.get("httpError")), unbound_ack
+        status_bridge = engine.build_status_payload()["bridge"]
+        assert status_bridge["http_listening"] is False and status_bridge["http_error"], status_bridge
+        engine.set_http_listener(True)
+        print("[PASS] hello_ack and nds_status report an unbound HTTP bridge (sync only)")
 
         disk_text = engine.state_path.read_text(encoding="utf-8")
         assert "SECRET" not in disk_text and "active_tab" not in disk_text, f"Active tab reached state.json: {disk_text}"
@@ -493,8 +513,9 @@ def main() -> None:
         sys.exit(run_self_test())
 
     _configure_binary_stdio()
-    configure_logging()
     sdir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    # stderr goes to the browser's own log; the file keeps a copy users can attach to reports.
+    configure_logging(log_file=sdir / "native-host.log")
     engine = NdsEngine(state_dir=sdir, runtime_mode="http")
     http_server, server_url = start_http_bridge(engine)
 

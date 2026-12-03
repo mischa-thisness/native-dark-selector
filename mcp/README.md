@@ -170,6 +170,14 @@ curl -N http://127.0.0.1:18435/api/v1/events
 - **Remote Access Is Opt-In and Needs TLS:** A non-loopback `http_host` / `--host` is refused unless `--allow-remote` (or `"allow_remote": true`, `NDS_MCP_ALLOW_REMOTE=1`) is given and a token is set. The server speaks plain HTTP only, so reach it remotely through a TLS-terminating proxy or tunnel, add that proxy's public `Host` value to `http_allowed_hosts`, and set `"require_token_on_loopback": true`. Requests that arrive with `Forwarded` / `X-Forwarded-*` / `X-Real-IP` headers or a non-loopback `Host` always need the token, even though the proxy connects from `127.0.0.1`.
 - **Master Kill Switch:** Set `"agent_mcp_enabled": false` in `config.json` (or `NDS_MCP_ENABLED=false`) to disable `/mcp` and `/api/v1/*` (`503 agent_mcp_disabled`).
 - **Automatic Secret Redaction:** `nds://config` and `GET /api/v1/config` always redact `agent_remote_token`.
+- **Invalid Config Fails Closed:** A `config.json` that is not valid JSON, or has a wrong type for an auth or exposure key, disables `/mcp` and `/api/v1/*` (`503`) until it is fixed. `nds_status` lists the reason under `agent_safety.config_errors`.
+
+## Diagnostics
+
+- **Host log:** The native host writes warnings (invalid config, unreadable `state.json`, HTTP port unavailable, failed Chrome commands) to stderr (Chrome's own log) and to `native-host.log` in the state directory (`~/.config/native-dark-selector/` or `NDS_STATE_DIR`; rotated at 512 KiB, 2 backups). Set `NDS_LOG_LEVEL=DEBUG` to also log HTTP access lines. Nothing is ever written to stdout.
+- **`nds_status`:** `bridge.http_listening` / `bridge.http_error` show whether this host owns the HTTP port (`false` means another browser profile or a standalone `--http` server does, and this host runs sync only), `bridge.last_bridge_error` the last failed Chrome command, and `agent_safety.config_ok` / `config_errors` / `config_warnings` the result of validating `config.json`.
+- **Popup chip:** **MCP Live** only after the host has answered and its HTTP bridge is listening; **MCP Sync** when the host is connected but sync-only; **MCP** otherwise. Hover the chip, or click it to retry, to see the last error.
+- **Extension debug logging:** Errors the extension normally ignores (closed tabs, restricted pages) are logged with `console.debug` when debugging is on. Turn it on from the service worker console (`chrome://extensions` > Native Dark Selector > *service worker*): `chrome.storage.local.set({ nds_debug: true })`, and off with `chrome.storage.local.remove("nds_debug")`.
 
 ## Self-Test Verification
 

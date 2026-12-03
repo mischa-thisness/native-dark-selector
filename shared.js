@@ -12,6 +12,37 @@
     rules: {}          // { [hostname]: "light" | "dark" | "force" }
   });
 
+  // Set chrome.storage.local { nds_debug: true } (e.g. from the service worker console)
+  // to log errors that are otherwise swallowed. Off by default: no console output.
+  const DEBUG_KEY = "nds_debug";
+  let debugEnabled = false;
+  try {
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.get(DEBUG_KEY).then(
+        (stored) => {
+          debugEnabled = Boolean(stored && stored[DEBUG_KEY]);
+        },
+        () => {}
+      );
+      chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName === "local" && changes[DEBUG_KEY]) {
+          debugEnabled = Boolean(changes[DEBUG_KEY].newValue);
+        }
+      });
+    }
+  } catch (_) {
+    // Not running inside the extension (Node tests) or storage is unavailable here.
+  }
+
+  function logDebug(context, err) {
+    if (!debugEnabled) return;
+    try {
+      console.debug(`[native-dark-selector] ${context}:`, err);
+    } catch (_) {
+      // console unavailable
+    }
+  }
+
   const PROTECTED_HOSTS = new Set([
     "chromewebstore.google.com",
     "chrome.google.com"
@@ -212,7 +243,8 @@
     extractImportConfig,
     findMatchingRule,
     resolveEffectiveAction,
-    computeToggledRule
+    computeToggledRule,
+    logDebug
   };
 
   if (typeof module !== "undefined" && module.exports) {

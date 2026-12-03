@@ -29,6 +29,7 @@ import http.server
 import ipaddress
 import json
 import logging
+import logging.handlers
 import os
 import queue
 import re
@@ -852,6 +853,8 @@ class NdsEngine:
         # Whether this process serves HTTP: None = not attempted (stdio), else bind result.
         self.http_listening: Optional[bool] = None
         self.http_error: Optional[str] = None
+        self.last_bridge_error: Optional[Dict[str, str]] = None
+        self._last_state_error: Optional[str] = None
         self._last_config_report: Optional[Tuple[Tuple[str, ...], Tuple[str, ...]]] = None
         # Last active-tab snapshot from the extension. Memory only: never written to state.json.
         self._active_tab: Optional[Dict[str, Any]] = None
@@ -996,8 +999,13 @@ class NdsEngine:
                                 "extension_version": raw.get("extension_version"),
                             }
                         )
-            except Exception:
-                pass
+                self._last_state_error = None
+            except Exception as exc:
+                # Loads as an empty rule set. Log once per distinct problem, not per request.
+                reason = f"{type(exc).__name__}: {getattr(exc, 'strerror', None) or exc}"
+                if reason != self._last_state_error:
+                    self._last_state_error = reason
+                    LOG.warning("state.json could not be loaded (%s); using an empty rule set", reason)
             return st
 
     def _scrub_legacy_active_tab(self, raw: Dict[str, Any]) -> None:
@@ -1005,8 +1013,8 @@ class NdsEngine:
         # title in state.json. Rewrite the file once without that key (best effort).
         try:
             atomic_write_json(self.state_path, {k: v for k, v in raw.items() if k != "active_tab"})
-        except Exception:
-            pass
+        except Exception as exc:
+            LOG.warning("Could not scrub the legacy active_tab from state.json (%s)", type(exc).__name__)
 
     def save_state(self, state: Dict[str, Any], *, updated_by: str = "mcp", chrome_synced: bool = False) -> Dict[str, Any]:
         with self._lock:
@@ -1109,9 +1117,13 @@ class NdsEngine:
             return False, None
         try:
             ok, resp = self._bridge_callback(command, payload)
-            return ok, resp
         except Exception as exc:
-            return False, {"ok": False, "error": "bridge_error", "message": str(exc)}
+            ok, resp = False, {"ok": False, "error": "bridge_error", "message": str(exc)}
+        if not ok:
+            err = resp.get("error") if isinstance(resp, dict) else None
+            self.last_bridge_error = {"command": command, "error": str(err or "command_failed"), "ts_utc": utc_now_iso()}
+            LOG.warning("Bridge command %s failed: %s", command, self.last_bridge_error["error"])
+        return ok, resp
 
     # -- Read Helpers --
 
@@ -1163,6 +1175,7 @@ class NdsEngine:
                 # None when this process does not serve HTTP itself (stdio mode).
                 "http_listening": self.http_listening,
                 "http_error": self.http_error,
+                "last_bridge_error": copy.deepcopy(self.last_bridge_error),
             },
             "active_tab": self.get_active_tab() if connected else None,
             "agent_safety": {
@@ -2128,8 +2141,9 @@ class NdsRequestHandler(http.server.BaseHTTPRequestHandler):
     _body_pending = False
 
     def log_message(self, format: str, *args: Any) -> None:
-        # Never write HTTP access logs to stdout (protects Native Messaging / stdio)
-        return
+        # Never to stdout (protects Native Messaging / stdio): access lines go to the
+        # logger at DEBUG, off unless NDS_LOG_LEVEL=DEBUG.
+        LOG.debug("http %s %s", self.address_string(), format % args)
 
     @property
     def engine(self) -> NdsEngine:
@@ -3354,6 +3368,12 @@ def run_self_test() -> int:
                         [c.get("reload_tabs") for c in bulk_calls] == [True, False, False],
                         detail=repr([c.get("reload_tabs") for c in bulk_calls]),
                     )
+                    last_err = engine.build_status_payload()["bridge"]["last_bridge_error"]
+                    check(
+                        "A failed bridge command is reported as bridge.last_bridge_error",
+                        isinstance(last_err, dict) and last_err.get("command") == "apply_config",
+                        detail=repr(last_err),
+                    )
                 finally:
                     engine.attach_bridge(None, None)
 
@@ -3398,14 +3418,29 @@ def run_self_test() -> int:
 # ---------------------------------------------------------------------------
 
 
-def configure_logging(level: int = logging.INFO) -> None:
-    """Send diagnostics to stderr (never stdout, which carries the protocol)."""
+def configure_logging(level: int = logging.INFO, *, log_file: Optional[Path] = None) -> None:
+    """Send diagnostics to stderr and optionally a rotating file (never stdout, which carries the protocol).
+
+    Set NDS_LOG_LEVEL=DEBUG to also record HTTP access lines.
+    """
     if any(getattr(h, "_nds_handler", False) for h in LOG.handlers):
         return
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setFormatter(logging.Formatter("[native-dark-selector] %(levelname)s %(message)s"))
-    handler._nds_handler = True  # type: ignore[attr-defined]
-    LOG.addHandler(handler)
+    env_level = os.environ.get("NDS_LOG_LEVEL", "").strip().upper()
+    if env_level in ("DEBUG", "INFO", "WARNING", "ERROR"):
+        level = getattr(logging, env_level)
+    handlers: List[logging.Handler] = [logging.StreamHandler(sys.stderr)]
+    if log_file is not None:
+        try:
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            handlers.append(
+                logging.handlers.RotatingFileHandler(log_file, maxBytes=512 * 1024, backupCount=2, encoding="utf-8")
+            )
+        except OSError as exc:
+            sys.stderr.write(f"[native-dark-selector] Notice: log file unavailable ({exc.strerror or type(exc).__name__}).\n")
+    for handler in handlers:
+        handler.setFormatter(logging.Formatter("%(asctime)s [native-dark-selector] %(levelname)s %(message)s"))
+        handler._nds_handler = True  # type: ignore[attr-defined]
+        LOG.addHandler(handler)
     LOG.setLevel(level)
     LOG.propagate = False
 

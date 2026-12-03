@@ -8,11 +8,17 @@ importScripts("shared.js");
 
 const NDS = globalThis.NDS;
 const NATIVE_HOST_NAME = "com.native_dark_selector.host";
-const DEFAULT_BRIDGE_URL = "http://127.0.0.1:18435/mcp";
 
 let nativePort = null;
-let bridgeStatus = "disconnected"; // "connected" | "not_installed" | "disconnected"
-let bridgeServerUrl = DEFAULT_BRIDGE_URL;
+// "connecting" (port open, no hello_ack yet) | "connected" | "not_installed" | "disconnected"
+let bridgeStatus = "disconnected";
+// Only what the host reported in hello_ack: null until then, and null when the host could
+// not bind its HTTP port (it then runs sync only).
+let bridgeServerUrl = null;
+let bridgeHttpListening = null;
+let bridgeLastError = null;
+let bridgeConfigErrors = [];
+const bridgeStatusWaiters = [];
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 let suppressNextStorageSync = false;
@@ -57,7 +63,8 @@ async function getActiveTabSnapshot(cfg) {
       effective_action: isProtected ? "protected" : (resolved ? resolved.action : "native-dark"),
       effective_dark: isProtected ? false : Boolean(resolved && resolved.effectiveDark)
     };
-  } catch (_) {
+  } catch (err) {
+    NDS.logDebug("getActiveTabSnapshot", err);
     return null;
   }
 }
@@ -95,7 +102,9 @@ async function reloadMatchingTabs(hosts) {
         try {
           await chrome.tabs.reload(tab.id);
           count += 1;
-        } catch (_) {}
+        } catch (err) {
+          NDS.logDebug("reloadMatchingTabs", err);
+        }
       }
     })
   );
@@ -120,7 +129,9 @@ async function updateTabBadge(tab, cfg) {
         }
       });
       await chrome.action.setTitle({ tabId, title: "Native Dark Selector — Protected Chrome page" });
-    } catch (_) {}
+    } catch (err) {
+      NDS.logDebug("updateTabBadge (protected)", err);
+    }
     return;
   }
 
@@ -175,8 +186,9 @@ async function updateTabBadge(tab, cfg) {
     await chrome.action.setBadgeBackgroundColor({ tabId, color: badgeBg });
     await chrome.action.setBadgeTextColor({ tabId, color: "#ffffff" });
     await chrome.action.setTitle({ tabId, title });
-  } catch (_) {
+  } catch (err) {
     // Tab may have closed mid-update
+    NDS.logDebug("updateTabBadge", err);
   }
 }
 
@@ -192,16 +204,18 @@ async function applyToTab(tab, cfg) {
       config: cfg,
       topHostname: host
     });
-  } catch (_) {
+  } catch (err) {
     // Tab was already open before extension load; inject content script live so no reload is needed
+    NDS.logDebug("applyToTab sendMessage", err);
     if (/^https?:\/\//i.test(tab.url || "")) {
       try {
         await chrome.scripting.executeScript({
           target: { tabId: tab.id, allFrames: true },
           files: ["shared.js", "content.js"]
         });
-      } catch (_) {
+      } catch (injectErr) {
         // Ignore discarded or restricted tabs
+        NDS.logDebug("applyToTab executeScript", injectErr);
       }
     }
   }
@@ -226,7 +240,8 @@ function postToNative(payload) {
       lastActiveTabKey = JSON.stringify(carrier.activeTab);
     }
     return true;
-  } catch (_) {
+  } catch (err) {
+    NDS.logDebug("postToNative", err);
     return false;
   }
 }
@@ -260,7 +275,9 @@ function pushActiveTabUpdate() {
         activeTab,
         updatedAt: new Date().toISOString()
       });
-    } catch (_) {}
+    } catch (err) {
+      NDS.logDebug("pushActiveTabUpdate", err);
+    }
   }, ACTIVE_TAB_PUSH_DELAY_MS);
 }
 
@@ -449,28 +466,65 @@ function scheduleBridgeReconnect() {
   }, delay);
 }
 
+function bridgeStatusInfo() {
+  return {
+    status: bridgeStatus,
+    serverUrl: bridgeServerUrl,
+    httpListening: bridgeHttpListening,
+    lastError: bridgeLastError,
+    configErrors: bridgeConfigErrors,
+    hostName: NATIVE_HOST_NAME
+  };
+}
+
+function setBridgeStatus(status) {
+  bridgeStatus = status;
+  if (status === "connecting") return;
+  // Settle RECONNECT_BRIDGE replies waiting for the outcome of a connect attempt.
+  while (bridgeStatusWaiters.length) {
+    bridgeStatusWaiters.shift()();
+  }
+}
+
+/* Resolves once a connect attempt has a result (hello_ack or disconnect), or after timeoutMs. */
+function waitForBridgeOutcome(timeoutMs) {
+  if (bridgeStatus !== "connecting") return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, timeoutMs);
+    bridgeStatusWaiters.push(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
 function connectNativeBridge(forceRetry) {
   if (nativePort) return true;
   if (bridgeStatus === "not_installed" && !forceRetry) return false;
   if (!chrome.runtime || typeof chrome.runtime.connectNative !== "function") {
-    bridgeStatus = "not_installed";
+    setBridgeStatus("not_installed");
     return false;
   }
 
   try {
     const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
     nativePort = port;
-    bridgeStatus = "connected";
-    reconnectAttempt = 0;
+    // connectNative returns before the host has started (or failed to): stay "connecting"
+    // until hello_ack arrives.
+    setBridgeStatus("connecting");
     lastActiveTabKey = null;
 
     port.onMessage.addListener(async (msg) => {
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "hello_ack") {
-        bridgeStatus = "connected";
-        if (typeof msg.serverUrl === "string" && msg.serverUrl) {
-          bridgeServerUrl = msg.serverUrl;
-        }
+        reconnectAttempt = 0;
+        bridgeServerUrl = typeof msg.serverUrl === "string" && msg.serverUrl ? msg.serverUrl : null;
+        bridgeHttpListening = typeof msg.httpListening === "boolean" ? msg.httpListening : Boolean(bridgeServerUrl);
+        bridgeConfigErrors = Array.isArray(msg.configErrors) ? msg.configErrors.map(String).slice(0, 10) : [];
+        bridgeLastError = bridgeHttpListening
+          ? null
+          : `HTTP bridge not listening${msg.httpError ? ` (${String(msg.httpError)})` : ""}; running sync only`;
+        setBridgeStatus("connected");
         return;
       }
       if (msg.type === "ping") {
@@ -499,21 +553,26 @@ function connectNativeBridge(forceRetry) {
 
     port.onDisconnect.addListener(() => {
       const err = chrome.runtime.lastError;
-      const errMsg = err && err.message ? String(err.message).toLowerCase() : "";
+      const rawMsg = err && err.message ? String(err.message) : "";
+      const errMsg = rawMsg.toLowerCase();
       if (nativePort === port) {
         nativePort = null;
         lastActiveTabKey = null;
       }
+      bridgeServerUrl = null;
+      bridgeHttpListening = null;
+      bridgeLastError = rawMsg || "Native host exited";
+      NDS.logDebug("native port disconnected", rawMsg);
       if (
         errMsg.includes("not found") ||
         errMsg.includes("forbidden") ||
         errMsg.includes("access to the specified native messaging host is forbidden") ||
         errMsg.includes("not registered")
       ) {
-        bridgeStatus = "not_installed";
+        setBridgeStatus("not_installed");
         return;
       }
-      bridgeStatus = "disconnected";
+      setBridgeStatus("disconnected");
       scheduleBridgeReconnect();
     });
 
@@ -530,9 +589,11 @@ function connectNativeBridge(forceRetry) {
     });
 
     return true;
-  } catch (_) {
+  } catch (err) {
     nativePort = null;
-    bridgeStatus = "not_installed";
+    bridgeLastError = String(err && err.message ? err.message : err);
+    NDS.logDebug("connectNative", err);
+    setBridgeStatus("not_installed");
     return false;
   }
 }
@@ -570,7 +631,9 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
     const [tab, cfg] = await Promise.all([chrome.tabs.get(tabId), loadConfig()]);
     await updateTabBadge(tab, cfg);
     pushActiveTabUpdate();
-  } catch (_) {}
+  } catch (err) {
+    NDS.logDebug("tabs.onActivated", err);
+  }
 });
 
 chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
@@ -621,23 +684,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "GET_BRIDGE_STATUS") {
-    sendResponse({
-      status: bridgeStatus,
-      serverUrl: bridgeServerUrl,
-      hostName: NATIVE_HOST_NAME
-    });
+    sendResponse(bridgeStatusInfo());
     return;
   }
 
   if (msg.type === "RECONNECT_BRIDGE") {
     connectNativeBridge(true);
-    setTimeout(() => {
-      sendResponse({
-        status: bridgeStatus,
-        serverUrl: bridgeServerUrl,
-        hostName: NATIVE_HOST_NAME
-      });
-    }, 250);
+    // Reply with the real outcome (hello_ack or disconnect), not a guess after a fixed delay.
+    waitForBridgeOutcome(5000).then(() => sendResponse(bridgeStatusInfo()));
     return true;
   }
 });
