@@ -223,8 +223,9 @@ mkdir -p "$CONFIG_DIR"
 } > "$LAUNCHER_SH"
 chmod +x "$LAUNCHER_SH"
 
-# json.dumps builds the manifest from argv, so no value is pasted into JSON text.
-MANIFEST_JSON="$("$PYTHON_BIN" -c '
+# json.dumps builds the manifest from argv, so no value is pasted into JSON text. -I keeps a
+# json.py in the current directory from being imported instead of the stdlib module.
+MANIFEST_JSON="$("$PYTHON_BIN" -I -c '
 import json, sys
 name, path, ext_id = sys.argv[1:4]
 print(json.dumps({

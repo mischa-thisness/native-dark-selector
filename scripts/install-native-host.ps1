@@ -126,8 +126,9 @@ if (-not (Test-Path $NativeHostPy)) {
 }
 
 # Chrome extension IDs are 32 characters a-p. The ID is written into the launcher, which
-# passes it to the host so a caller with any other ID is refused.
-if ($ExtensionId -cnotmatch '^[a-p]{32}$') {
+# passes it to the host so a caller with any other ID is refused. \z, not $: .NET's $ also
+# matches before a trailing newline, which would end the launcher line early.
+if ($ExtensionId -cnotmatch '^[a-p]{32}\z') {
   throw "Invalid -ExtensionId '$ExtensionId': expected 32 lowercase letters a-p."
 }
 
