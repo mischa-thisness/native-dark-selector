@@ -239,10 +239,18 @@
 
   const KNOWN_ACTIONS = new Set(["native-dark", "force-dark", "opt-out", "smart-opt-out"]);
 
+  /* Most config changes (another site's rule, a mode that resolves the same here) leave this
+   * frame's action as it is. Re-applying it would restart the force observer, re-run the DOM
+   * sweeps and, for smart-opt-out, force a style recalculation in every frame of every tab. */
+  function applyIfChanged(action) {
+    if (action === currentAction) return;
+    applyAction(action);
+  }
+
   /* Apply an action the service worker already resolved for the tab's top-level site. */
   function applyResolvedAction(action) {
     if (typeof action === "string" && KNOWN_ACTIONS.has(action)) {
-      applyAction(action);
+      applyIfChanged(action);
     }
   }
 
@@ -250,7 +258,7 @@
     const host = getHostForResolution();
     if (!host) return;
     const { action } = NDS.resolveEffectiveAction(rawCfg, host);
-    applyAction(action);
+    applyIfChanged(action);
   }
 
   // 1. Initial load from chrome.storage.sync (fast path at document_start)

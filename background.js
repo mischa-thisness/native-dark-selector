@@ -303,9 +303,24 @@ async function applyToTab(tab, cfg) {
   }
 }
 
+/* Only after install or update: tabs that were open before the extension loaded have no
+ * content script yet, so each one gets the resolved action (or a live injection). Ordinary
+ * config changes need no broadcast, because every content script applies them itself from
+ * storage.onChanged. */
 async function broadcastAndRefreshAllTabs(cfg) {
   const tabs = await chrome.tabs.query({});
   await Promise.all(tabs.map((tab) => applyToTab(tab, cfg)));
+}
+
+/* Re-badges the active tab of each window. A background tab is re-badged by onActivated when
+ * it gains focus, so a config change costs one badge update per window, not one per tab. */
+async function refreshActiveTabBadges(cfg) {
+  try {
+    const tabs = await chrome.tabs.query({ active: true });
+    await Promise.all(tabs.map((tab) => updateTabBadge(tab, cfg)));
+  } catch (err) {
+    NDS.logDebug("refreshActiveTabBadges", err);
+  }
 }
 
 /* ---------------------------------------------------------------------------
@@ -398,7 +413,6 @@ async function executeNativeCommand(command, payload) {
       nextRules[host] = rule;
     }
     const next = await saveConfig({ ...cfg, rules: nextRules });
-    await broadcastAndRefreshAllTabs(next);
     const reloadedTabs = args.reload_tabs ? await reloadMatchingTabs([host]) : 0;
     const activeTab = await getActiveTabSnapshot(next);
     return {
@@ -421,7 +435,6 @@ async function executeNativeCommand(command, payload) {
     const nextRules = { ...cfg.rules };
     delete nextRules[host];
     const next = await saveConfig({ ...cfg, rules: nextRules });
-    await broadcastAndRefreshAllTabs(next);
     const reloadedTabs = args.reload_tabs ? await reloadMatchingTabs([host]) : 0;
     const activeTab = await getActiveTabSnapshot(next);
     return {
@@ -445,7 +458,6 @@ async function executeNativeCommand(command, payload) {
       return { ok: false, error: "invalid_mode", message: "Mode must be blocklist or allowlist." };
     }
     const next = await saveConfig({ ...cfg, mode });
-    await broadcastAndRefreshAllTabs(next);
     const activeTab = await getActiveTabSnapshot(next);
     return { ok: true, mode, config: next, activeTab };
   }
@@ -461,7 +473,6 @@ async function executeNativeCommand(command, payload) {
       else nextEnabled = !cfg.enabled;
     }
     const next = await saveConfig({ ...cfg, enabled: nextEnabled });
-    await broadcastAndRefreshAllTabs(next);
     const activeTab = await getActiveTabSnapshot(next);
     return { ok: true, enabled: next.enabled, paused: !next.enabled, config: next, activeTab };
   }
@@ -502,7 +513,6 @@ async function executeNativeCommand(command, payload) {
     }
 
     const next = await saveConfig({ enabled: nextEnabled, mode: nextMode, rules: nextRules });
-    await broadcastAndRefreshAllTabs(next);
     // Reload only hosts whose rule actually changed, for 'replace' too (never every tab).
     const reloadedTabs = args.reload_tabs
       ? await reloadMatchingTabs(changedRuleHosts(cfg.rules, next.rules))
@@ -513,14 +523,12 @@ async function executeNativeCommand(command, payload) {
 
   if (command === "reset_rules") {
     const next = await saveConfig({ enabled: true, mode: "blocklist", rules: {} });
-    await broadcastAndRefreshAllTabs(next);
     const activeTab = await getActiveTabSnapshot(next);
     return { ok: true, config: next, activeTab };
   }
 
   if (command === "apply_config") {
     const next = await saveConfig(args.config || args);
-    await broadcastAndRefreshAllTabs(next);
     // reload_hosts (list): reload those hosts plus any whose rule changed against the live
     // config. The older reload_tabs flag maps to the changed hosts only. Neither reloads
     // unrelated tabs.
@@ -766,19 +774,19 @@ chrome.runtime.onInstalled.addListener(async () => {
 });
 
 chrome.runtime.onStartup.addListener(async () => {
-  const cfg = await loadConfig();
-  await broadcastAndRefreshAllTabs(cfg);
+  // Tabs restored at startup load the content script themselves; only the badges need setting.
+  await refreshActiveTabBadges(await loadConfig());
   startNativeBridge(true);
 });
 
 chrome.storage.onChanged.addListener(async (changes, areaName) => {
   if (areaName !== "sync" || !changes[NDS.STORAGE_KEY]) return;
   const cfg = NDS.sanitizeConfig(changes[NDS.STORAGE_KEY].newValue);
-  await broadcastAndRefreshAllTabs(cfg);
   // Every change is reported, including the ones a native command just wrote: the host ingests
   // an identical config harmlessly, and Chrome fires no event for a write that changed nothing,
-  // so there is no echo to suppress.
-  await pushStateSync(cfg, "storage_sync_changed");
+  // so there is no echo to suppress. Content scripts apply the change from their own
+  // storage.onChanged listener, so no APPLY_CONFIG broadcast is sent here.
+  await Promise.all([pushStateSync(cfg, "storage_sync_changed"), refreshActiveTabBadges(cfg)]);
 });
 
 chrome.tabs.onActivated.addListener(async ({ tabId }) => {

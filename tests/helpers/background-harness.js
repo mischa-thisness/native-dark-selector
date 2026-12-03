@@ -22,7 +22,8 @@ function makeEvent() {
 }
 
 /* options.grantedPermissions: permissions granted at load (e.g. ["nativeMessaging"]).
- * options.failSyncSet: chrome.storage.sync.set rejects (quota) while this is true. */
+ * options.failSyncSet: chrome.storage.sync.set rejects (quota) while this is true.
+ * options.tabs: open tabs ({ id, url, active }) returned by chrome.tabs.query. */
 function loadBackground(options) {
   const opts = options || {};
   const stored = { sync: {}, local: {} };
@@ -41,6 +42,9 @@ function loadBackground(options) {
     permissionsRemoved: makeEvent()
   };
   const granted = new Set(opts.grantedPermissions || []);
+  const tabs = (opts.tabs || []).map((t) => ({ ...t }));
+  const tabMessages = []; // { tabId, msg } for every chrome.tabs.sendMessage
+  const actionCalls = []; // { method, details } for every chrome.action call
   const control = { failSyncSet: Boolean(opts.failSyncSet) };
 
   function storageArea(name) {
@@ -115,9 +119,20 @@ function loadBackground(options) {
       onChanged: events.storageChanged
     },
     tabs: {
-      async query() {
-        return [];
+      async query(q) {
+        const query = q || {};
+        return tabs.filter((t) => query.active === undefined || Boolean(t.active) === query.active);
       },
+      async get(tabId) {
+        const tab = tabs.find((t) => t.id === tabId);
+        if (!tab) throw new Error(`No tab with id: ${tabId}`);
+        return tab;
+      },
+      async sendMessage(tabId, msg) {
+        tabMessages.push({ tabId, msg: JSON.parse(JSON.stringify(msg)) });
+        return { ok: true };
+      },
+      async reload() {},
       async create(props) {
         created.push(props.url);
         return { id: 1, url: props.url };
@@ -126,13 +141,14 @@ function loadBackground(options) {
       onUpdated: events.tabsUpdated
     },
     commands: { onCommand: events.command },
-    action: {
-      async setIcon() {},
-      async setBadgeText() {},
-      async setBadgeBackgroundColor() {},
-      async setBadgeTextColor() {},
-      async setTitle() {}
-    },
+    action: Object.fromEntries(
+      ["setIcon", "setBadgeText", "setBadgeBackgroundColor", "setBadgeTextColor", "setTitle"].map((method) => [
+        method,
+        async (details) => {
+          actionCalls.push({ method, details });
+        }
+      ])
+    ),
     permissions: {
       async contains(req) {
         return (req.permissions || []).every((p) => granted.has(p));
@@ -186,6 +202,9 @@ function loadBackground(options) {
     connectCalls,
     ports,
     events,
+    tabs,
+    tabMessages,
+    actionCalls,
     granted,
     control,
     syncConnectNative,

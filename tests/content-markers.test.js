@@ -114,6 +114,8 @@ function makeDom() {
 
 function makeContext(dom, cfg, href) {
   const messageListeners = [];
+  const storageListeners = [];
+  const observers = [];
   const context = {
     console,
     URL,
@@ -121,6 +123,9 @@ function makeContext(dom, cfg, href) {
     location: { href },
     getComputedStyle: () => ({ colorScheme: "" }),
     MutationObserver: class {
+      constructor() {
+        observers.push(this);
+      }
       observe() {}
       disconnect() {}
     },
@@ -133,7 +138,7 @@ function makeContext(dom, cfg, href) {
       },
       storage: {
         sync: { get: (key, cb) => cb({ [key]: cfg }) },
-        onChanged: { addListener() {} }
+        onChanged: { addListener: (fn) => storageListeners.push(fn) }
       }
     }
   };
@@ -148,7 +153,10 @@ function makeContext(dom, cfg, href) {
       fn({ type: "APPLY_CONFIG", action, topHostname: "example.com" }, { id: EXT_ID }, () => {});
     }
   };
-  return { inject, apply };
+  const storageChange = (newCfg) => {
+    for (const fn of storageListeners) fn({ [STORAGE_KEY]: { newValue: newCfg } }, "sync");
+  };
+  return { inject, apply, storageChange, observers };
 }
 
 function attrNames(el) {
@@ -216,4 +224,19 @@ test("APPLY_CONFIG ignores unknown actions", () => {
   assert.strictEqual(dom.document.querySelectorAll("style").length, 0);
   ctx.apply("bogus");
   assert.strictEqual(dom.document.querySelectorAll("style").length, 0);
+});
+
+test("a config change that leaves this frame's action unchanged is not re-applied", () => {
+  const dom = makeDom();
+  const forceCfg = { enabled: true, mode: "blocklist", rules: { "example.com": "force" } };
+  const ctx = makeContext(dom, forceCfg, "https://example.com/");
+  ctx.inject();
+  assert.strictEqual(ctx.observers.length, 1, "force-dark starts one observer");
+  // Another site's rule changes, and the same action arrives again by message.
+  ctx.storageChange({ ...forceCfg, rules: { ...forceCfg.rules, "other.example": "light" } });
+  ctx.apply("force-dark");
+  assert.strictEqual(ctx.observers.length, 1, "the observer was restarted for an unchanged action");
+  // A change that does affect this frame is still applied.
+  ctx.storageChange({ ...forceCfg, rules: { "example.com": "light" } });
+  assert.match(dom.document.querySelectorAll("style")[0].textContent, /only light/);
 });

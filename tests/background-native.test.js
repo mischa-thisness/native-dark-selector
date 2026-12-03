@@ -7,8 +7,8 @@ const assert = require("node:assert");
 const { STORAGE_KEY, loadBackground, settle } = require("./helpers/background-harness.js");
 
 /* A worker with the bridge granted, connected and acknowledged by the host. */
-async function connectedBackground(config) {
-  const bg = loadBackground({ grantedPermissions: ["nativeMessaging"] });
+async function connectedBackground(config, options) {
+  const bg = loadBackground({ grantedPermissions: ["nativeMessaging"], ...(options || {}) });
   if (config) bg.stored.sync[STORAGE_KEY] = config;
   await settle();
   assert.strictEqual(bg.ports.length, 1);
@@ -136,4 +136,51 @@ test("UPDATE_CONFIG reports a rejected write and is refused for content scripts"
   const contentSender = { id: POPUP_SENDER.id, url: "https://example.com/", tab: { id: 4, url: "https://example.com/" } };
   assert.strictEqual(await bg.send({ type: "UPDATE_CONFIG", patch: { enabled: false } }, contentSender), undefined);
   assert.strictEqual(bg.stored.sync[STORAGE_KEY], undefined);
+});
+
+const THREE_TABS = [
+  { id: 1, url: "https://active.example/page", active: true },
+  { id: 2, url: "https://other.example/", active: false },
+  { id: 3, url: "https://third.example/", active: false }
+];
+
+function badgedTabIds(bg) {
+  return [...new Set(bg.actionCalls.map((c) => c.details.tabId))].sort();
+}
+
+test("a native command answers after the write, without messaging every tab", async () => {
+  const { bg, port, command } = await connectedBackground(
+    { enabled: true, mode: "blocklist", rules: {} },
+    { tabs: THREE_TABS }
+  );
+  bg.actionCalls.length = 0;
+  const res = await command("set_site_mode", { host: "other.example", rule: "light" });
+  assert.strictEqual(res.ok, true);
+  assert.deepStrictEqual(res.result.config.rules, { "other.example": "light" });
+  await settle();
+  // Content scripts apply the change from their own storage.onChanged listener.
+  assert.deepStrictEqual(bg.tabMessages, []);
+  // Only the active tab is re-badged; the others are re-badged when they are activated.
+  assert.deepStrictEqual(badgedTabIds(bg), [1]);
+  assert.strictEqual(stateSyncs(port).length, 1);
+});
+
+test("a popup change re-badges only active tabs and sends no APPLY_CONFIG", async () => {
+  const bg = loadBackground({ tabs: THREE_TABS });
+  bg.stored.sync[STORAGE_KEY] = { enabled: true, mode: "blocklist", rules: {} };
+  await settle();
+  bg.actionCalls.length = 0;
+  const resp = await bg.send({ type: "UPDATE_CONFIG", patch: { enabled: false } }, POPUP_SENDER);
+  assert.strictEqual(resp.ok, true);
+  await settle();
+  assert.deepStrictEqual(bg.tabMessages, []);
+  assert.deepStrictEqual(badgedTabIds(bg), [1]);
+});
+
+test("install or update still pushes the resolved action to every open tab", async () => {
+  const bg = loadBackground({ tabs: THREE_TABS });
+  bg.stored.sync[STORAGE_KEY] = { enabled: true, mode: "blocklist", rules: { "other.example": "light" } };
+  await Promise.all(bg.events.onInstalled.listeners.map((fn) => fn({ reason: "update" })));
+  const byTab = Object.fromEntries(bg.tabMessages.map((m) => [m.tabId, m.msg.action]));
+  assert.deepStrictEqual(byTab, { 1: "native-dark", 2: "opt-out", 3: "native-dark" });
 });
