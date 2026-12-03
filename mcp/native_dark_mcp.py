@@ -3286,6 +3286,22 @@ def _handle_offline_message(engine: NdsEngine, req: Any) -> Any:
     return engine.handle_rpc(req)
 
 
+def configure_utf8_stdio(stdin: Any, stdout: Any) -> None:
+    """MCP stdio is UTF-8 on every platform. Windows pipes default to the ANSI code page
+    (cp1252), which garbles non-ASCII text and raises on bytes such as 0x81 or 0x90."""
+    for stream, options in (
+        (stdin, {"encoding": "utf-8", "errors": "replace"}),
+        (stdout, {"encoding": "utf-8", "newline": "\n"}),
+    ):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(**options)
+        except (ValueError, OSError) as exc:  # includes io.UnsupportedOperation
+            LOG.warning("Stdio: could not switch %s to UTF-8 (%s).", getattr(stream, "name", "stream"), exc)
+
+
 def serve_stdio(
     engine: NdsEngine,
     *,
@@ -3301,6 +3317,7 @@ def serve_stdio(
     local state.json only when no connection to the bridge could be opened (nothing was sent);
     a timeout or reset after sending is reported as an error, never re-run locally.
     """
+    configure_utf8_stdio(sys.stdin if in_stream is None else None, sys.stdout if out_stream is None else None)
     src = in_stream if in_stream is not None else sys.stdin
     dst = out_stream if out_stream is not None else sys.stdout
 
@@ -4458,6 +4475,47 @@ def run_self_test() -> int:
                     detail=repr(outs),
                 )
                 engine.save_server_config({"agent_mcp_enabled": True})
+
+                # 12. Stdio is UTF-8 even where pipes default to an ANSI code page (Windows cp1252)
+                sample = "Đ Á é 日本"
+                cp_in = io.TextIOWrapper(io.BytesIO((sample + "\n").encode("utf-8")), encoding="cp1252")
+                cp_out_buf = io.BytesIO()
+                cp_out = io.TextIOWrapper(cp_out_buf, encoding="cp1252", newline="\r\n", write_through=True)
+                configure_utf8_stdio(cp_in, cp_out)
+                read_back = cp_in.readline()
+                cp_out.write(sample + "\n")
+                check(
+                    "configure_utf8_stdio switches cp1252 streams to UTF-8 with LF line ends",
+                    read_back == sample + "\n" and cp_out_buf.getvalue() == (sample + "\n").encode("utf-8"),
+                    detail=repr((read_back, cp_out_buf.getvalue())),
+                )
+                import subprocess
+
+                child_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+                child_env["NDS_STATE_DIR"] = str(tmp_dir / "stdio-child")
+                child_req = {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "prompts/get",
+                    "params": {"name": "configure-dark-mode", "arguments": {"preference": sample}},
+                }
+                child = subprocess.run(
+                    [sys.executable, str(Path(__file__).resolve()), "--no-proxy"],
+                    input=(json.dumps(child_req, ensure_ascii=False) + "\n").encode("utf-8"),
+                    capture_output=True,
+                    env=child_env,
+                    timeout=60,
+                )
+                try:
+                    child_reply = json.loads(child.stdout.decode("utf-8"))
+                    child_text = child_reply["result"]["messages"][0]["content"]["text"]
+                except Exception as exc:  # report, do not abort the self-test
+                    child_text = f"<unreadable reply: {exc}>"
+                check(
+                    "Stdio server round-trips raw UTF-8 arguments over real pipes",
+                    child.returncode == 0 and sample in child_text and b"\r\n" not in child.stdout,
+                    detail=repr((child.returncode, child.stdout[:300], child.stderr[-300:])),
+                )
 
             finally:
                 server.shutdown()
