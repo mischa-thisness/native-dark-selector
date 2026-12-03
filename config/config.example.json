@@ -7,6 +7,5 @@
   "http_allowed_hosts": [],
   "allow_remote": false,
   "extension_id": "gahpeifhefgehkjjbnjhflncnoonkhkl",
-  "native_host_name": "com.native_dark_selector.host",
   "auto_reload_on_bulk": false
 }

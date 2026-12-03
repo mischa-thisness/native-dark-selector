@@ -28,6 +28,7 @@ import hmac
 import http.server
 import ipaddress
 import json
+import logging
 import os
 import queue
 import re
@@ -40,8 +41,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+# Diagnostics go through this logger, never to stdout (stdout carries MCP stdio or the
+# Native Messaging frames). Entry points attach handlers; a library import stays silent.
+LOG = logging.getLogger("native_dark_selector")
+LOG.addHandler(logging.NullHandler())
 
 SERVER_NAME = "native-dark-selector"
 SERVER_TITLE = "Native Dark Selector — Chrome Native Auto Dark Mode Control"
@@ -85,18 +92,144 @@ DEFAULT_STATE: Dict[str, Any] = {
     "extension_version": None,
 }
 
-DEFAULT_SERVER_CONFIG: Dict[str, Any] = {
-    "agent_mcp_enabled": True,
-    "agent_remote_token": "",
-    "require_token_on_loopback": False,
-    "http_host": DEFAULT_HOST,
-    "http_port": DEFAULT_PORT,
-    "http_allowed_hosts": [],
-    "allow_remote": False,
-    "extension_id": DEFAULT_EXTENSION_ID,
-    "native_host_name": NATIVE_HOST_NAME,
-    "auto_reload_on_bulk": False,
+EXTENSION_ID_RE = re.compile(r"^[a-p]{32}$")
+_HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
+
+# Keys older releases documented but nothing reads. Accepted silently so existing
+# config.json files keep loading.
+LEGACY_SERVER_CONFIG_KEYS = frozenset({"native_host_name"})
+
+# A wrong type in one of these keys disables the agent API (fail closed) instead of
+# falling back to a default: guessing an auth or exposure setting could weaken it.
+SECURITY_SERVER_CONFIG_KEYS = frozenset(
+    {"agent_mcp_enabled", "agent_remote_token", "require_token_on_loopback", "allow_remote", "http_allowed_hosts"}
+)
+
+
+def _cfg_bool(value: Any) -> Tuple[bool, Any, str]:
+    if isinstance(value, bool):
+        return True, value, ""
+    return False, None, f"expected true or false, got {type(value).__name__}"
+
+
+def _cfg_token(value: Any) -> Tuple[bool, Any, str]:
+    if value is None:
+        return True, "", ""
+    if isinstance(value, str):
+        return True, value.strip(), ""
+    return False, None, f"expected a string, got {type(value).__name__}"
+
+
+def _cfg_port(value: Any) -> Tuple[bool, Any, str]:
+    if isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
+        value = int(value.strip())
+    if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535:
+        return True, value, ""
+    return False, None, f"expected an integer from 1 to 65535, got {value!r}"
+
+
+def normalize_bind_host(value: Any) -> Optional[str]:
+    """Bind host as an IP literal (IPv6 without brackets) or a lowercase DNS name; None if invalid."""
+    if not isinstance(value, str):
+        return None
+    h = value.strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if not h:
+        return None
+    try:
+        return str(ipaddress.ip_address(h))
+    except ValueError:
+        pass
+    return h if _HOSTNAME_RE.match(h) else None
+
+
+def _cfg_host(value: Any) -> Tuple[bool, Any, str]:
+    host = normalize_bind_host(value)
+    if host is None:
+        return False, None, f"expected an IP address or hostname, got {value!r}"
+    return True, host, ""
+
+
+def _cfg_host_list(value: Any) -> Tuple[bool, Any, str]:
+    if not isinstance(value, list) or not all(isinstance(h, str) for h in value):
+        return False, None, "expected a list of host strings"
+    return True, [h.strip().lower() for h in value if h.strip()], ""
+
+
+def _cfg_extension_id(value: Any) -> Tuple[bool, Any, str]:
+    if isinstance(value, str) and EXTENSION_ID_RE.match(value.strip()):
+        return True, value.strip(), ""
+    return False, None, "expected a 32-letter Chrome extension ID (a-p)"
+
+
+_SERVER_CONFIG_PARSERS: Dict[str, Callable[[Any], Tuple[bool, Any, str]]] = {
+    "agent_mcp_enabled": _cfg_bool,
+    "agent_remote_token": _cfg_token,
+    "require_token_on_loopback": _cfg_bool,
+    "http_host": _cfg_host,
+    "http_port": _cfg_port,
+    "http_allowed_hosts": _cfg_host_list,
+    "allow_remote": _cfg_bool,
+    "extension_id": _cfg_extension_id,
+    "auto_reload_on_bulk": _cfg_bool,
 }
+
+
+@dataclass
+class ServerConfig:
+    """Validated bridge settings from config.json (see config/config.example.json).
+
+    from_dict() never raises. Problems are collected instead: `errors` (a security key
+    is invalid, or the file is unusable) turn the agent API off; `warnings` (a cosmetic
+    or connectivity key is invalid, or a key is unknown) fall back to the default.
+    """
+
+    agent_mcp_enabled: bool = True
+    agent_remote_token: str = ""
+    require_token_on_loopback: bool = False
+    http_host: str = DEFAULT_HOST
+    http_port: int = DEFAULT_PORT
+    http_allowed_hosts: List[str] = field(default_factory=list)
+    allow_remote: bool = False
+    extension_id: str = DEFAULT_EXTENSION_ID
+    auto_reload_on_bulk: bool = False
+    errors: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "ServerConfig":
+        cfg = cls()
+        if not isinstance(raw, dict):
+            cfg.fail(f"config.json must hold a JSON object, got {type(raw).__name__}")
+            return cfg
+        for key, value in raw.items():
+            if key in LEGACY_SERVER_CONFIG_KEYS:
+                continue
+            parser = _SERVER_CONFIG_PARSERS.get(key)
+            if parser is None:
+                cfg.warnings.append(f"unknown key {key!r} ignored")
+                continue
+            ok, parsed, why = parser(value)
+            if ok:
+                setattr(cfg, key, parsed)
+            elif key in SECURITY_SERVER_CONFIG_KEYS:
+                cfg.errors.append(f"{key}: {why}")
+            else:
+                cfg.warnings.append(f"{key}: {why}; using {getattr(cfg, key)!r}")
+        if cfg.errors:
+            cfg.agent_mcp_enabled = False
+        return cfg
+
+    def fail(self, message: str) -> None:
+        self.errors.append(message)
+        self.agent_mcp_enabled = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {name: copy.deepcopy(getattr(self, name)) for name in _SERVER_CONFIG_PARSERS}
+
+
+DEFAULT_SERVER_CONFIG: Dict[str, Any] = ServerConfig().to_dict()
 
 
 def utc_now_iso() -> str:
@@ -585,7 +718,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             },
             "reload_tabs": {
                 "type": "boolean",
-                "description": "Optional: reload affected Chrome tabs after applying.",
+                "description": "Optional: reload affected Chrome tabs after applying. Defaults to auto_reload_on_bulk in config.json (false).",
             },
         },
         read_only=False,
@@ -714,12 +847,28 @@ class NdsEngine:
         self._lock = threading.RLock()
         self._sse_clients: List[queue.Queue] = []
         self._session_id = f"nds-{uuid.uuid4().hex[:12]}"
-        self._bound_url = f"http://{DEFAULT_HOST}:{default_port()}"
+        # Set once an HTTP server binds; until then the URL is derived from config.json.
+        self._bound_url_override: Optional[str] = None
+        # Whether this process serves HTTP: None = not attempted (stdio), else bind result.
+        self.http_listening: Optional[bool] = None
+        self.http_error: Optional[str] = None
+        self._last_config_report: Optional[Tuple[Tuple[str, ...], Tuple[str, ...]]] = None
         # Last active-tab snapshot from the extension. Memory only: never written to state.json.
         self._active_tab: Optional[Dict[str, Any]] = None
 
+    @property
+    def _bound_url(self) -> str:
+        if self._bound_url_override:
+            return self._bound_url_override
+        cfg = self.load_server_config()
+        return http_base_url(cfg["http_host"], cfg["http_port"])
+
     def set_bound_url(self, host: str, port: int) -> None:
-        self._bound_url = f"http://{host}:{port}"
+        self._bound_url_override = http_base_url(host, port)
+
+    def set_http_listener(self, listening: bool, error: Optional[str] = None) -> None:
+        self.http_listening = listening
+        self.http_error = error
 
     def attach_bridge(
         self,
@@ -741,44 +890,79 @@ class NdsEngine:
 
     # -- Config & State Persistence --
 
-    def load_server_config(self) -> Dict[str, Any]:
+    def load_server_config_checked(self) -> ServerConfig:
+        """config.json plus NDS_MCP_* overrides, validated. Never raises.
+
+        A config.json that exists but cannot be read or parsed fails closed: the agent API
+        is turned off (and NDS_MCP_ENABLED cannot turn it back on) until the file is fixed,
+        so a typo can never silently drop the token or re-enable a disabled bridge.
+        """
         with self._lock:
-            cfg = copy.deepcopy(DEFAULT_SERVER_CONFIG)
+            raw: Any = {}
+            read_error: Optional[str] = None
             try:
                 if self.config_path.exists():
-                    raw = json.loads(self.config_path.read_text(encoding="utf-8"))
-                    if isinstance(raw, dict):
-                        cfg.update(raw)
-            except Exception:
-                pass
+                    # utf-8-sig: Windows PowerShell 5 writes a BOM with -Encoding UTF8.
+                    raw = json.loads(self.config_path.read_text(encoding="utf-8-sig"))
+            except OSError as exc:
+                # strerror only: str(exc) would include the absolute path (and OS user name).
+                read_error = f"config.json could not be read ({type(exc).__name__}: {exc.strerror or 'I/O error'})"
+            except (ValueError, RecursionError) as exc:  # includes JSONDecodeError and UnicodeDecodeError
+                read_error = f"config.json is not valid JSON ({exc})"
+            sc = ServerConfig.from_dict(raw)
+            if read_error:
+                sc.fail(read_error)
 
             # Environment variable overrides
             env_enabled = os.environ.get("NDS_MCP_ENABLED", "").strip().lower()
             if env_enabled in ("0", "false", "no", "off"):
-                cfg["agent_mcp_enabled"] = False
-            elif env_enabled in ("1", "true", "yes", "on"):
-                cfg["agent_mcp_enabled"] = True
+                sc.agent_mcp_enabled = False
+            elif env_enabled in ("1", "true", "yes", "on") and not sc.errors:
+                sc.agent_mcp_enabled = True
 
             env_token = os.environ.get("NDS_MCP_TOKEN", "").strip()
             if env_token:
-                cfg["agent_remote_token"] = env_token
-                cfg["require_token_on_loopback"] = True
+                sc.agent_remote_token = env_token
+                sc.require_token_on_loopback = True
 
             env_host = os.environ.get("NDS_MCP_HOST", "").strip()
             if env_host:
-                cfg["http_host"] = env_host
+                ok, host, why = _cfg_host(env_host)
+                if ok:
+                    sc.http_host = host
+                else:
+                    sc.warnings.append(f"NDS_MCP_HOST: {why}; using {sc.http_host!r}")
 
             env_remote = os.environ.get("NDS_MCP_ALLOW_REMOTE", "").strip().lower()
             if env_remote in ("0", "false", "no", "off"):
-                cfg["allow_remote"] = False
+                sc.allow_remote = False
             elif env_remote in ("1", "true", "yes", "on"):
-                cfg["allow_remote"] = True
+                sc.allow_remote = True
 
             env_port = os.environ.get("NDS_MCP_PORT", "").strip()
-            if env_port.isdigit() and 1 <= int(env_port) <= 65535:
-                cfg["http_port"] = int(env_port)
+            if env_port:
+                ok, port, why = _cfg_port(env_port)
+                if ok:
+                    sc.http_port = port
+                else:
+                    sc.warnings.append(f"NDS_MCP_PORT: {why}; using {sc.http_port}")
 
-            return cfg
+            self._report_config_problems(sc)
+            return sc
+
+    def _report_config_problems(self, sc: ServerConfig) -> None:
+        # Config is re-read on every request: log a given set of problems only once.
+        report = (tuple(sc.errors), tuple(sc.warnings))
+        if report == self._last_config_report:
+            return
+        self._last_config_report = report
+        for msg in sc.errors:
+            LOG.error("Invalid bridge config (agent API disabled until fixed): %s", msg)
+        for msg in sc.warnings:
+            LOG.warning("Bridge config: %s", msg)
+
+    def load_server_config(self) -> Dict[str, Any]:
+        return self.load_server_config_checked().to_dict()
 
     def save_server_config(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
@@ -950,7 +1134,8 @@ class NdsEngine:
                 )
 
         st = self.load_state()
-        srv_cfg = self.load_server_config()
+        checked = self.load_server_config_checked()
+        srv_cfg = checked.to_dict()
         connected = self.is_bridge_connected()
         counts = self._rule_counts(st["rules"])
         bridge_mode = (
@@ -975,6 +1160,9 @@ class NdsEngine:
                 "extension_version": st.get("extension_version"),
                 "last_chrome_sync": st.get("last_chrome_sync"),
                 "http_url": f"{self._bound_url}/mcp",
+                # None when this process does not serve HTTP itself (stdio mode).
+                "http_listening": self.http_listening,
+                "http_error": self.http_error,
             },
             "active_tab": self.get_active_tab() if connected else None,
             "agent_safety": {
@@ -982,6 +1170,9 @@ class NdsEngine:
                 "auth_configured": token_set,
                 "require_token_on_loopback": bool(srv_cfg.get("require_token_on_loopback", False)),
                 "loopback_only": is_loopback_bind_host(srv_cfg.get("http_host", DEFAULT_HOST)),
+                "config_ok": not checked.errors,
+                "config_errors": list(checked.errors),
+                "config_warnings": list(checked.warnings),
             },
             "updated_at": st.get("updated_at"),
             "updated_by": st.get("updated_by"),
@@ -1281,7 +1472,10 @@ class NdsEngine:
             if strategy not in ("merge", "replace"):
                 return False, {"ok": False, "error": "invalid_strategy", "allowed": ["merge", "replace"]}
 
-            reload_tabs = bool(params.get("reload_tabs", False))
+            if "reload_tabs" in params:
+                reload_tabs = bool(params.get("reload_tabs"))
+            else:
+                reload_tabs = bool(self.load_server_config().get("auto_reload_on_bulk", False))
             st = self.load_state()
             old_rules = dict(st["rules"])
             next_rules: Dict[str, str] = {} if strategy == "replace" else dict(old_rules)
@@ -1811,7 +2005,15 @@ class NdsHttpServer(http.server.ThreadingHTTPServer):
     def __init__(self, server_address: Tuple[str, int], engine: NdsEngine) -> None:
         self.engine = engine
         self.stop_event = threading.Event()
-        super().__init__(server_address, NdsRequestHandler)
+        host, port = server_address[0], int(server_address[1])
+        bind_host = normalize_bind_host(host) or str(host)
+        if ":" in bind_host:
+            # ThreadingHTTPServer is AF_INET only; an IPv6 literal such as ::1 needs AF_INET6.
+            self.address_family = socket.AF_INET6
+        if not 0 <= port <= 65535:
+            # socket.bind raises OverflowError (not OSError) for these.
+            raise OSError(f"port {port} is outside 0-65535")
+        super().__init__((bind_host, port), NdsRequestHandler)
         host, port = self.server_address[:2]
         self.engine.set_bound_url(host, port)
 
@@ -1902,6 +2104,16 @@ def format_host_port(host: str, port: int) -> str:
     if ":" in h and not h.startswith("["):
         h = f"[{h}]"
     return f"{h}:{port}"
+
+
+def http_base_url(host: Any, port: int) -> str:
+    """Client-facing http://host:port for a bind address (wildcards map to loopback)."""
+    h = normalize_bind_host(host) or DEFAULT_HOST
+    if h == "0.0.0.0":
+        h = DEFAULT_HOST
+    elif h == "::":
+        h = "::1"
+    return f"http://{format_host_port(h, int(port))}"
 
 
 _JSONRPC_INVALID_REQUEST: Dict[str, Any] = {
@@ -2394,10 +2606,7 @@ def proxy_to_live_http(raw_line: str, base_url: Optional[str] = None, token: Opt
 def serve_stdio(engine: NdsEngine, *, disable_proxy: bool = False) -> int:
     srv_cfg = engine.load_server_config()
     cfg_token = str(srv_cfg.get("agent_remote_token") or "").strip()
-    cfg_host = str(srv_cfg.get("http_host") or DEFAULT_HOST).strip()
-    if cfg_host in ("", "0.0.0.0", "::"):
-        cfg_host = DEFAULT_HOST  # a wildcard bind is reached through loopback
-    cfg_url = f"http://{format_host_port(cfg_host, int(srv_cfg.get('http_port', default_port())))}"
+    cfg_url = http_base_url(srv_cfg["http_host"], srv_cfg["http_port"])
     base_url = os.environ.get("NDS_MCP_URL", "").strip() or cfg_url
     token = os.environ.get("NDS_MCP_TOKEN", "").strip() or cfg_token
 
@@ -3065,6 +3274,105 @@ def run_self_test() -> int:
                     "SECRET-LEGACY" not in disk_text and "active_tab" not in disk_text and engine.load_state()["rules"] == rules_before,
                 )
 
+                # 9c. Config validation: bad values fall back or fail closed, never crash
+                sc = ServerConfig.from_dict({"http_port": "abc", "http_host": "not a host!", "extension_id": "x"})
+                check(
+                    "Invalid port/host/extension_id fall back to defaults with warnings",
+                    sc.http_port == DEFAULT_PORT and sc.http_host == DEFAULT_HOST and sc.extension_id == DEFAULT_EXTENSION_ID
+                    and len(sc.warnings) == 3 and not sc.errors and sc.agent_mcp_enabled is True,
+                    detail=repr(sc),
+                )
+                check(
+                    "Out-of-range, null and boolean ports are rejected; digit strings are coerced",
+                    all(ServerConfig.from_dict({"http_port": p}).http_port == DEFAULT_PORT for p in (0, 70000, None, True, 1.5, "-1"))
+                    and ServerConfig.from_dict({"http_port": "18500"}).http_port == 18500,
+                )
+                check(
+                    "IPv6 bind hosts are normalized without brackets",
+                    ServerConfig.from_dict({"http_host": "[::1]"}).http_host == "::1"
+                    and ServerConfig.from_dict({"http_host": "LocalHost"}).http_host == "localhost",
+                )
+                check(
+                    "Client URLs bracket IPv6 and map wildcard binds to loopback",
+                    http_base_url("::1", 18435) == "http://[::1]:18435"
+                    and http_base_url("[::1]", 1) == "http://[::1]:1"
+                    and http_base_url("0.0.0.0", 2) == "http://127.0.0.1:2"
+                    and http_base_url("::", 3) == "http://[::1]:3",
+                )
+                for bad_sec in ({"agent_mcp_enabled": "false"}, {"agent_remote_token": 12345}, {"allow_remote": "yes"}, {"http_allowed_hosts": "a.test"}):
+                    sc = ServerConfig.from_dict(bad_sec)
+                    check(f"Wrong type for {next(iter(bad_sec))} fails closed", sc.agent_mcp_enabled is False and len(sc.errors) == 1)
+                sc = ServerConfig.from_dict({"native_host_name": NATIVE_HOST_NAME, "auto_reload_on_bulk": True, "typo_key": 1})
+                check(
+                    "Legacy native_host_name accepted silently; unknown keys warn",
+                    sc.auto_reload_on_bulk is True and sc.warnings == ["unknown key 'typo_key' ignored"] and "native_host_name" not in sc.to_dict(),
+                )
+                check("Non-object config fails closed", ServerConfig.from_dict([1]).agent_mcp_enabled is False)
+
+                good_cfg_text = engine.config_path.read_text(encoding="utf-8")
+                saved_log_level = LOG.level
+                LOG.setLevel(logging.CRITICAL)  # the deliberate errors below would be logged
+                try:
+                    engine.config_path.write_text('{"agent_mcp_enabled": false,,}', encoding="utf-8")
+                    status_bad = engine.build_status_payload()
+                    st, _, body = _http_call(base, "GET", "/api/v1/status")
+                    check(
+                        "Malformed config.json fails closed (503) and nds_status reports why",
+                        st == 503
+                        and status_bad["agent_safety"]["agent_mcp_enabled"] is False
+                        and status_bad["agent_safety"]["config_ok"] is False
+                        and "not valid JSON" in status_bad["agent_safety"]["config_errors"][0],
+                    )
+                    os.environ["NDS_MCP_ENABLED"] = "1"
+                    try:
+                        check("NDS_MCP_ENABLED=1 cannot re-enable a broken config", engine.is_agent_mcp_enabled() is False)
+                    finally:
+                        os.environ.pop("NDS_MCP_ENABLED", None)
+                    engine.config_path.write_text('{"http_port": "abc"}', encoding="utf-8")
+                    status_warn = engine.build_status_payload()
+                    check(
+                        "Bad http_port keeps the API up and is reported as a warning",
+                        engine.is_agent_mcp_enabled() is True
+                        and status_warn["agent_safety"]["config_ok"] is True
+                        and status_warn["agent_safety"]["config_warnings"]
+                        and engine.load_server_config()["http_port"] == DEFAULT_PORT,
+                    )
+                finally:
+                    LOG.setLevel(saved_log_level)
+                    engine.config_path.write_text(good_cfg_text, encoding="utf-8")
+
+                bulk_calls: List[Dict[str, Any]] = []
+                engine.attach_bridge(lambda c, p: (bulk_calls.append(p) or False, {"ok": False}), lambda: True)
+                try:
+                    engine.save_server_config({"auto_reload_on_bulk": True})
+                    engine.execute_tool("nds_bulk_rules", {"rules": {"reload-default.example": "dark"}})
+                    engine.execute_tool("nds_bulk_rules", {"rules": {"reload-default.example": "light"}, "reload_tabs": False})
+                    engine.save_server_config({"auto_reload_on_bulk": False})
+                    engine.execute_tool("nds_bulk_rules", {"remove": ["reload-default.example"]})
+                    check(
+                        "auto_reload_on_bulk sets the reload_tabs default for nds_bulk_rules",
+                        [c.get("reload_tabs") for c in bulk_calls] == [True, False, False],
+                        detail=repr([c.get("reload_tabs") for c in bulk_calls]),
+                    )
+                finally:
+                    engine.attach_bridge(None, None)
+
+                v6_server: Optional[NdsHttpServer] = None
+                try:
+                    v6_server = NdsHttpServer(("::1", 0), engine)
+                except OSError:
+                    v6_server = None  # host without IPv6 loopback
+                if v6_server is not None:
+                    v6_port = v6_server.server_address[1]
+                    threading.Thread(target=v6_server.serve_forever, daemon=True).start()
+                    try:
+                        st, _, _ = _http_call(f"http://[::1]:{v6_port}", "GET", "/api/v1/status")
+                        check("IPv6 loopback bind (::1) serves requests", st == 200 and engine._bound_url == f"http://[::1]:{v6_port}")
+                    finally:
+                        v6_server.shutdown()
+                        v6_server.server_close()
+                engine.set_bound_url("127.0.0.1", port)
+
                 # 10. Stdio standalone fallback direct dispatch
                 engine.save_server_config({"agent_mcp_enabled": True})
                 rpc_resp = engine.handle_rpc({"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "nds_status", "arguments": {}}})
@@ -3088,6 +3396,18 @@ def run_self_test() -> int:
 # ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
+
+
+def configure_logging(level: int = logging.INFO) -> None:
+    """Send diagnostics to stderr (never stdout, which carries the protocol)."""
+    if any(getattr(h, "_nds_handler", False) for h in LOG.handlers):
+        return
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("[native-dark-selector] %(levelname)s %(message)s"))
+    handler._nds_handler = True  # type: ignore[attr-defined]
+    LOG.addHandler(handler)
+    LOG.setLevel(level)
+    LOG.propagate = False
 
 
 def main() -> None:
@@ -3115,17 +3435,25 @@ def main() -> None:
     if args.self_test:
         sys.exit(run_self_test())
 
+    configure_logging()
+
+    if args.port is not None and not 0 <= args.port <= 65535:
+        parser.error(f"--port must be between 0 and 65535, got {args.port}")
+
+    sdir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+
     if args.print_config:
-        port = args.port if args.port is not None else default_port()
+        port = args.port if args.port is not None else NdsEngine(state_dir=sdir).load_server_config()["http_port"]
         print(json.dumps(format_client_config(args.print_config, port=port), indent=2))
         return
 
-    sdir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
     if args.http:
         engine = NdsEngine(state_dir=sdir, runtime_mode="http")
         cfg = engine.load_server_config()
         host = args.host or str(cfg.get("http_host", DEFAULT_HOST))
-        port = args.port if args.port is not None else int(cfg.get("http_port", default_port()))
+        if normalize_bind_host(host) is None:
+            parser.error(f"--host must be an IP address or hostname, got {host!r}")
+        port = args.port if args.port is not None else cfg["http_port"]
         bind_err = remote_bind_error(host, cfg, allow_remote=args.allow_remote)
         if bind_err:
             sys.stderr.write(f"[native-dark-selector] Error: {bind_err}\n")
@@ -3136,8 +3464,9 @@ def main() -> None:
                 "The Bearer token is sent unencrypted unless a TLS-terminating proxy or tunnel is in front.\n"
             )
         server = NdsHttpServer((host, port), engine)
+        engine.set_http_listener(True)
         sys.stderr.write(
-            f"[native-dark-selector] MCP Streamable HTTP + REST + SSE listening on http://{host}:{port}/mcp\n"
+            f"[native-dark-selector] MCP Streamable HTTP + REST + SSE listening on {engine._bound_url}/mcp\n"
         )
         sys.stderr.flush()
         try:

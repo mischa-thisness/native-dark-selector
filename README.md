@@ -263,11 +263,18 @@ The Chrome extension works with zero configuration. When using the optional MCP 
 | `allow_remote` | `NDS_MCP_ALLOW_REMOTE` (or `--allow-remote`) | `false` | Explicit opt-in for binding a non-loopback `http_host`. Transport is plain HTTP: use a TLS-terminating proxy or tunnel |
 | `http_port` | `NDS_MCP_PORT` | `18435` | HTTP bridge bind port |
 | `http_allowed_hosts` | — | `[]` | Extra exact `Host` header values to accept besides `127.0.0.1`, `localhost` and `[::1]` on the bridge port (for example the public name of a TLS reverse proxy). Requests using them always need the Bearer token |
-| `extension_id` | — | `"gahpeifhefgehkjjbnjhflncnoonkhkl"` | Chrome extension ID matched in Native Messaging `allowed_origins` |
-| `native_host_name` | — | `"com.native_dark_selector.host"` | Registered Chrome Native Messaging host identifier |
-| `auto_reload_on_bulk` | — | `false` | Default reload preference for bulk updates |
+| `extension_id` | — | `"gahpeifhefgehkjjbnjhflncnoonkhkl"` | Extension ID reported in `nds_status` (the installer's `-ExtensionId` / `--extension-id` sets the allowed origin) |
+| `auto_reload_on_bulk` | — | `false` | Default for `reload_tabs` in `nds_bulk_rules` / `POST /api/v1/rules/bulk` when the call does not pass it |
 
 *(Set `NDS_STATE_DIR` to relocate `state.json` and `config.json`, or `NDS_MCP_URL` to point stdio mode at a custom HTTP bridge URL.)*
+
+**Validation.** `config.json` is validated every time it is read, and problems are logged to the host's stderr and reported in `nds_status` under `agent_safety.config_errors` / `config_warnings`:
+
+- A file that is not valid JSON or not an object, or a wrong type for `agent_mcp_enabled`, `agent_remote_token`, `require_token_on_loopback`, `allow_remote` or `http_allowed_hosts`, **fails closed**: `/mcp` and `/api/v1/*` answer `503` until the file is fixed (`NDS_MCP_ENABLED=1` cannot override this).
+- An invalid `http_port` (not an integer from 1 to 65535), `http_host`, `extension_id` or `auto_reload_on_bulk` falls back to its default with a warning. Unknown keys are ignored with a warning; the retired `native_host_name` key is ignored silently.
+- `http_host` may be an IPv6 literal such as `"::1"`; URLs are printed with brackets (`http://[::1]:18435/mcp`).
+
+**Several browsers or profiles.** The installer registers the same host for Chrome, Edge, Brave and Chromium, and every browser profile that runs the extension starts its own host. They all share one `state.json` and one HTTP port: the first host to start owns the port, the others run sync-only (`nds_status` shows `bridge.http_listening: false`), and `state.json` mirrors whichever browser synced last. Use a single browser profile with the bridge, or give each its own `NDS_STATE_DIR` and `http_port`.
 
 ---
 

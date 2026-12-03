@@ -38,11 +38,14 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 from native_dark_mcp import (  # noqa: E402
     DEFAULT_HOST,
+    LOG,
     SERVER_VERSION,
     NdsEngine,
     NdsHttpServer,
+    configure_logging,
     default_port,
     default_state_dir,
+    http_base_url,
     remote_bind_error,
     sanitize_extension_config,
     utc_now_iso,
@@ -161,7 +164,7 @@ class NativeHostBridge:
         in_stream: BinaryIO,
         out_stream: BinaryIO,
         *,
-        server_url: str,
+        server_url: Optional[str],
     ) -> None:
         self.engine = engine
         self.in_stream = in_stream
@@ -452,6 +455,33 @@ def run_self_test() -> int:
     return 0
 
 
+def start_http_bridge(engine: NdsEngine) -> Tuple[Optional[NdsHttpServer], Optional[str]]:
+    """Bind the loopback HTTP bridge. Never raises: on failure the host runs sync only.
+
+    Returns (server or None, MCP URL or None). The bind result is recorded on the engine
+    so nds_status and hello_ack can report it.
+    """
+    cfg = engine.load_server_config()  # validated: http_host and http_port are well-formed
+    host = str(cfg.get("http_host", DEFAULT_HOST))
+    port = int(cfg.get("http_port", default_port()))
+    bind_err = remote_bind_error(host, cfg)
+    if bind_err:
+        # The browser starts this host with no flags, so fall back to loopback instead of failing.
+        LOG.warning("%s Falling back to %s.", bind_err, DEFAULT_HOST)
+        host = DEFAULT_HOST
+    try:
+        http_server = NdsHttpServer((host, port), engine)
+    except Exception as exc:  # OSError (port busy), socket.gaierror, anything else: never kill the host
+        # Another Chrome profile or standalone --http server may already own the port.
+        reason = f"{type(exc).__name__}: {exc}"
+        LOG.warning("HTTP bridge %s unavailable (%s); running sync only.", http_base_url(host, port), reason)
+        engine.set_http_listener(False, reason)
+        return None, None
+    threading.Thread(target=http_server.serve_forever, daemon=True).start()
+    engine.set_http_listener(True)
+    return http_server, f"{engine._bound_url}/mcp"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Native Dark Selector Chrome Native Messaging Host")
     parser.add_argument("--self-test", action="store_true", help="Verify Native Messaging binary framing in isolation")
@@ -463,28 +493,10 @@ def main() -> None:
         sys.exit(run_self_test())
 
     _configure_binary_stdio()
+    configure_logging()
     sdir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
     engine = NdsEngine(state_dir=sdir, runtime_mode="http")
-    cfg = engine.load_server_config()
-    host = str(cfg.get("http_host", DEFAULT_HOST))
-    port = int(cfg.get("http_port", default_port()))
-    bind_err = remote_bind_error(host, cfg)
-    if bind_err:
-        # The browser starts this host with no flags, so fall back to loopback instead of failing.
-        sys.stderr.write(f"[native-dark-selector] Notice: {bind_err} Falling back to {DEFAULT_HOST}.\n")
-        sys.stderr.flush()
-        host = DEFAULT_HOST
-
-    http_server: Optional[NdsHttpServer] = None
-    try:
-        http_server = NdsHttpServer((host, port), engine)
-        threading.Thread(target=http_server.serve_forever, daemon=True).start()
-        server_url = f"http://{host}:{port}/mcp"
-    except OSError as exc:
-        # Another Chrome profile or standalone --http server already owns the port
-        sys.stderr.write(f"[native-dark-selector] Notice: HTTP bridge port {host}:{port} unavailable ({exc}); running sync only.\n")
-        sys.stderr.flush()
-        server_url = f"http://{host}:{port}/mcp"
+    http_server, server_url = start_http_bridge(engine)
 
     bridge = NativeHostBridge(engine, sys.stdin.buffer, sys.stdout.buffer, server_url=server_url)
     try:
