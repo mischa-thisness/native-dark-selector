@@ -12,7 +12,7 @@ const vm = require("node:vm");
 
 const ROOT = path.join(__dirname, "..");
 const EXT_ID = "abcdefghijklmnopabcdefghijklmnop";
-const STORAGE_KEY = require(path.join(ROOT, "shared.js")).STORAGE_KEY;
+const STORAGE_KEY = require(path.join(ROOT, "shared.js")).LEGACY_STORAGE_KEY;
 const SHARED_SRC = fs.readFileSync(path.join(ROOT, "shared.js"), "utf8");
 const CONTENT_SRC = fs.readFileSync(path.join(ROOT, "content.js"), "utf8");
 
@@ -169,7 +169,7 @@ function makeContext(dom, initialCfg, href) {
         sendMessage() {}
       },
       storage: {
-        sync: { get: (key, cb) => cb({ [key]: cfg }) },
+        sync: { get: (_keys, cb) => cb({ [STORAGE_KEY]: cfg }) },
         onChanged: { addListener: (fn) => storageListeners.push(fn) }
       }
     }

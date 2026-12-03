@@ -55,6 +55,7 @@ Licensed under the [MIT License](LICENSE).
 - **Instant Global Pause & Cross-Device Sync:**
   - Pause/resume Chrome's native dark mode across all open tabs with `Alt+Shift+M` without relaunching Chrome.
   - Uses a deterministic RSA **public** key in `manifest.json` (Extension ID `gahpeifhefgehkjjbnjhflncnoonkhkl`; zero private key in repo) so `chrome.storage.sync` automatically syncs site rules across all your signed-in Chrome computers and Native Messaging `allowed_origins` works out of the box.
+  - Rules are stored as a small settings item (`nds_meta_v2`) plus 32 rule items (`nds_rules_v2_00`..`1f`) chosen by a hash of the hostname, so an edit rewrites one small item, and changes made within 300 ms are saved in one write (Chrome sync allows 120 writes a minute). Up to 2000 rules (about 90 KB, within Chrome's 100 KB sync quota) are accepted; a change beyond that is refused with a message instead of failing silently. Version 1.1 and earlier kept everything in one `nds_config_v1` item: it is moved to the new layout on update and then removed, and an edit an older version on another computer still writes there is merged in.
 
 ---
 

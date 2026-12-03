@@ -4,7 +4,10 @@
 
 const test = require("node:test");
 const assert = require("node:assert");
-const { STORAGE_KEY, loadBackground, settle } = require("./helpers/background-harness.js");
+const path = require("node:path");
+const { ROOT, STORAGE_KEY, loadBackground, settle, storedConfig } = require("./helpers/background-harness.js");
+
+const NDS = require(path.join(ROOT, "shared.js"));
 
 /* A worker with the bridge granted, connected and acknowledged by the host. */
 async function connectedBackground(config, options) {
@@ -37,10 +40,10 @@ test("a no-op native command does not stop the next user change from reaching th
   assert.strictEqual(res.ok, true);
   await settle();
 
-  // The user then marks a site Light in the popup, which writes chrome.storage.sync directly.
-  await bg.chrome.storage.sync.set({
-    [STORAGE_KEY]: { enabled: true, mode: "blocklist", rules: { "figma.com": "light" } }
-  });
+  // Then a change synced from another device lands in chrome.storage.sync.
+  await bg.chrome.storage.sync.set(
+    NDS.configToStorage({ enabled: true, mode: "blocklist", rules: { "figma.com": "light" } })
+  );
   await settle();
 
   const syncs = stateSyncs(port);
@@ -87,7 +90,7 @@ test("concurrent native commands are applied one at a time and keep every change
   ]);
   const results = port.posted.filter((m) => m.type === "command_result");
   assert.deepStrictEqual(results.map((r) => r.ok), [true, true, true]);
-  assert.deepStrictEqual(bg.stored.sync[STORAGE_KEY], {
+  assert.deepStrictEqual(storedConfig(bg), {
     enabled: false,
     mode: "blocklist",
     rules: { "a.com": "light", "b.com": "dark" }
@@ -101,7 +104,7 @@ test("a popup edit and a native command at the same time both survive", async ()
     port.deliver({ type: "command", reqId: "x", command: "set_site_mode", payload: { host: "agent.example", rule: "force" } })
   ]);
   assert.strictEqual(popupResp.ok, true);
-  assert.deepStrictEqual(bg.stored.sync[STORAGE_KEY].rules, { "figma.com": "light", "agent.example": "force" });
+  assert.deepStrictEqual(storedConfig(bg).rules, { "figma.com": "light", "agent.example": "force" });
 });
 
 test("UPDATE_CONFIG applies enabled, mode, rule and replace patches to the current config", async () => {
@@ -123,7 +126,7 @@ test("UPDATE_CONFIG applies enabled, mode, rule and replace patches to the curre
     POPUP_SENDER
   );
   assert.deepStrictEqual(replaced.config.rules, { "only.example": "light" });
-  assert.deepStrictEqual(bg.stored.sync[STORAGE_KEY], replaced.config);
+  assert.deepStrictEqual(storedConfig(bg), replaced.config);
 });
 
 test("UPDATE_CONFIG reports a rejected write and is refused for content scripts", async () => {
@@ -135,7 +138,7 @@ test("UPDATE_CONFIG reports a rejected write and is refused for content scripts"
   bg.control.failSyncSet = false;
   const contentSender = { id: POPUP_SENDER.id, url: "https://example.com/", tab: { id: 4, url: "https://example.com/" } };
   assert.strictEqual(await bg.send({ type: "UPDATE_CONFIG", patch: { enabled: false } }, contentSender), undefined);
-  assert.strictEqual(bg.stored.sync[STORAGE_KEY], undefined);
+  assert.deepStrictEqual(Object.keys(bg.stored.sync), [], "nothing was written");
 });
 
 const THREE_TABS = [
@@ -238,7 +241,7 @@ test("a native command over the rule limit is refused with rule_limit and writes
   assert.strictEqual(res.ok, false);
   assert.strictEqual(res.result.error, "rule_limit");
   assert.match(res.result.message, /Too many site rules \(2001\)/);
-  assert.strictEqual(Object.keys(bg.stored.sync[STORAGE_KEY].rules).length, 2000);
+  assert.strictEqual(Object.keys(storedConfig(bg).rules).length, 2000);
 });
 
 test("a write Chrome refuses is reported as storage_write_failed with a readable message", async () => {
@@ -264,5 +267,74 @@ test("a keyboard shortcut whose write fails marks the active tab instead of reje
   assert.deepStrictEqual(texts, ["!", "!"]);
   const title = bg.actionCalls.find((c) => c.method === "setTitle").details.title;
   assert.match(title, /Could not save: Storage quota exceeded/);
-  assert.deepStrictEqual(bg.stored.sync[STORAGE_KEY], { enabled: true, mode: "blocklist", rules: {} });
+  assert.deepStrictEqual(storedConfig(bg), { enabled: true, mode: "blocklist", rules: {} });
+});
+
+/* Records every chrome.storage.sync.set call the worker makes. */
+function countSyncSets(bg) {
+  const calls = [];
+  const original = bg.chrome.storage.sync.set;
+  bg.chrome.storage.sync.set = (items) => {
+    calls.push(Object.keys(items).sort());
+    return original(items);
+  };
+  return calls;
+}
+
+test("install migrates the legacy single item to the sharded layout and keeps every rule", async () => {
+  const legacy = { enabled: false, mode: "allowlist", rules: { "a.example": "dark", "b.example": "light" } };
+  const bg = loadBackground();
+  bg.stored.sync[STORAGE_KEY] = legacy;
+  await Promise.all(bg.events.onInstalled.listeners.map((fn) => fn({ reason: "update" })));
+  assert.strictEqual(bg.stored.sync[STORAGE_KEY], undefined, "the legacy item is removed");
+  assert.deepStrictEqual(bg.stored.sync[NDS.META_STORAGE_KEY], { v: 2, enabled: false, mode: "allowlist" });
+  assert.deepStrictEqual(storedConfig(bg), legacy);
+});
+
+test("a burst of native commands is written once, and an edit rewrites only its shard", async () => {
+  const { bg, port, command } = await connectedBackground({ enabled: true, mode: "blocklist", rules: { "keep.example": "dark" } });
+  await command("set_paused", { paused: false }); // migrate first
+  const sets = countSyncSets(bg);
+  const hosts = Array.from({ length: 20 }, (_, i) => `burst${i}.example`);
+  await Promise.all(
+    hosts.map((host, i) =>
+      port.deliver({ type: "command", reqId: `b${i}`, command: "set_site_mode", payload: { host, rule: "light" } })
+    )
+  );
+  const results = port.posted.filter((m) => m.type === "command_result" && m.reqId.startsWith("b"));
+  assert.strictEqual(results.length, 20);
+  assert.ok(results.every((r) => r.ok));
+  assert.strictEqual(sets.length, 1, `expected one write, got ${sets.length}`);
+  assert.ok(!sets[0].includes(NDS.META_STORAGE_KEY), "settings did not change, so meta is not rewritten");
+  assert.strictEqual(Object.keys(storedConfig(bg).rules).length, 21);
+
+  sets.length = 0;
+  await command("set_site_mode", { host: "keep.example", rule: "force" });
+  const shard = NDS.RULE_SHARD_PREFIX + NDS.ruleShardIndex("keep.example").toString(16).padStart(2, "0");
+  assert.deepStrictEqual(sets, [[shard]]);
+});
+
+test("a rule synced from another device while a write is pending is kept", async () => {
+  const { bg, command } = await connectedBackground({ enabled: true, mode: "blocklist", rules: {} });
+  await command("set_paused", { paused: false }); // migrate first
+  const pending = command("set_site_mode", { host: "local.example", rule: "light" });
+  await settle(); // staged, not yet written
+  const remote = NDS.configToStorage({ enabled: true, mode: "blocklist", rules: { "remote.example": "dark" } });
+  const shard = NDS.RULE_SHARD_PREFIX + NDS.ruleShardIndex("remote.example").toString(16).padStart(2, "0");
+  await bg.chrome.storage.sync.set({ [shard]: remote[shard] });
+  const res = await pending;
+  assert.strictEqual(res.ok, true);
+  assert.deepStrictEqual(storedConfig(bg).rules, { "local.example": "light", "remote.example": "dark" });
+});
+
+test("a legacy-item write from an older extension on another device is adopted as an edit", async () => {
+  const bg = loadBackground();
+  bg.stored.sync[STORAGE_KEY] = { enabled: true, mode: "blocklist", rules: { "a.example": "dark", "b.example": "light" } };
+  await Promise.all(bg.events.onInstalled.listeners.map((fn) => fn({ reason: "update" })));
+  assert.strictEqual(bg.stored.sync[STORAGE_KEY], undefined);
+  // The old version saw no legacy item any more and saved its own edit from the defaults.
+  await bg.chrome.storage.sync.set({ [STORAGE_KEY]: { enabled: true, mode: "blocklist", rules: { "old-device.example": "force" } } });
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.deepStrictEqual(storedConfig(bg).rules, { "a.example": "dark", "b.example": "light", "old-device.example": "force" });
+  assert.strictEqual(bg.stored.sync[STORAGE_KEY], undefined, "the legacy item is removed again");
 });

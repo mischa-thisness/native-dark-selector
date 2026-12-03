@@ -41,7 +41,8 @@ test("install registers top-frame document_start CSS for Light and Force rules",
 test("config changes re-register, pausing removes everything, and unchanged sets are left alone", async () => {
   const bg = loadBackground();
   const change = async (cfg) => {
-    for (const fn of bg.events.storageChanged.listeners) fn({ [STORAGE_KEY]: { newValue: cfg } }, "sync");
+    // As another device's change arrives: storage is written and onChanged fires.
+    await bg.chrome.storage.sync.set(NDS.configToStorage(cfg));
     await settle();
   };
   const light = { enabled: true, mode: "blocklist", rules: { "example.com": "light" } };

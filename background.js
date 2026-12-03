@@ -76,9 +76,24 @@ function getProfileId() {
   return profileIdPromise;
 }
 
+/* Config storage (layout in shared.js: a meta item plus hashed rule shards). Writes are staged
+ * in memory and written once per CONFIG_WRITE_DELAY_MS, so a burst of edits (parallel agent
+ * calls, quick popup clicks, a looping agent) costs one storage write of only the items that
+ * changed, well inside Chrome's limit of 120 sync writes a minute. */
+const CONFIG_WRITE_DELAY_MS = 300;
+let lastStoredConfig = null; // config as this worker last read it from storage or wrote it
+let pendingConfig = null; // newest staged config whose write has not finished yet
+let pendingBatch = null; // the batch waiting for its timer: { base, promise, resolve, reject }
+let configWriteChain = Promise.resolve(); // batch writes, one at a time
+
+async function loadStoredConfig() {
+  lastStoredConfig = NDS.configFromStorage(await chrome.storage.sync.get(NDS.CONFIG_STORAGE_KEYS));
+  return lastStoredConfig;
+}
+
+/* The current config: the newest staged change if a write is pending, else storage. */
 async function loadConfig() {
-  const res = await chrome.storage.sync.get(NDS.STORAGE_KEY);
-  return NDS.sanitizeConfig(res && res[NDS.STORAGE_KEY]);
+  return pendingConfig || loadStoredConfig();
 }
 
 /* An Error carrying a machine-readable code for native command results. */
@@ -92,23 +107,100 @@ function errorMessage(err) {
   return String(err && err.message ? err.message : err || "unknown error");
 }
 
-/* Writes the config. Rejects with code "rule_limit" (nothing written) when the rule set is
- * over NDS.MAX_RULES / NDS.MAX_RULES_BYTES, or "storage_write_failed" with a readable message
- * when Chrome refuses the write (quota, write rate). */
-async function saveConfig(cfg) {
+/* Stages cfg as the new config and returns { config, written }. Throws "rule_limit" at once
+ * (nothing staged) when the rule set is over NDS.MAX_RULES / NDS.MAX_RULES_BYTES. `written`
+ * resolves once the batch holding this change is in storage, or rejects with
+ * "storage_write_failed" and a readable message when Chrome refuses it (quota, write rate). */
+function stageConfig(cfg) {
   const clean = NDS.sanitizeConfig(cfg);
   const limit = NDS.ruleLimitError(clean);
   if (limit) throw configWriteError("rule_limit", limit);
-  try {
-    await chrome.storage.sync.set({ [NDS.STORAGE_KEY]: clean });
-  } catch (err) {
-    throw configWriteError(
-      "storage_write_failed",
-      NDS.describeStorageError(err, Object.keys(clean.rules).length)
-    );
+  if (!pendingBatch) {
+    const batch = { base: pendingConfig || lastStoredConfig || NDS.sanitizeConfig(null) };
+    batch.promise = new Promise((resolve, reject) => {
+      batch.resolve = resolve;
+      batch.reject = reject;
+    });
+    batch.promise.catch(() => {}); // the callers await it; a batch nobody awaits stays quiet
+    setTimeout(() => flushConfigBatch(batch), CONFIG_WRITE_DELAY_MS);
+    pendingBatch = batch;
   }
+  pendingConfig = clean;
   cachedConfig = clean;
-  return clean;
+  return { config: clean, written: pendingBatch.promise };
+}
+
+function flushConfigBatch(batch) {
+  if (pendingBatch === batch) pendingBatch = null;
+  const target = pendingConfig;
+  configWriteChain = configWriteChain.then(() => writeConfigBatch(batch, target));
+  return configWriteChain;
+}
+
+/* Writes one batch: the change from batch.base to target is applied to what storage holds now
+ * (so a rule synced from another device meanwhile is kept), and only changed items are set. */
+async function writeConfigBatch(batch, target) {
+  try {
+    const items = await chrome.storage.sync.get(NDS.CONFIG_STORAGE_KEYS);
+    const merged = NDS.rebaseConfigChange(NDS.configFromStorage(items), batch.base, target);
+    const limit = NDS.ruleLimitError(merged);
+    if (limit) throw configWriteError("rule_limit", limit);
+    const plan = NDS.planConfigWrite(items, merged);
+    if (Object.keys(plan.set).length) {
+      try {
+        await chrome.storage.sync.set(plan.set);
+      } catch (err) {
+        throw configWriteError(
+          "storage_write_failed",
+          NDS.describeStorageError(err, Object.keys(merged.rules).length)
+        );
+      }
+    }
+    if (plan.remove.length) {
+      // The legacy single item, once the v2 items hold its config; failing to drop it is harmless.
+      await chrome.storage.sync.remove(plan.remove).catch((err) => NDS.logDebug("remove legacy config", err));
+    }
+    lastStoredConfig = merged;
+    if (pendingConfig === target) {
+      pendingConfig = null;
+      cachedConfig = merged;
+    }
+    batch.resolve(merged);
+  } catch (err) {
+    // A newer batch (if any) carries only its own change and is written on its own.
+    if (pendingConfig === target) {
+      pendingConfig = null;
+      cachedConfig = null;
+    }
+    batch.reject(err && err.code ? err : configWriteError("storage_write_failed", NDS.describeStorageError(err)));
+  }
+}
+
+/* Runs task(save) in the config queue. save(cfg) stages cfg (see stageConfig) and returns the
+ * sanitized config. Resolves with the task's result once its staged write is in storage, so
+ * callers answer only after the change is saved; rejects when that write fails. The queue is
+ * released as soon as the task returns, so the next task joins the same pending write. */
+async function runConfigTask(task) {
+  let written = null;
+  const save = (cfg) => {
+    const staged = stageConfig(cfg);
+    written = staged.written;
+    return staged.config;
+  };
+  const result = await enqueueConfigTask(() => task(save));
+  if (written) await written;
+  return result;
+}
+
+/* An extension version up to 1.1 on another synced device wrote the legacy single item. Apply
+ * just its edit (oldValue -> newValue) to the current config; writing it in the v2 layout also
+ * removes the legacy item again. */
+function adoptLegacyWrite(change) {
+  const before = NDS.sanitizeConfig(change.oldValue);
+  const after = NDS.sanitizeConfig(change.newValue);
+  return runConfigTask(async (save) => save(NDS.rebaseConfigChange(await loadConfig(), before, after))).catch(
+    (err) => NDS.logDebug("adopt legacy config write", err)
+  );
 }
 
 /* A config change from a keyboard shortcut failed: nobody is waiting for a reply, so mark the
@@ -129,7 +221,7 @@ async function reportShortcutFailure(err) {
   }
 }
 
-/* Sanitized config for tab events (badges, active-tab pushes), kept current by saveConfig and
+/* Sanitized config for tab events (badges, active-tab pushes), kept current by stageConfig and
  * storage.onChanged so a tab switch or navigation does not read chrome.storage.sync each time.
  * Config writes still read storage itself (loadConfig). */
 let cachedConfig = null;
@@ -139,10 +231,10 @@ async function getCachedConfig() {
   return cachedConfig;
 }
 
-/* Native commands, keyboard shortcuts and popup edits all change the config through this queue,
- * one task at a time. Each task reads the config, changes it and writes it back; two of them
- * interleaving at an await would otherwise both start from the same old config, and the second
- * write would drop the first one's change. A failed task does not block the ones after it. */
+/* Native commands, keyboard shortcuts and popup edits all change the config through this queue
+ * (via runConfigTask), one task at a time. Each task reads the config, changes it and stages it;
+ * two of them interleaving at an await would otherwise both start from the same old config, and
+ * the second would drop the first one's change. A failed task does not block the ones after it. */
 let configQueue = Promise.resolve();
 
 function enqueueConfigTask(task) {
@@ -558,7 +650,10 @@ function pushActiveTabUpdate() {
   }, ACTIVE_TAB_PUSH_DELAY_MS);
 }
 
-async function executeNativeCommand(command, payload) {
+/* Runs one native command. Config changes are staged with save() (see runConfigTask); tab
+ * reloads are only recorded in reload.hosts, and runNativeCommand performs them once the change
+ * is in storage, so a reloaded page reads the new rules. */
+async function executeNativeCommand(command, payload, save, reload) {
   const args = payload && typeof payload === "object" ? payload : {};
   const cfg = await loadConfig();
 
@@ -592,8 +687,8 @@ async function executeNativeCommand(command, payload) {
     } else {
       nextRules[host] = rule;
     }
-    const next = await saveConfig({ ...cfg, rules: nextRules });
-    const reloadedTabs = args.reload_tabs ? await reloadMatchingTabs([host]) : 0;
+    const next = save({ ...cfg, rules: nextRules });
+    if (args.reload_tabs) reload.hosts = [host];
     const activeTab = await getActiveTabSnapshot(next);
     return {
       ok: true,
@@ -602,7 +697,7 @@ async function executeNativeCommand(command, payload) {
       resolved: NDS.resolveEffectiveAction(next, host),
       config: next,
       activeTab,
-      reloadedTabs
+      reloadedTabs: 0
     };
   }
 
@@ -614,8 +709,8 @@ async function executeNativeCommand(command, payload) {
     const existed = Object.prototype.hasOwnProperty.call(cfg.rules, host);
     const nextRules = { ...cfg.rules };
     delete nextRules[host];
-    const next = await saveConfig({ ...cfg, rules: nextRules });
-    const reloadedTabs = args.reload_tabs ? await reloadMatchingTabs([host]) : 0;
+    const next = save({ ...cfg, rules: nextRules });
+    if (args.reload_tabs) reload.hosts = [host];
     const activeTab = await getActiveTabSnapshot(next);
     return {
       ok: true,
@@ -624,7 +719,7 @@ async function executeNativeCommand(command, payload) {
       resolved: NDS.resolveEffectiveAction(next, host),
       config: next,
       activeTab,
-      reloadedTabs
+      reloadedTabs: 0
     };
   }
 
@@ -637,7 +732,7 @@ async function executeNativeCommand(command, payload) {
     if (mode !== "blocklist" && mode !== "allowlist") {
       return { ok: false, error: "invalid_mode", message: "Mode must be blocklist or allowlist." };
     }
-    const next = await saveConfig({ ...cfg, mode });
+    const next = save({ ...cfg, mode });
     const activeTab = await getActiveTabSnapshot(next);
     return { ok: true, mode, config: next, activeTab };
   }
@@ -652,7 +747,7 @@ async function executeNativeCommand(command, payload) {
       else if (action === "resume") nextEnabled = true;
       else nextEnabled = !cfg.enabled;
     }
-    const next = await saveConfig({ ...cfg, enabled: nextEnabled });
+    const next = save({ ...cfg, enabled: nextEnabled });
     const activeTab = await getActiveTabSnapshot(next);
     return { ok: true, enabled: next.enabled, paused: !next.enabled, config: next, activeTab };
   }
@@ -692,23 +787,21 @@ async function executeNativeCommand(command, payload) {
       }
     }
 
-    const next = await saveConfig({ enabled: nextEnabled, mode: nextMode, rules: nextRules });
+    const next = save({ enabled: nextEnabled, mode: nextMode, rules: nextRules });
     // Reload only hosts whose rule actually changed, for 'replace' too (never every tab).
-    const reloadedTabs = args.reload_tabs
-      ? await reloadMatchingTabs(changedRuleHosts(cfg.rules, next.rules))
-      : 0;
+    if (args.reload_tabs) reload.hosts = changedRuleHosts(cfg.rules, next.rules);
     const activeTab = await getActiveTabSnapshot(next);
-    return { ok: true, config: next, activeTab, reloadedTabs };
+    return { ok: true, config: next, activeTab, reloadedTabs: 0 };
   }
 
   if (command === "reset_rules") {
-    const next = await saveConfig({ enabled: true, mode: "blocklist", rules: {} });
+    const next = save({ enabled: true, mode: "blocklist", rules: {} });
     const activeTab = await getActiveTabSnapshot(next);
     return { ok: true, config: next, activeTab };
   }
 
   if (command === "apply_config") {
-    const next = await saveConfig(args.config || args);
+    const next = save(args.config || args);
     // reload_hosts (list): reload those hosts plus any whose rule changed against the live
     // config. The older reload_tabs flag maps to the changed hosts only. Neither reloads
     // unrelated tabs.
@@ -718,17 +811,28 @@ async function executeNativeCommand(command, payload) {
     } else if (args.reload_tabs) {
       reloadHosts = changedRuleHosts(cfg.rules, next.rules);
     }
-    const reloadedTabs = reloadHosts.length ? await reloadMatchingTabs(reloadHosts) : 0;
+    if (reloadHosts.length) reload.hosts = reloadHosts;
     const activeTab = await getActiveTabSnapshot(next);
-    return { ok: true, config: next, activeTab, reloadedTabs };
+    return { ok: true, config: next, activeTab, reloadedTabs: 0 };
   }
 
   if (command === "reload_matching_tabs") {
-    const reloadedTabs = await reloadMatchingTabs(args.hosts || []);
-    return { ok: true, reloadedTabs };
+    reload.hosts = Array.isArray(args.hosts) ? args.hosts : [];
+    return { ok: true, reloadedTabs: 0 };
   }
 
   return { ok: false, error: "unknown_command", command };
+}
+
+/* executeNativeCommand in the config queue; answers once its change is saved, then reloads the
+ * tabs it asked for. Rejects (rule_limit, storage_write_failed) when the change was not saved. */
+async function runNativeCommand(command, payload) {
+  const reload = { hosts: null };
+  const result = await runConfigTask((save) => executeNativeCommand(command, payload, save, reload));
+  if (reload.hosts && result && result.ok !== false) {
+    result.reloadedTabs = await reloadMatchingTabs(reload.hosts);
+  }
+  return result;
 }
 
 function scheduleBridgeReconnect() {
@@ -903,7 +1007,7 @@ function connectNativeBridge(forceRetry) {
       if (msg.type === "command") {
         try {
           // Commands arrive concurrently (parallel agent tool calls); run them one at a time.
-          const result = await enqueueConfigTask(() => executeNativeCommand(msg.command, msg.payload));
+          const result = await runNativeCommand(msg.command, msg.payload);
           postToNative({
             type: "command_result",
             reqId: msg.reqId,
@@ -1068,16 +1172,16 @@ chrome.permissions.onRemoved.addListener((perms) => {
  * ------------------------------------------------------------------------- */
 
 chrome.runtime.onInstalled.addListener(async () => {
-  const cfg = await enqueueConfigTask(async () => {
-    const loaded = await loadConfig();
-    try {
-      return await saveConfig(loaded);
-    } catch (err) {
-      // Still register styles and refresh tabs from what is stored.
-      NDS.logDebug("onInstalled save", err);
-      return loaded;
-    }
-  });
+  // Re-saving the stored config writes it in the current layout (migrating the legacy single
+  // item of versions up to 1.1); the rules themselves do not change.
+  let cfg;
+  try {
+    cfg = await runConfigTask(async (save) => save(await loadConfig()));
+  } catch (err) {
+    // Still register styles and refresh tabs from what is stored.
+    NDS.logDebug("onInstalled save", err);
+    cfg = await loadStoredConfig().catch(() => NDS.sanitizeConfig(null));
+  }
   await Promise.all([syncStaticStyles(cfg), broadcastAndRefreshAllTabs(cfg)]);
   startNativeBridge(true);
 });
@@ -1091,9 +1195,28 @@ chrome.runtime.onStartup.addListener(async () => {
 });
 
 chrome.storage.onChanged.addListener(async (changes, areaName) => {
-  if (areaName !== "sync" || !changes[NDS.STORAGE_KEY]) return;
-  const cfg = NDS.sanitizeConfig(changes[NDS.STORAGE_KEY].newValue);
-  cachedConfig = cfg;
+  if (areaName !== "sync" || !NDS.storageChangeTouchesConfig(changes)) return;
+  // An event names only the items that changed; read the whole config.
+  let items;
+  try {
+    items = await chrome.storage.sync.get(NDS.CONFIG_STORAGE_KEYS);
+  } catch (err) {
+    NDS.logDebug("storage.onChanged read", err);
+    return;
+  }
+  const legacy = changes[NDS.LEGACY_STORAGE_KEY];
+  if (legacy && legacy.newValue !== undefined) adoptLegacyWrite(legacy);
+  const hasMeta = items[NDS.META_STORAGE_KEY] !== undefined;
+  if (hasMeta && Object.keys(changes).every((key) => key === NDS.LEGACY_STORAGE_KEY)) {
+    // Only the legacy item changed (removed after migration, or about to be adopted): the
+    // config in the v2 items is unchanged.
+    return;
+  }
+  const cfg = NDS.configFromStorage(items);
+  if (!pendingConfig) {
+    lastStoredConfig = cfg;
+    cachedConfig = cfg;
+  }
   // Every change is reported, including the ones a native command just wrote: the host ingests
   // an identical config harmlessly, and Chrome fires no event for a write that changed nothing,
   // so there is no echo to suppress. Content scripts apply the change from their own
@@ -1101,7 +1224,7 @@ chrome.storage.onChanged.addListener(async (changes, areaName) => {
   await Promise.all([
     syncStaticStyles(cfg),
     pushStateSync(cfg, "storage_sync_changed"),
-    refreshActiveTabBadges(cfg)
+    refreshActiveTabBadges(pendingConfig || cfg)
   ]);
 });
 
@@ -1133,19 +1256,19 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 chrome.commands.onCommand.addListener((command) => {
   if (command === "toggle-global") {
-    return enqueueConfigTask(async () => {
+    return runConfigTask(async (save) => {
       const cfg = await loadConfig();
-      await saveConfig({ ...cfg, enabled: !cfg.enabled });
+      save({ ...cfg, enabled: !cfg.enabled });
     }).catch(reportShortcutFailure);
   }
 
   if (command === "toggle-site") {
-    return enqueueConfigTask(async () => {
+    return runConfigTask(async (save) => {
       const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
       if (!tab || NDS.isProtectedUrl(tab.url || "")) return;
       const host = NDS.normalizeHost(tab.url || "");
       if (!host) return;
-      await saveConfig(NDS.computeToggledRule(await loadConfig(), host));
+      save(NDS.computeToggledRule(await loadConfig(), host));
     }).catch(reportShortcutFailure);
   }
   return undefined;
@@ -1209,7 +1332,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "UPDATE_CONFIG") {
     // Popup edits go through the same queue as native commands, applied to the config as it
     // is now (not to the popup's possibly older copy).
-    enqueueConfigTask(async () => saveConfig(applyConfigPatch(await loadConfig(), msg.patch))).then(
+    runConfigTask(async (save) => save(applyConfigPatch(await loadConfig(), msg.patch))).then(
       (config) => sendResponse({ ok: true, config }),
       (err) => sendResponse({ ok: false, error: errorMessage(err) })
     );

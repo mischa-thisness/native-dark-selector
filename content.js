@@ -402,10 +402,12 @@
     }
   }
 
-  // 1. Initial load from chrome.storage.sync (fast path at document_start)
-  chrome.storage.sync.get(NDS.STORAGE_KEY, (res) => {
+  // 1. Initial load from chrome.storage.sync (fast path at document_start). The mirror keeps
+  //    the config items so a later onChanged, which names only the changed items, needs no read.
+  const configMirror = NDS.createConfigMirror();
+  chrome.storage.sync.get(NDS.CONFIG_STORAGE_KEYS, (res) => {
     if (chrome.runtime.lastError || !isLive()) return;
-    const cfg = NDS.sanitizeConfig(res && res[NDS.STORAGE_KEY]);
+    const cfg = configMirror.load(res);
     if (window.top === window) {
       // Registered sheets go to top-level pages only, matched on this page's own host.
       const { action } = NDS.resolveEffectiveAction(cfg, NDS.normalizeHost(location.href));
@@ -430,9 +432,9 @@
 
   // 3. Live sync whenever settings change in popup, keyboard shortcut, or peer machine Chrome Sync
   chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== "sync" || !changes[NDS.STORAGE_KEY] || !isLive()) return;
-    const cfg = NDS.sanitizeConfig(changes[NDS.STORAGE_KEY].newValue);
-    applyFromConfig(cfg);
+    if (areaName !== "sync" || !isLive()) return;
+    const cfg = configMirror.update(changes);
+    if (cfg) applyFromConfig(cfg);
   });
 
   // 4. Direct message channel from popup / service worker for instant zero-latency updates & inspection

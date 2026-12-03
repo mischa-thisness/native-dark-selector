@@ -9,7 +9,10 @@ const vm = require("node:vm");
 const ROOT = path.join(__dirname, "..", "..");
 const EXT_ID = "abcdefghijklmnopabcdefghijklmnop";
 const EXT_ORIGIN = `chrome-extension://${EXT_ID}/`;
-const STORAGE_KEY = require(path.join(ROOT, "shared.js")).STORAGE_KEY;
+const NDS = require(path.join(ROOT, "shared.js"));
+// Tests seed stored configs in the legacy single-item layout (versions up to 1.1), which the
+// worker reads and migrates on its first write; storedConfig() reads either layout.
+const STORAGE_KEY = NDS.LEGACY_STORAGE_KEY;
 
 function makeEvent() {
   const listeners = [];
@@ -57,8 +60,14 @@ function loadBackground(options) {
 
   function storageArea(name) {
     return {
-      async get(key) {
-        return key in stored[name] ? { [key]: JSON.parse(JSON.stringify(stored[name][key])) } : {};
+      // A key, a list of keys, or null for everything, like chrome.storage.
+      async get(keys) {
+        const wanted = keys === null || keys === undefined ? Object.keys(stored[name]) : [].concat(keys);
+        const out = {};
+        for (const key of wanted) {
+          if (key in stored[name]) out[key] = JSON.parse(JSON.stringify(stored[name][key]));
+        }
+        return out;
       },
       async set(obj) {
         if (name === "sync" && control.failSyncSet) {
@@ -80,8 +89,17 @@ function loadBackground(options) {
           }, 0);
         }
       },
-      async remove(key) {
-        delete stored[name][key];
+      async remove(keys) {
+        const changes = {};
+        for (const key of [].concat(keys)) {
+          if (key in stored[name]) changes[key] = { oldValue: stored[name][key] };
+          delete stored[name][key];
+        }
+        if (Object.keys(changes).length) {
+          setTimeout(() => {
+            for (const fn of events.storageChanged.listeners) fn(changes, name);
+          }, 0);
+        }
       }
     };
   }
@@ -280,4 +298,9 @@ function settle() {
   return new Promise((resolve) => setTimeout(resolve, 10));
 }
 
-module.exports = { ROOT, EXT_ID, EXT_ORIGIN, STORAGE_KEY, loadBackground, settle };
+/* The config chrome.storage.sync holds for a loaded worker, in either layout. */
+function storedConfig(bg) {
+  return NDS.configFromStorage(bg.stored.sync);
+}
+
+module.exports = { ROOT, EXT_ID, EXT_ORIGIN, STORAGE_KEY, loadBackground, settle, storedConfig };

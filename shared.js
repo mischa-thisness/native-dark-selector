@@ -4,7 +4,15 @@
 (function (root) {
   "use strict";
 
-  const STORAGE_KEY = "nds_config_v1";
+  /* chrome.storage.sync layout (v2). A small meta item holds { v, enabled, mode }; the rules are
+   * spread over RULE_SHARD_COUNT items by a hash of the hostname, so an edit rewrites one small
+   * item instead of the whole rule map, and no single item nears Chrome's 8 KB per-item cap.
+   * Versions up to 1.1 kept the whole config in LEGACY_STORAGE_KEY; it is still read while no
+   * meta item exists, and the service worker migrates it (see background.js). */
+  const LEGACY_STORAGE_KEY = "nds_config_v1";
+  const META_STORAGE_KEY = "nds_meta_v2";
+  const RULE_SHARD_PREFIX = "nds_rules_v2_";
+  const RULE_SHARD_COUNT = 32;
 
   const DEFAULT_CONFIG = Object.freeze({
     enabled: true,
@@ -165,6 +173,134 @@
 
   function isPlainObject(value) {
     return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  }
+
+  /* ---- Storage layout helpers (see LEGACY_STORAGE_KEY / META_STORAGE_KEY above) ---- */
+
+  /* "nds_rules_v2_00" .. "nds_rules_v2_1f". */
+  function ruleShardKey(index) {
+    return RULE_SHARD_PREFIX + index.toString(16).padStart(2, "0");
+  }
+
+  const RULE_SHARD_KEYS = Object.freeze(Array.from({ length: RULE_SHARD_COUNT }, (_, i) => ruleShardKey(i)));
+  const CONFIG_STORAGE_KEYS = Object.freeze([META_STORAGE_KEY, ...RULE_SHARD_KEYS, LEGACY_STORAGE_KEY]);
+  const CONFIG_KEY_SET = new Set(CONFIG_STORAGE_KEYS);
+
+  /* Shard of a hostname: FNV-1a (32-bit) of its characters, modulo RULE_SHARD_COUNT. */
+  function ruleShardIndex(host) {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < host.length; i++) {
+      hash ^= host.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash % RULE_SHARD_COUNT;
+  }
+
+  function isConfigStorageKey(key) {
+    return CONFIG_KEY_SET.has(key);
+  }
+
+  /* True when a storage.onChanged `changes` object touches any config item. */
+  function storageChangeTouchesConfig(changes) {
+    return Boolean(changes) && Object.keys(changes).some(isConfigStorageKey);
+  }
+
+  /* The config held by storage items (a chrome.storage.sync.get result): the v2 layout when
+   * its meta item exists, otherwise the legacy single item, otherwise the default. */
+  function configFromStorage(items) {
+    const all = isPlainObject(items) ? items : {};
+    const meta = all[META_STORAGE_KEY];
+    if (!isPlainObject(meta)) return sanitizeConfig(all[LEGACY_STORAGE_KEY]);
+    const rules = {};
+    for (const key of RULE_SHARD_KEYS) {
+      const shard = all[key];
+      if (!isPlainObject(shard)) continue;
+      for (const [host, rule] of Object.entries(shard)) rules[host] = rule;
+    }
+    return sanitizeConfig({ enabled: meta.enabled, mode: meta.mode, rules });
+  }
+
+  /* The full v2 item set for a config: the meta item and every shard (empty shards as {}). */
+  function configToStorage(config) {
+    const cfg = sanitizeConfig(config);
+    const items = { [META_STORAGE_KEY]: { v: 2, enabled: cfg.enabled, mode: cfg.mode } };
+    for (const key of RULE_SHARD_KEYS) items[key] = {};
+    for (const host of Object.keys(cfg.rules).sort()) {
+      items[RULE_SHARD_KEYS[ruleShardIndex(host)]][host] = cfg.rules[host];
+    }
+    return items;
+  }
+
+  /* What to write so that storage `items` hold `config`: { set, remove }. Only items whose
+   * value changes are set (an empty shard that does not exist yet is not created), and the
+   * legacy item is removed once the v2 items hold the config. Set before remove. */
+  function planConfigWrite(items, config) {
+    const current = isPlainObject(items) ? items : {};
+    const desired = configToStorage(config);
+    const set = {};
+    for (const [key, value] of Object.entries(desired)) {
+      const existing = current[key];
+      if (existing === undefined && key !== META_STORAGE_KEY && Object.keys(value).length === 0) continue;
+      if (JSON.stringify(existing) !== JSON.stringify(value)) set[key] = value;
+    }
+    const remove = current[LEGACY_STORAGE_KEY] !== undefined ? [LEGACY_STORAGE_KEY] : [];
+    return { set, remove };
+  }
+
+  /* Applies the change from `base` to `target` (settings and rules that differ between them)
+   * onto `current`, so edits staged against an older copy keep changes made meanwhile by
+   * another device or an older extension version. All three are sanitized configs. */
+  function rebaseConfigChange(current, base, target) {
+    const cur = sanitizeConfig(current);
+    const from = sanitizeConfig(base);
+    const to = sanitizeConfig(target);
+    const out = { enabled: cur.enabled, mode: cur.mode, rules: { ...cur.rules } };
+    if (to.enabled !== from.enabled) out.enabled = to.enabled;
+    if (to.mode !== from.mode) out.mode = to.mode;
+    const own = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+    for (const host of new Set([...Object.keys(from.rules), ...Object.keys(to.rules)])) {
+      const before = own(from.rules, host) ? from.rules[host] : undefined;
+      const after = own(to.rules, host) ? to.rules[host] : undefined;
+      if (before === after) continue;
+      if (after === undefined) delete out.rules[host];
+      else out.rules[host] = after;
+    }
+    return sanitizeConfig(out);
+  }
+
+  /* A local copy of the config items for pages that follow storage.onChanged (popup, content
+   * scripts): an event carries only the items that changed, so the copy is needed to rebuild
+   * the whole config without reading storage again. Changes that arrive before the initial
+   * read are kept and applied on top of it. */
+  function createConfigMirror() {
+    let items = null;
+    let early = [];
+    function applyChange(target, key, change) {
+      if (change && change.newValue !== undefined) target[key] = change.newValue;
+      else delete target[key];
+    }
+    return {
+      /* Initial read (a storage get result). Returns the config. */
+      load(stored) {
+        items = {};
+        const all = isPlainObject(stored) ? stored : {};
+        for (const key of CONFIG_STORAGE_KEYS) if (all[key] !== undefined) items[key] = all[key];
+        for (const [key, change] of early) applyChange(items, key, change);
+        early = [];
+        return configFromStorage(items);
+      },
+      /* A sync-area onChanged event. Returns the new config, or null when no config item
+       * changed or the initial read has not arrived yet. */
+      update(changes) {
+        if (!storageChangeTouchesConfig(changes)) return null;
+        for (const [key, change] of Object.entries(changes)) {
+          if (!isConfigStorageKey(key)) continue;
+          if (items) applyChange(items, key, change);
+          else early.push([key, change]);
+        }
+        return items ? configFromStorage(items) : null;
+      }
+    };
   }
 
   /**
@@ -372,7 +508,19 @@
   }
 
   const api = {
-    STORAGE_KEY,
+    LEGACY_STORAGE_KEY,
+    META_STORAGE_KEY,
+    RULE_SHARD_PREFIX,
+    RULE_SHARD_COUNT,
+    CONFIG_STORAGE_KEYS,
+    ruleShardIndex,
+    isConfigStorageKey,
+    storageChangeTouchesConfig,
+    configFromStorage,
+    configToStorage,
+    planConfigWrite,
+    rebaseConfigChange,
+    createConfigMirror,
     DEFAULT_CONFIG,
     PROTECTED_HOSTS,
     normalizeHost,

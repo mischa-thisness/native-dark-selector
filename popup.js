@@ -25,17 +25,20 @@
   let activeTab = null;
   let activeHost = null;
   let activeProtected = true;
+  // Config items as last read or changed, so a storage.onChanged event (which names only the
+  // changed items) rebuilds the whole config without another read.
+  const configMirror = NDS.createConfigMirror();
 
   async function loadState() {
     const [tabs, stored] = await Promise.all([
       chrome.tabs.query({ active: true, currentWindow: true }),
-      chrome.storage.sync.get(NDS.STORAGE_KEY)
+      chrome.storage.sync.get(NDS.CONFIG_STORAGE_KEYS)
     ]);
     activeTab = tabs[0] || null;
     const url = activeTab ? activeTab.url || "" : "";
     activeProtected = NDS.isProtectedUrl(url);
     activeHost = activeProtected ? null : NDS.normalizeHost(url);
-    config = NDS.sanitizeConfig(stored && stored[NDS.STORAGE_KEY]);
+    config = configMirror.load(stored);
     render();
   }
 
@@ -392,8 +395,10 @@
   }
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== "sync" || !changes[NDS.STORAGE_KEY]) return;
-    config = NDS.sanitizeConfig(changes[NDS.STORAGE_KEY].newValue);
+    if (areaName !== "sync") return;
+    const next = configMirror.update(changes);
+    if (!next) return;
+    config = next;
     render();
   });
 

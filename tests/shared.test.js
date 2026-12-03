@@ -244,3 +244,92 @@ test("describeStorageError names quota and write-rate failures", () => {
   assert.match(NDS.describeStorageError(new Error("MAX_WRITE_OPERATIONS_PER_MINUTE quota exceeded")), /write limit reached/);
   assert.strictEqual(NDS.describeStorageError("boom"), "boom");
 });
+
+test("the v2 storage layout round-trips and puts each rule in its hash shard", () => {
+  const cfg = { enabled: false, mode: "allowlist", rules: { "a.example": "dark", "b.example": "light", "c.example": "force" } };
+  const items = NDS.configToStorage(cfg);
+  assert.strictEqual(Object.keys(items).length, 1 + NDS.RULE_SHARD_COUNT);
+  assert.deepStrictEqual(items[NDS.META_STORAGE_KEY], { v: 2, enabled: false, mode: "allowlist" });
+  for (const host of Object.keys(cfg.rules)) {
+    const key = NDS.RULE_SHARD_PREFIX + NDS.ruleShardIndex(host).toString(16).padStart(2, "0");
+    assert.strictEqual(items[key][host], cfg.rules[host]);
+  }
+  assert.deepStrictEqual(NDS.configFromStorage(items), cfg);
+  assert.ok(Object.keys(items).every(NDS.isConfigStorageKey));
+});
+
+test("configFromStorage reads the legacy item only while no meta item exists", () => {
+  const legacy = { enabled: true, mode: "blocklist", rules: { "old.example": "light" } };
+  assert.deepStrictEqual(NDS.configFromStorage({ [NDS.LEGACY_STORAGE_KEY]: legacy }), legacy);
+  const both = { ...NDS.configToStorage({ enabled: true, mode: "blocklist", rules: {} }), [NDS.LEGACY_STORAGE_KEY]: legacy };
+  assert.deepStrictEqual(NDS.configFromStorage(both).rules, {});
+  assert.deepStrictEqual(NDS.configFromStorage({}), { enabled: true, mode: "blocklist", rules: {} });
+  assert.deepStrictEqual(NDS.configFromStorage(null), { enabled: true, mode: "blocklist", rules: {} });
+});
+
+test("planConfigWrite sets only changed items and drops the legacy item after migrating", () => {
+  const legacy = { enabled: true, mode: "blocklist", rules: { "old.example": "light" } };
+  const migrate = NDS.planConfigWrite({ [NDS.LEGACY_STORAGE_KEY]: legacy }, legacy);
+  assert.deepStrictEqual(Object.keys(migrate.set).length, 2, "meta and the one non-empty shard");
+  assert.deepStrictEqual(migrate.remove, [NDS.LEGACY_STORAGE_KEY]);
+
+  const items = NDS.configToStorage({ enabled: true, mode: "blocklist", rules: { "a.example": "dark", "b.example": "light" } });
+  assert.deepStrictEqual(NDS.planConfigWrite(items, NDS.configFromStorage(items)), { set: {}, remove: [] });
+  const edit = NDS.planConfigWrite(items, { enabled: true, mode: "blocklist", rules: { "a.example": "force", "b.example": "light" } });
+  assert.deepStrictEqual(Object.keys(edit.set), [NDS.RULE_SHARD_PREFIX + NDS.ruleShardIndex("a.example").toString(16).padStart(2, "0")]);
+  const pause = NDS.planConfigWrite(items, { enabled: false, mode: "blocklist", rules: NDS.configFromStorage(items).rules });
+  assert.deepStrictEqual(Object.keys(pause.set), [NDS.META_STORAGE_KEY]);
+});
+
+function assertFitsSyncQuota(rules) {
+  assert.strictEqual(NDS.ruleLimitError({ rules }), null);
+  const items = NDS.configToStorage({ rules });
+  let total = 0;
+  for (const [key, value] of Object.entries(items)) {
+    const size = key.length + JSON.stringify(value).length;
+    assert.ok(size < 8192, `${key} is ${size} bytes`);
+    total += size;
+  }
+  assert.ok(total < 102400, `total ${total} bytes`);
+}
+
+test("rule sets within MAX_RULES and MAX_RULES_BYTES fit Chrome's per-item and total sync quotas", () => {
+  const typical = {};
+  for (let i = 0; i < NDS.MAX_RULES; i++) typical[`site-${i}.example.com`] = ["light", "dark", "force"][i % 3];
+  assertFitsSyncQuota(typical);
+  // Long hostnames up to the byte budget.
+  const long = {};
+  for (let i = 0; NDS.rulesStorageBytes(long) < NDS.MAX_RULES_BYTES - 200; i++) {
+    long[`${i}-${"a".repeat(50)}.${"b".repeat(50)}.example`] = "light";
+  }
+  assertFitsSyncQuota(long);
+});
+
+test("rebaseConfigChange applies only the staged edit on top of newer storage", () => {
+  const base = { enabled: true, mode: "blocklist", rules: { "a.example": "dark", "gone.example": "light" } };
+  const target = { enabled: false, mode: "blocklist", rules: { "a.example": "force", "new.example": "light" } };
+  const current = { enabled: true, mode: "allowlist", rules: { "a.example": "dark", "gone.example": "light", "remote.example": "dark" } };
+  assert.deepStrictEqual(NDS.rebaseConfigChange(current, base, target), {
+    enabled: false,
+    mode: "allowlist",
+    rules: { "a.example": "force", "remote.example": "dark", "new.example": "light" }
+  });
+});
+
+test("createConfigMirror rebuilds the config from partial onChanged events, early ones included", () => {
+  const mirror = NDS.createConfigMirror();
+  const items = NDS.configToStorage({ enabled: true, mode: "blocklist", rules: { "a.example": "dark" } });
+  const shardA = NDS.RULE_SHARD_PREFIX + NDS.ruleShardIndex("a.example").toString(16).padStart(2, "0");
+  // Arrives before the initial read: kept and applied on top of it.
+  assert.strictEqual(mirror.update({ [NDS.META_STORAGE_KEY]: { newValue: { v: 2, enabled: false, mode: "blocklist" } } }), null);
+  assert.deepStrictEqual(mirror.load(items), { enabled: false, mode: "blocklist", rules: { "a.example": "dark" } });
+  assert.strictEqual(mirror.update({ nds_debug: { newValue: true } }), null, "unrelated keys are ignored");
+  assert.deepStrictEqual(mirror.update({ [shardA]: { oldValue: items[shardA], newValue: {} } }).rules, {});
+  // Migration from the legacy item: meta and shards appear, then the legacy item goes away.
+  const legacyMirror = NDS.createConfigMirror();
+  const legacy = { enabled: true, mode: "blocklist", rules: { "old.example": "light" } };
+  assert.deepStrictEqual(legacyMirror.load({ [NDS.LEGACY_STORAGE_KEY]: legacy }), legacy);
+  const v2 = NDS.configToStorage(legacy);
+  assert.deepStrictEqual(legacyMirror.update(Object.fromEntries(Object.entries(v2).map(([k, v]) => [k, { newValue: v }]))), legacy);
+  assert.deepStrictEqual(legacyMirror.update({ [NDS.LEGACY_STORAGE_KEY]: { oldValue: legacy } }), legacy);
+});
