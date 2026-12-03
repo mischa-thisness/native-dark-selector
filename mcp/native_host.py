@@ -20,6 +20,7 @@ Responsibilities:
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import hmac
 import importlib.util
@@ -121,6 +122,7 @@ from native_dark_mcp import (  # noqa: E402
     NdsEngine,
     NdsHttpServer,
     StateFileError,
+    _ACTIVE_TAB_UNSET,
     atomic_write_json,
     clean_profile_id,
     configure_logging,
@@ -293,6 +295,9 @@ class NativeHostBridge:
         self._write_lock = threading.Lock()
         self._pending_lock = threading.Lock()
         self._pending: Dict[str, Tuple[threading.Event, Dict[str, Any]]] = {}
+        # Requests that timed out (most recent last). A late command_result for one of them still
+        # carries Chrome's config, which is applied like a state_sync instead of being dropped.
+        self._timed_out: "collections.deque[str]" = collections.deque(maxlen=32)
         self._connected = False
         # Serializes hello_ack with report_http_state so a late bind is never lost.
         self._http_state_lock = threading.Lock()
@@ -348,8 +353,12 @@ class NativeHostBridge:
 
         if not ev.wait(timeout):
             with self._pending_lock:
-                self._pending.pop(req_id, None)
-            return False, {"ok": False, "error": "chrome_command_timeout", "command": command}
+                # False when the reply landed between the wait and the lock: use it below.
+                still_pending = self._pending.pop(req_id, None) is not None
+                if still_pending:
+                    self._timed_out.append(req_id)
+            if still_pending:
+                return False, {"ok": False, "error": "chrome_command_timeout", "command": command}
 
         ok = bool(holder.get("ok", False))
         res = holder.get("result")
@@ -450,7 +459,7 @@ class NativeHostBridge:
             elif isinstance(msg.get("config"), dict):
                 self.engine.ingest_chrome_sync(
                     msg["config"],
-                    active_tab=msg.get("activeTab"),
+                    active_tab=msg["activeTab"] if "activeTab" in msg else _ACTIVE_TAB_UNSET,
                     extension_version=msg.get("extensionVersion"),
                     reason=str(msg.get("reason", "chrome_sync")),
                 )
@@ -482,11 +491,26 @@ class NativeHostBridge:
             req_id = str(msg.get("reqId", ""))
             with self._pending_lock:
                 pair = self._pending.pop(req_id, None)
-            if pair is not None:
-                ev, holder = pair
-                holder["ok"] = bool(msg.get("ok", False))
-                holder["result"] = msg.get("result")
-                ev.set()
+                if pair is not None:
+                    ev, holder = pair
+                    holder["ok"] = bool(msg.get("ok", False))
+                    holder["result"] = msg.get("result")
+                    ev.set()
+                    return
+                late = req_id in self._timed_out
+                if late:
+                    self._timed_out.remove(req_id)
+            result = msg.get("result")
+            if late and isinstance(result, dict) and isinstance(result.get("config"), dict):
+                # The tool call already gave up; keep Chrome's resulting config all the same.
+                late_sync: Dict[str, Any] = {
+                    "type": "state_sync",
+                    "reason": "late_command_result",
+                    "config": result["config"],
+                }
+                if "activeTab" in result:
+                    late_sync["activeTab"] = result["activeTab"]
+                self._sync_queue.put(late_sync)
             return
 
         if mtype == "ping":
@@ -831,6 +855,38 @@ def run_self_test() -> int:
             for fh in (l_c2h_r, l_h2c_r, l_h2c_w):
                 fh.close()
         print("[PASS] A state_sync during a pending tool call is applied after it; the read loop never waits")
+
+        # 2a'. A command_result that arrives after the timeout is not dropped: its config is
+        #      applied like a state_sync (and keeps the active tab when it carries none).
+        with tempfile.TemporaryDirectory(prefix="nds-native-host-late-") as late_tmp:
+            late_engine = NdsEngine(state_dir=Path(late_tmp), runtime_mode="http")
+            t_c2h_r_fd, t_c2h_w_fd = os.pipe()
+            t_h2c_r_fd, t_h2c_w_fd = os.pipe()
+            t_c2h_r = os.fdopen(t_c2h_r_fd, "rb")
+            t_c2h_w = os.fdopen(t_c2h_w_fd, "wb")
+            t_h2c_r = os.fdopen(t_h2c_r_fd, "rb")
+            t_h2c_w = os.fdopen(t_h2c_w_fd, "wb")
+            late_bridge = NativeHostBridge(late_engine, t_c2h_r, t_h2c_w, server_url=None)
+            late_loop = threading.Thread(target=late_bridge.run_loop, daemon=True)
+            late_loop.start()
+            t_lock = threading.Lock()
+            write_native_message(t_c2h_w, t_lock, dict(hello, profileId="eeeeeeee-profile-e"))
+            assert (read_native_message(t_h2c_r) or {}).get("type") == "hello_ack"
+            ok_t, res_t = late_bridge.send_command("set_site_mode", {"host": "late.example", "rule": "dark"}, timeout=0.2)
+            assert not ok_t and res_t.get("error") == "chrome_command_timeout", res_t
+            late_cmd = read_native_message(t_h2c_r)
+            late_cfg = {"enabled": True, "mode": "blocklist", "rules": {"docs.google.com": "light", "late.example": "dark"}}
+            write_native_message(
+                t_c2h_w,
+                t_lock,
+                {"type": "command_result", "reqId": late_cmd["reqId"], "ok": True, "result": {"ok": True, "config": late_cfg}},
+            )
+            t_c2h_w.close()
+            late_loop.join(timeout=5.0)
+            assert late_engine.load_state()["rules"] == late_cfg["rules"], late_engine.load_state()["rules"]
+            for fh in (t_c2h_r, t_h2c_r, t_h2c_w):
+                fh.close()
+        print("[PASS] A late command_result is applied as a state_sync instead of being dropped")
 
         # 2b. Caller origin check (argv[1] from Chrome) against the configured extension ID
         good_id, other_id = "a" * 32, "b" * 32

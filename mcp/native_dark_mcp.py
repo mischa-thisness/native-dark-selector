@@ -1048,6 +1048,13 @@ BULK_REMOVE_CONFIRM_THRESHOLD = 10
 
 MUTATING_TOOLS = frozenset(t["name"] for t in TOOLS_SPEC if not t["annotations"]["readOnlyHint"])
 
+# How a write sent to Chrome ended (see NdsEngine._chrome_write). The command never reached
+# Chrome, or the bridge went away: the change is kept in state.json as an offline edit.
+BRIDGE_OFFLINE_ERRORS = frozenset({"chrome_not_connected", "chrome_write_failed", "chrome_disconnected"})
+# Chrome did not answer: it may or may not have applied the change. Nothing is saved, and the
+# next write first refreshes from Chrome. Any other error is Chrome refusing the change.
+BRIDGE_UNKNOWN_ERRORS = frozenset({"chrome_command_timeout", "bridge_error"})
+
 RESOURCES_SPEC: List[Dict[str, Any]] = [
     {
         "uri": "nds://status",
@@ -1388,6 +1395,9 @@ class NdsEngine:
         self.http_listening: Optional[bool] = None
         self.http_error: Optional[str] = None
         self.last_bridge_error: Optional[Dict[str, str]] = None
+        # A write timed out: Chrome may or may not have applied it, so the next write pulls
+        # Chrome's config first (refresh_from_chrome clears this).
+        self._chrome_state_unknown = False
         self._last_state_error: Optional[str] = None
         self._last_config_report: Optional[Tuple[Tuple[str, ...], Tuple[str, ...]]] = None
         # Last active-tab snapshot from the extension. Memory only: never written to state.json.
@@ -1802,6 +1812,52 @@ class NdsEngine:
             LOG.warning("Bridge command %s failed: %s", command, self.last_bridge_error["error"])
         return ok, resp
 
+    def _chrome_write(self, command: str, payload: Dict[str, Any]) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Send one mutating command to Chrome and classify the outcome.
+
+        "synced": Chrome applied it (resp is its result). "offline": no bridge, or the command
+        never reached Chrome; the caller saves the change locally for the next hello.
+        "rejected": Chrome refused it (resp carries Chrome's error); nothing may be saved.
+        "unknown": no answer in time; Chrome may have applied it, so nothing is saved and the
+        next write refreshes from Chrome first.
+        """
+        if not self.is_bridge_connected() or self._bridge_callback is None:
+            return "offline", None
+        ok, resp = self._dispatch_chrome(command, payload)
+        if ok and isinstance(resp, dict) and resp.get("ok"):
+            return "synced", resp
+        err = str(resp.get("error") or "") if isinstance(resp, dict) else ""
+        if err in BRIDGE_OFFLINE_ERRORS:
+            return "offline", resp
+        if err in BRIDGE_UNKNOWN_ERRORS:
+            self._chrome_state_unknown = True
+            return "unknown", resp
+        return "rejected", resp
+
+    @staticmethod
+    def _chrome_failure(outcome: str, command: str, resp: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Tool reply for a write Chrome refused ("rejected") or did not confirm ("unknown")."""
+        r = resp if isinstance(resp, dict) else {}
+        err = str(r.get("error") or "")
+        if outcome == "unknown":
+            return {
+                "ok": False,
+                "error": err or "chrome_command_timeout",
+                "command": command,
+                "chrome_synced": False,
+                "applied": "unknown",
+                "message": "Chrome did not confirm the change in time; it may or may not have been applied. "
+                "Nothing was saved locally. Check nds_status with refresh=true before retrying.",
+            }
+        return {
+            "ok": False,
+            "error": err or "chrome_rejected",
+            "command": command,
+            "chrome_synced": False,
+            "applied": False,
+            "message": str(r.get("message") or "Chrome refused the change; nothing was saved."),
+        }
+
     # -- Read Helpers --
 
     def _rule_counts(self, rules: Dict[str, str]) -> Dict[str, int]:
@@ -1827,6 +1883,7 @@ class NdsEngine:
                 extension_version=resp.get("extensionVersion"),
                 reason="chrome_refresh",
             )
+            self._chrome_state_unknown = False
         return True
 
     def build_status_payload(self, *, refresh: bool = False) -> Dict[str, Any]:
@@ -1975,6 +2032,9 @@ class NdsEngine:
                 return self._execute_tool(name, params)
             # load -> dispatch to Chrome -> save -> audit as one unit (parallel tool calls).
             with self.mutate():
+                if self._chrome_state_unknown:
+                    # An earlier write timed out: start from what Chrome really has.
+                    self.refresh_from_chrome()
                 before = self.load_state()
                 ok, payload = self._execute_tool(name, params)
                 if ok and not payload.get("dry_run"):
@@ -2072,10 +2132,12 @@ class NdsEngine:
 
             chrome_synced = False
             reloaded_tabs = 0
-            ok_br, br_resp = self._dispatch_chrome(
+            outcome, br_resp = self._chrome_write(
                 "set_site_mode", {"host": host, "rule": rule, "reload_tabs": reload_tabs}
             )
-            if ok_br and isinstance(br_resp, dict) and br_resp.get("ok"):
+            if outcome in ("rejected", "unknown"):
+                return False, self._chrome_failure(outcome, "set_site_mode", br_resp)
+            if outcome == "synced" and isinstance(br_resp, dict):
                 chrome_synced = True
                 reloaded_tabs = int(br_resp.get("reloadedTabs", 0))
                 if isinstance(br_resp.get("config"), dict):
@@ -2113,10 +2175,12 @@ class NdsEngine:
 
             chrome_synced = False
             reloaded_tabs = 0
-            ok_br, br_resp = self._dispatch_chrome(
+            outcome, br_resp = self._chrome_write(
                 "remove_site_rule", {"host": host, "reload_tabs": reload_tabs}
             )
-            if ok_br and isinstance(br_resp, dict) and br_resp.get("ok"):
+            if outcome in ("rejected", "unknown"):
+                return False, self._chrome_failure(outcome, "remove_site_rule", br_resp)
+            if outcome == "synced" and isinstance(br_resp, dict):
                 chrome_synced = True
                 reloaded_tabs = int(br_resp.get("reloadedTabs", 0))
                 if isinstance(br_resp.get("config"), dict):
@@ -2157,8 +2221,10 @@ class NdsEngine:
             st["mode"] = mode
 
             chrome_synced = False
-            ok_br, br_resp = self._dispatch_chrome("set_global_mode", {"mode": mode})
-            if ok_br and isinstance(br_resp, dict) and br_resp.get("ok"):
+            outcome, br_resp = self._chrome_write("set_global_mode", {"mode": mode})
+            if outcome in ("rejected", "unknown"):
+                return False, self._chrome_failure(outcome, "set_global_mode", br_resp)
+            if outcome == "synced" and isinstance(br_resp, dict):
                 chrome_synced = True
                 if isinstance(br_resp.get("config"), dict):
                     st.update(sanitize_extension_config(br_resp["config"]))
@@ -2195,8 +2261,10 @@ class NdsEngine:
 
             st["enabled"] = not next_paused
             chrome_synced = False
-            ok_br, br_resp = self._dispatch_chrome("set_paused", {"paused": next_paused})
-            if ok_br and isinstance(br_resp, dict) and br_resp.get("ok"):
+            outcome, br_resp = self._chrome_write("set_paused", {"paused": next_paused})
+            if outcome in ("rejected", "unknown"):
+                return False, self._chrome_failure(outcome, "set_paused", br_resp)
+            if outcome == "synced" and isinstance(br_resp, dict):
                 chrome_synced = True
                 if isinstance(br_resp.get("config"), dict):
                     st.update(sanitize_extension_config(br_resp["config"]))
@@ -2336,8 +2404,10 @@ class NdsEngine:
                 # differs). Never the bare reload_tabs flag: older extensions read that as
                 # "reload every tab".
                 apply_payload["reload_hosts"] = reload_hosts
-            ok_br, br_resp = self._dispatch_chrome("apply_config", apply_payload)
-            if ok_br and isinstance(br_resp, dict) and br_resp.get("ok"):
+            outcome, br_resp = self._chrome_write("apply_config", apply_payload)
+            if outcome in ("rejected", "unknown"):
+                return False, self._chrome_failure(outcome, "apply_config", br_resp)
+            if outcome == "synced" and isinstance(br_resp, dict):
                 chrome_synced = True
                 reloaded_tabs = int(br_resp.get("reloadedTabs", 0))
                 if isinstance(br_resp.get("config"), dict):
@@ -2439,11 +2509,13 @@ class NdsEngine:
                 }
 
             chrome_synced = False
-            ok_br, br_resp = self._dispatch_chrome(
+            outcome, br_resp = self._chrome_write(
                 "apply_config",
                 {"config": {"enabled": st["enabled"], "mode": st["mode"], "rules": st["rules"]}},
             )
-            if ok_br and isinstance(br_resp, dict) and br_resp.get("ok"):
+            if outcome in ("rejected", "unknown"):
+                return False, self._chrome_failure(outcome, "apply_config", br_resp)
+            if outcome == "synced" and isinstance(br_resp, dict):
                 chrome_synced = True
                 if isinstance(br_resp.get("config"), dict):
                     st.update(sanitize_extension_config(br_resp["config"]))
@@ -4688,7 +4760,8 @@ def run_self_test() -> int:
 
                 bulk_calls: List[Dict[str, Any]] = []
                 engine.attach_bridge(
-                    lambda c, p: ((c == "apply_config" and bulk_calls.append(p)) or False, {"ok": False}), lambda: True
+                    lambda c, p: ((c == "apply_config" and bulk_calls.append(p)) or False, {"ok": False, "error": "chrome_disconnected"}),
+                    lambda: True,
                 )
                 try:
                     engine.save_server_config({"auto_reload_on_bulk": True})
@@ -4756,7 +4829,7 @@ def run_self_test() -> int:
 
                     def slow_offline_bridge(command: str, payload: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
                         time.sleep(0.15)
-                        return False, {"ok": False, "error": "chrome_command_timeout"}
+                        return False, {"ok": False, "error": "chrome_disconnected"}
 
                     par_engine.attach_bridge(slow_offline_bridge, lambda: True)
                     par_results: List[Tuple[bool, Dict[str, Any]]] = []
@@ -4778,6 +4851,60 @@ def run_self_test() -> int:
                         and all(ok for ok, _ in par_results)
                         and sorted(par_engine.load_state()["rules"]) == ["parallel-a.example", "parallel-b.example", "parallel-c.example"],
                         detail=repr(par_engine.load_state()["rules"]),
+                    )
+
+                # A write Chrome refuses is reported as a failure and not saved; a write Chrome
+                # does not confirm in time is not saved either, and the next write refreshes first.
+                with tempfile.TemporaryDirectory(prefix="nds-selftest-chrome-err-") as ce_tmp:
+                    ce_engine = NdsEngine(state_dir=Path(ce_tmp), runtime_mode="http")
+                    ce_engine.save_state({"enabled": True, "mode": "blocklist", "rules": {"keep.example": "light"}})
+                    ce_cfg: Dict[str, Any] = {"enabled": True, "mode": "blocklist", "rules": {"keep.example": "light"}}
+                    ce_calls: List[str] = []
+                    ce_mode = {"answer": "reject"}
+
+                    def ce_bridge(command: str, payload: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+                        ce_calls.append(command)
+                        if command == "get_status":
+                            return True, {"ok": True, "config": copy.deepcopy(ce_cfg)}
+                        if ce_mode["answer"] == "reject":
+                            return False, {"ok": False, "error": "invalid_site", "message": "Invalid or protected site/hostname."}
+                        if ce_mode["answer"] == "timeout":
+                            # Chrome applies it, but the reply comes too late.
+                            ce_cfg["rules"][payload["host"]] = payload["rule"]
+                            return False, {"ok": False, "error": "chrome_command_timeout", "command": command}
+                        ce_cfg["rules"][payload["host"]] = payload["rule"]
+                        return True, {"ok": True, "config": copy.deepcopy(ce_cfg)}
+
+                    ce_engine.attach_bridge(ce_bridge, lambda: True)
+                    ok_rej, rej = ce_engine.execute_tool("nds_set_site_mode", {"site": "refused.example", "rule": "dark"})
+                    check(
+                        "A change Chrome refuses returns ok:false with Chrome's error and is not saved",
+                        not ok_rej
+                        and rej.get("error") == "invalid_site"
+                        and rej.get("applied") is False
+                        and "refused.example" not in ce_engine.load_state()["rules"],
+                        detail=repr(rej),
+                    )
+                    ce_mode["answer"] = "timeout"
+                    ok_to, to = ce_engine.execute_tool("nds_set_site_mode", {"site": "late.example", "rule": "force"})
+                    check(
+                        "A change Chrome does not confirm in time is reported as unknown, not as an offline edit",
+                        not ok_to
+                        and to.get("error") == "chrome_command_timeout"
+                        and to.get("applied") == "unknown"
+                        and "late.example" not in ce_engine.load_state()["rules"],
+                        detail=repr(to),
+                    )
+                    ce_mode["answer"] = "ok"
+                    ce_calls.clear()
+                    ok_next, _ = ce_engine.execute_tool("nds_set_site_mode", {"site": "next.example", "rule": "dark"})
+                    check(
+                        "After a timeout the next write refreshes from Chrome first and keeps what Chrome applied",
+                        ok_next
+                        and ce_calls[:2] == ["get_status", "set_site_mode"]
+                        and ce_engine.load_state()["rules"]
+                        == {"keep.example": "light", "late.example": "force", "next.example": "dark"},
+                        detail=repr((ce_calls, ce_engine.load_state()["rules"])),
                     )
 
                 # A corrupt state.json is never read as "no rules"; Chrome's config replaces it.

@@ -139,6 +139,8 @@ Supports MCP JSON-RPC 2.0 protocol versions `2024-11-05` through `2026-01-26`, t
 
 **Confirmation and dry run.** `nds_bulk_rules(strategy="replace")`, `nds_bulk_rules(reload_tabs=true)` and `nds_preset(preset="reset_defaults")` change nothing unless the call also passes `confirm: true`; without it they return `confirmation_required` together with the preview (`added` / `updated` / `removed` hosts, `diff` with mode and pause changes, `reload_hosts`). Pass `dry_run: true` to any `nds_bulk_rules` or `nds_preset` call to get the same preview without applying it. `auto_reload_on_bulk: true` in `config.json` is the owner's own opt-in and does not need `confirm`. The same rules apply to `POST /api/v1/rules/bulk` and `POST /api/v1/preset`.
 
+**Write results.** With the browser connected, a write tool returns `ok: true, chrome_synced: true` once the extension has saved the change. If the extension refuses it (for example a host its own validation rejects, or a storage quota error), the tool returns `ok: false` with the extension's `error` and `applied: false`, and `state.json` is not changed. If the extension does not answer within the bridge timeout, the tool returns `ok: false, error: "chrome_command_timeout", applied: "unknown"`: the change may or may not have been applied, nothing is saved locally, and the next write first pulls the browser's live config (a late answer is still applied when it arrives). Only when no browser is connected does a write return `ok: true, chrome_synced: false`; it is then kept in `state.json` and pushed into the browser on its next connect.
+
 ### 3 Live Resources (`resources/read`)
 
 - `nds://status` — Full live status snapshot JSON
