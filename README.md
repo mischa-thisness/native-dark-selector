@@ -261,7 +261,9 @@ Install the user-level Chrome Native Messaging Host (requires Python 3.9+, zero 
 
 The installer also generates a random 256-bit Bearer token in `~/.config/native-dark-selector/config.json` (owner-only; an existing token is kept) and prints the MCP URL plus a client config with the `Authorization: Bearer <token>` header filled in. Every HTTP client, including ones on `127.0.0.1`, must send that header; stdio clients read the token from `config.json` themselves. Print the snippet again any time with `python3 mcp/native_dark_mcp.py --print-config http` (or `vscode`, `cursor`, ...).
 
-Reload the extension (or click the **MCP** chip in the extension popup) — it turns green (**MCP Live**) once the host has answered and its HTTP bridge is listening. *(The extension works 100% standalone even if you never install the native host.)*
+Then click the **MCP** chip in the extension popup and allow **Communicate with cooperating native applications**. The bridge is opt-in: `nativeMessaging` is an optional permission, and until you grant it the extension never launches the native host. The chip turns green (**MCP Live**) once the host has answered and its HTTP bridge is listening. *(The extension works 100% standalone even if you never install the native host.)*
+
+**Bridge permission after an upgrade:** `nativeMessaging` and `tabs` are no longer required permissions. If the chip shows **MCP** and the bridge does not connect after the update, click it once to grant native messaging again.
 
 **Upgrading from 1.1.0 or earlier:** re-run the installer (or `python3 mcp/native_dark_mcp.py --init-token`) to create the token, then add the printed header to each HTTP MCP / REST client. Until a token exists, loopback clients are still accepted without one.
 

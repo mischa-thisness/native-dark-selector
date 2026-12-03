@@ -178,4 +178,4 @@ if ! "$PYTHON_BIN" "$MCP_SERVER_PY" --init-token; then
   echo "Warning: could not create the Bearer token. Fix config.json, then run: \"$PYTHON_BIN\" \"$MCP_SERVER_PY\" --init-token" >&2
 fi
 echo ""
-echo "Next step: Reload the Native Dark Selector extension (or click 'MCP' in the popup) to connect."
+echo "Next step: Click 'MCP' in the Native Dark Selector popup and allow native messaging to connect (once per browser profile)."

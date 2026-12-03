@@ -8,9 +8,13 @@ importScripts("shared.js");
 
 const NDS = globalThis.NDS;
 const NATIVE_HOST_NAME = "com.native_dark_selector.host";
+// The bridge is opt-in: nativeMessaging is an optional permission that the popup's MCP chip
+// requests. Without it the worker never launches the native host.
+const BRIDGE_PERMISSION = { permissions: ["nativeMessaging"] };
 
 let nativePort = null;
-// "connecting" (port open, no hello_ack yet) | "connected" | "not_installed" | "disconnected"
+// "disabled" (nativeMessaging not granted) | "connecting" (port open, no hello_ack yet) |
+// "connected" | "not_installed" | "disconnected"
 let bridgeStatus = "disconnected";
 // Only what the host reported in hello_ack: null until then, and null when the host could
 // not bind its HTTP port (it then runs sync only).
@@ -515,7 +519,7 @@ function scheduleBridgeReconnect() {
   reconnectAttempt += 1;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    connectNativeBridge(false);
+    startNativeBridge(false);
   }, delay);
 }
 
@@ -662,6 +666,63 @@ function connectNativeBridge(forceRetry) {
   }
 }
 
+async function bridgePermitted() {
+  try {
+    return await chrome.permissions.contains(BRIDGE_PERMISSION);
+  } catch (err) {
+    NDS.logDebug("permissions.contains", err);
+    return false;
+  }
+}
+
+/* Connects only once the user has granted nativeMessaging (MCP chip in the popup); until
+ * then the status is "disabled" and the native host is never launched. */
+async function startNativeBridge(forceRetry) {
+  if (nativePort) return true;
+  if (!(await bridgePermitted())) {
+    bridgeLastError = null;
+    setBridgeStatus("disabled");
+    return false;
+  }
+  return connectNativeBridge(forceRetry);
+}
+
+/* The user revoked nativeMessaging: close the port and stop retrying. */
+function stopNativeBridge() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  reconnectAttempt = 0;
+  const port = nativePort;
+  nativePort = null;
+  lastActiveTabKey = null;
+  if (port) {
+    try {
+      port.disconnect();
+    } catch (err) {
+      NDS.logDebug("native port disconnect", err);
+    }
+  }
+  bridgeServerUrl = null;
+  bridgeHttpListening = null;
+  bridgeLastError = null;
+  bridgeConfigErrors = [];
+  setBridgeStatus("disabled");
+}
+
+function includesBridgePermission(perms) {
+  return Boolean(perms && Array.isArray(perms.permissions) && perms.permissions.includes("nativeMessaging"));
+}
+
+chrome.permissions.onAdded.addListener((perms) => {
+  if (includesBridgePermission(perms)) startNativeBridge(true);
+});
+
+chrome.permissions.onRemoved.addListener((perms) => {
+  if (includesBridgePermission(perms)) stopNativeBridge();
+});
+
 /* ---------------------------------------------------------------------------
  * Chrome Extension Lifecycle & Event Listeners
  * ------------------------------------------------------------------------- */
@@ -670,13 +731,13 @@ chrome.runtime.onInstalled.addListener(async () => {
   const cfg = await loadConfig();
   await saveConfig(cfg);
   await broadcastAndRefreshAllTabs(cfg);
-  connectNativeBridge(true);
+  startNativeBridge(true);
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   const cfg = await loadConfig();
   await broadcastAndRefreshAllTabs(cfg);
-  connectNativeBridge(true);
+  startNativeBridge(true);
 });
 
 chrome.storage.onChanged.addListener(async (changes, areaName) => {
@@ -789,12 +850,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "RECONNECT_BRIDGE") {
-    connectNativeBridge(true);
     // Reply with the real outcome (hello_ack or disconnect), not a guess after a fixed delay.
-    waitForBridgeOutcome(5000).then(() => sendResponse(bridgeStatusInfo()));
+    // Without the nativeMessaging permission this answers "disabled" at once.
+    startNativeBridge(true)
+      .then(() => waitForBridgeOutcome(5000))
+      .then(() => sendResponse(bridgeStatusInfo()));
     return true;
   }
 });
 
 // Attempt graceful connection when the service worker wakes up
-connectNativeBridge(false);
+startNativeBridge(false);

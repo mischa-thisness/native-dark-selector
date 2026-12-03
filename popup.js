@@ -287,6 +287,12 @@
     if (status === "connecting") {
       return { live: false, text: "Native MCP host is starting…" };
     }
+    if (status === "disabled") {
+      return {
+        live: false,
+        text: "AI/MCP bridge is off. Click MCP to allow native messaging and connect to the local host (installed with scripts/install-native-host)."
+      };
+    }
     if (status === "not_installed") {
       return {
         live: false,
@@ -307,7 +313,10 @@
     const syncOnly = Boolean(info && info.status === "connected" && !live);
     bridgeStatusBtn.classList.toggle("connected", live);
     bridgeStatusBtn.textContent = live ? "MCP Live" : syncOnly ? "MCP Sync" : "MCP";
-    bridgeStatusBtn.title = live ? text : `${text} (click to retry; see mcp/README.md to install)`;
+    bridgeStatusBtn.title =
+      live || (info && info.status === "disabled")
+        ? text
+        : `${text} (click to retry; see mcp/README.md to install)`;
   }
 
   function refreshBridgeStatus() {
@@ -325,19 +334,40 @@
   if (bridgeStatusBtn) {
     bridgeStatusBtn.addEventListener("click", () => {
       bridgeStatusBtn.textContent = "MCP…";
-      try {
-        chrome.runtime.sendMessage({ type: "RECONNECT_BRIDGE" }, (resp) => {
-          if (chrome.runtime.lastError) {
-            siteNote.textContent = `Could not reach the extension service worker: ${chrome.runtime.lastError.message}`;
+      // The bridge is opt-in. permissions.request needs this click as its user gesture, so it
+      // runs first; it resolves at once without a prompt when the permission is already granted.
+      // If Chrome closes the popup for the prompt, the service worker connects on its own
+      // (permissions.onAdded).
+      chrome.permissions.request({ permissions: ["nativeMessaging"] }).then(
+        (granted) => {
+          if (!granted) {
+            siteNote.textContent = "Native messaging was not allowed, so the AI/MCP bridge stays off.";
+            refreshBridgeStatus();
             return;
           }
-          renderBridgeStatus(resp);
-          siteNote.textContent = describeBridge(resp).text;
-        });
-      } catch (err) {
-        siteNote.textContent = `Could not reach the extension service worker: ${errorText(err)}`;
-      }
+          reconnectBridge();
+        },
+        (err) => {
+          siteNote.textContent = `Could not request the native messaging permission: ${errorText(err)}`;
+          refreshBridgeStatus();
+        }
+      );
     });
+  }
+
+  function reconnectBridge() {
+    try {
+      chrome.runtime.sendMessage({ type: "RECONNECT_BRIDGE" }, (resp) => {
+        if (chrome.runtime.lastError) {
+          siteNote.textContent = `Could not reach the extension service worker: ${chrome.runtime.lastError.message}`;
+          return;
+        }
+        renderBridgeStatus(resp);
+        siteNote.textContent = describeBridge(resp).text;
+      });
+    } catch (err) {
+      siteNote.textContent = `Could not reach the extension service worker: ${errorText(err)}`;
+    }
   }
 
   chrome.storage.onChanged.addListener((changes, areaName) => {

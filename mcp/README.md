@@ -29,6 +29,8 @@ Enables instant live bidirectional sync with open Chrome tabs and starts `http:/
 ./scripts/install-native-host.sh
 ```
 
+Then click the **MCP** chip in the extension popup and allow native messaging. `nativeMessaging` is an optional permission, so the extension launches the host only after you grant it (once per browser profile; after an upgrade from 1.1.0 or earlier, click the chip again if the bridge does not connect).
+
 The installer also generates a random Bearer token in `~/.config/native-dark-selector/config.json` (kept if one exists) and prints the client config below with the header filled in. Every HTTP client, loopback included, must send it. Run `python3 mcp/native_dark_mcp.py --init-token` to create it by hand.
 
 *(You can also run the HTTP server standalone without installing the native host: `python3 mcp/native_dark_mcp.py --http --port 18435`.)*
@@ -207,7 +209,7 @@ curl -N -H "$AUTH" http://127.0.0.1:18435/api/v1/events
 
 - **Host log:** The native host writes warnings (invalid config, unreadable `state.json`, HTTP port unavailable, failed Chrome commands) to stderr (Chrome's own log) and to `native-host.log` in the state directory (`~/.config/native-dark-selector/` or `NDS_STATE_DIR`; rotated at 512 KiB, 2 backups). Set `NDS_LOG_LEVEL=DEBUG` to also log HTTP access lines. Nothing is ever written to stdout.
 - **`nds_status`:** `bridge.http_listening` / `bridge.http_error` show whether this host owns the HTTP port (`false` means another browser profile or a standalone `--http` server does, and this host runs sync only while it retries the port in the background, quickly at first and then every 30 s; when a retry binds, the host sends the extension a `bridge_status` message), `bridge.profile_id` the browser profile whose rules this host mirrors, `bridge.last_bridge_error` the last failed Chrome command, and `agent_safety.config_ok` / `config_errors` / `config_warnings` the result of validating `config.json`.
-- **Popup chip:** **MCP Live** only after the host has answered and its HTTP bridge is listening; **MCP Sync** when the host is connected but sync-only; **MCP** otherwise. Hover the chip, or click it to retry, to see the last error.
+- **Popup chip:** **MCP Live** only after the host has answered and its HTTP bridge is listening; **MCP Sync** when the host is connected but sync-only; **MCP** otherwise, including before native messaging is allowed (click the chip to grant it). Hover the chip, or click it to retry, to see the last error.
 - **Extension debug logging:** Errors the extension normally ignores (closed tabs, restricted pages) are logged with `console.debug` when debugging is on. Turn it on from the service worker console (`chrome://extensions` > Native Dark Selector > *service worker*): `chrome.storage.local.set({ nds_debug: true })`, and off with `chrome.storage.local.remove("nds_debug")`.
 
 ## Self-Test Verification

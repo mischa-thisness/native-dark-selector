@@ -187,7 +187,9 @@ test("OPEN_CHROME_URL refuses other chrome:// pages, even from the popup", async
 
 test("OPEN_CHROME_URL, RECONNECT_BRIDGE and GET_BRIDGE_STATUS ignore content scripts", async () => {
   const bg = loadBackground({ grantedPermissions: ["nativeMessaging"] });
+  await settle(); // let the wake-up connect finish first
   const before = bg.connectCalls.length;
+  assert.strictEqual(before, 1);
   assert.strictEqual(
     await bg.send({ type: "OPEN_CHROME_URL", url: "chrome://flags/#enable-force-dark" }, CONTENT_SENDER),
     undefined
@@ -227,4 +229,50 @@ test("GET_TOP_HOST returns only the top hostname and its resolved action", async
 test("GET_TOP_HOST needs a tab sender", async () => {
   const bg = loadBackground();
   assert.strictEqual(await bg.send({ type: "GET_TOP_HOST" }, POPUP_SENDER), undefined);
+});
+
+/* Let pending promise chains (permission checks, storage reads) settle. */
+function settle() {
+  return new Promise((resolve) => setTimeout(resolve, 10));
+}
+
+test("manifest keeps nativeMessaging optional and does not request tabs", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8"));
+  assert.ok(!manifest.permissions.includes("nativeMessaging"));
+  assert.ok(!manifest.permissions.includes("tabs"));
+  assert.deepStrictEqual(manifest.optional_permissions, ["nativeMessaging"]);
+  assert.strictEqual(manifest.incognito, "not_allowed");
+});
+
+test("without nativeMessaging the worker never launches the host and reports disabled", async () => {
+  const bg = loadBackground();
+  await settle();
+  assert.deepStrictEqual(bg.connectCalls, []);
+  const status = await bg.send({ type: "RECONNECT_BRIDGE" }, POPUP_SENDER);
+  assert.strictEqual(status.status, "disabled");
+  assert.deepStrictEqual(bg.connectCalls, []);
+});
+
+test("with nativeMessaging granted the worker connects on wake", async () => {
+  const bg = loadBackground({ grantedPermissions: ["nativeMessaging"] });
+  await settle();
+  assert.deepStrictEqual(bg.connectCalls, ["com.native_dark_selector.host"]);
+  const status = await bg.send({ type: "GET_BRIDGE_STATUS" }, POPUP_SENDER);
+  assert.strictEqual(status.status, "connecting");
+});
+
+test("granting nativeMessaging connects; revoking it stops the bridge", async () => {
+  const bg = loadBackground();
+  await settle();
+  bg.granted.add("nativeMessaging");
+  bg.syncConnectNative();
+  for (const fn of bg.events.permissionsAdded.listeners) fn({ permissions: ["nativeMessaging"] });
+  await settle();
+  assert.deepStrictEqual(bg.connectCalls, ["com.native_dark_selector.host"]);
+
+  bg.granted.delete("nativeMessaging");
+  bg.syncConnectNative();
+  for (const fn of bg.events.permissionsRemoved.listeners) fn({ permissions: ["nativeMessaging"] });
+  const status = await bg.send({ type: "GET_BRIDGE_STATUS" }, POPUP_SENDER);
+  assert.strictEqual(status.status, "disabled");
 });

@@ -163,4 +163,4 @@ if ($LASTEXITCODE -ne 0) {
   }
 }
 Write-Host ""
-Write-Host "Next step: Reload the Native Dark Selector extension (or click 'MCP' in the popup) to connect."
+Write-Host "Next step: Click 'MCP' in the Native Dark Selector popup and allow native messaging to connect (once per browser profile)."
