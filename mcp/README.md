@@ -31,6 +31,8 @@ Windows PowerShell 5.1 blocks scripts under its default `Restricted` execution p
 ./scripts/install-native-host.sh
 ```
 
+**Where the host runs from:** the installer copies `mcp/native_host.py` and `mcp/native_dark_mcp.py` into a versioned per-user directory (`%LOCALAPPDATA%\native-dark-selector\host\<version>` on Windows, `~/.local/share/native-dark-selector/host/<version>` on Linux or `$XDG_DATA_HOME`, `~/Library/Application Support/native-dark-selector/host/<version>` on macOS) together with a `SHA256SUMS` file, and the launcher starts that copy with `python -I`. The browser therefore never runs code straight from your checkout, and moving the clone does not break the bridge. The host refuses to start if a copied file no longer matches `SHA256SUMS`. **After a `git pull` or other update, re-run the installer** so the browser picks up the new host; `--uninstall` / `-Uninstall` removes the copy.
+
 Then click the **MCP** chip in the extension popup and allow native messaging. `nativeMessaging` is an optional permission, so the extension launches the host only after you grant it (once per browser profile; after an upgrade from 1.1.0 or earlier, click the chip again if the bridge does not connect).
 
 The installer also generates a random Bearer token in `~/.config/native-dark-selector/config.json` (kept if one exists) and prints the client config below with the header filled in. Every HTTP client, loopback included, must send it. Run `python3 mcp/native_dark_mcp.py --init-token` to create it by hand.

@@ -20,6 +20,9 @@ Responsibilities:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
+import importlib.util
 import io
 import json
 import logging
@@ -36,10 +39,78 @@ from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 if sys.version_info < (3, 11):
     sys.exit("native_host.py needs Python 3.11 or newer; this is %d.%d." % tuple(sys.version_info[:2]))
 
-# Ensure sibling module import works regardless of browser CWD
 _SCRIPT_DIR = Path(__file__).resolve().parent
-if str(_SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPT_DIR))
+
+# The installers copy native_host.py and native_dark_mcp.py into a versioned per-user directory
+# and record their SHA-256 digests here. A git checkout has no such file and is not checked.
+INSTALL_SUMS_FILE = "SHA256SUMS"
+INSTALL_REQUIRED_FILES = ("native_host.py", "native_dark_mcp.py")
+
+
+def verify_install_integrity(directory: Path) -> Optional[str]:
+    """None when directory has no SHA256SUMS or every listed file matches; else the problem.
+
+    This catches an edited, half-copied or mixed-version install before any of its code runs.
+    It is not a signature: whoever can rewrite the files can rewrite SHA256SUMS too.
+    """
+    sums_path = directory / INSTALL_SUMS_FILE
+    if not sums_path.is_file():
+        return None
+    expected: Dict[str, str] = {}
+    try:
+        lines = sums_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"cannot read {sums_path}: {exc}"
+    for line in lines:
+        if not line.strip():
+            continue
+        digest, sep, name = line.strip().partition("  ")
+        name = name.lstrip("*")
+        if not sep or len(digest) != 64 or not name or "/" in name or "\\" in name or name.startswith("."):
+            return f"malformed line in {sums_path}: {line!r}"
+        expected[name] = digest.lower()
+    missing = [n for n in INSTALL_REQUIRED_FILES if n not in expected]
+    if missing:
+        return f"{sums_path} does not list {', '.join(missing)}"
+    for name, digest in sorted(expected.items()):
+        try:
+            actual = hashlib.sha256((directory / name).read_bytes()).hexdigest()
+        except OSError as exc:
+            return f"cannot read {directory / name}: {exc}"
+        if not hmac.compare_digest(actual, digest):
+            return f"{directory / name} does not match {INSTALL_SUMS_FILE} (modified after install)"
+    return None
+
+
+def _load_sibling_module(name: str) -> Any:
+    """Import <script dir>/<name>.py by absolute path.
+
+    The installed launcher runs python -I, which keeps the script directory (and PYTHONPATH and
+    user site-packages) off sys.path. Loading the sibling by path instead of putting that
+    directory back on sys.path means a stray file there cannot shadow a stdlib module. The
+    source is compiled directly, so no __pycache__ file is written or preferred over the
+    source that verify_install_integrity() checked.
+    """
+    if name in sys.modules:
+        return sys.modules[name]
+    path = _SCRIPT_DIR / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None:
+        raise ImportError(f"cannot load {name} from {_SCRIPT_DIR}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module  # dataclasses and the from-import below look it up here
+    try:
+        exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
+_INTEGRITY_ERROR = verify_install_integrity(_SCRIPT_DIR)
+if _INTEGRITY_ERROR:
+    sys.exit(f"native_host.py: refusing to start: {_INTEGRITY_ERROR}. Re-run the installer.")
+_load_sibling_module("native_dark_mcp")
 
 from native_dark_mcp import (  # noqa: E402
     DEFAULT_HOST,
@@ -675,6 +746,29 @@ def run_self_test() -> int:
             free_again = NdsHttpServer(("127.0.0.1", busy_port), engine)  # stop() released the port at once
             free_again.server_close()
         print("[PASS] Port taken: the host retries in the background, reports the late bind, and frees the port on stop")
+
+        # 5. Installed copies are checked against SHA256SUMS before any code is loaded.
+        with tempfile.TemporaryDirectory(prefix="nds-native-host-install-") as inst_tmp:
+            inst = Path(inst_tmp)
+            assert verify_install_integrity(inst) is None, "A directory without SHA256SUMS must not be checked"
+            for name in INSTALL_REQUIRED_FILES:
+                (inst / name).write_bytes((_SCRIPT_DIR / name).read_bytes())
+            sums = "".join(
+                f"{hashlib.sha256((inst / n).read_bytes()).hexdigest()}  {n}\n" for n in INSTALL_REQUIRED_FILES
+            )
+            (inst / INSTALL_SUMS_FILE).write_text(sums, encoding="utf-8")
+            assert verify_install_integrity(inst) is None, verify_install_integrity(inst)
+            with open(inst / "native_dark_mcp.py", "ab") as fh:
+                fh.write(b"\n# tampered\n")
+            err = verify_install_integrity(inst)
+            assert err and "native_dark_mcp.py" in err, err
+            (inst / INSTALL_SUMS_FILE).write_text(sums.splitlines()[0] + "\n", encoding="utf-8")
+            err = verify_install_integrity(inst)
+            assert err and "does not list" in err, err
+            (inst / INSTALL_SUMS_FILE).write_text("not-a-digest native_host.py\n", encoding="utf-8")
+            err = verify_install_integrity(inst)
+            assert err and "malformed" in err, err
+        print("[PASS] Installed host files are verified against SHA256SUMS; edits and gaps are refused")
     return 0
 
 

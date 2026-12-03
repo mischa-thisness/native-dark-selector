@@ -26,6 +26,9 @@ $McpServerPy = Join-Path $RepoRoot 'mcp\native_dark_mcp.py'
 $ConfigDir = Join-Path $env:USERPROFILE '.config\native-dark-selector'
 $LauncherCmd = Join-Path $ConfigDir 'native_host.cmd'
 $ManifestPath = Join-Path $ConfigDir "$HostName.json"
+# The browser runs a copy of the host from here (host\<version>\), not the git checkout.
+$DataRoot = Join-Path $env:LOCALAPPDATA 'native-dark-selector'
+$HostRoot = Join-Path $DataRoot 'host'
 
 $RegPaths = @(
   "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName",
@@ -46,6 +49,13 @@ if ($Uninstall) {
       Remove-Item -Path $f -Force
       Write-Host "Removed file: $f"
     }
+  }
+  if (Test-Path -LiteralPath $HostRoot) {
+    Remove-Item -LiteralPath $HostRoot -Recurse -Force
+    Write-Host "Removed installed host files: $HostRoot"
+  }
+  if ((Test-Path -LiteralPath $DataRoot) -and -not (Get-ChildItem -LiteralPath $DataRoot -Force)) {
+    Remove-Item -LiteralPath $DataRoot -Force
   }
   # state.json mirrors the rule set (older versions also recorded the active tab's URL and title).
   # config.json (bridge settings and the Bearer token), the host log and audit.log are kept unless -Purge.
@@ -150,6 +160,39 @@ if (-not $ResolvedPython) {
 $PythonPath = $ResolvedPython
 Write-Host "Using Python: $PythonPath"
 
+# Copy the host into a versioned per-user directory with SHA-256 digests, so the browser does
+# not run whatever the checkout currently holds (a pull, a branch switch, a stray file) and
+# the bridge keeps working if the clone moves. native_host.py refuses to start if a copied
+# file no longer matches SHA256SUMS. Re-run the installer after updating the checkout.
+$HostVersion = [string]((Get-Content -LiteralPath (Join-Path $RepoRoot 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version)
+if ($HostVersion -notmatch '^[0-9][0-9A-Za-z.+-]*$') {
+  throw "Unexpected version '$HostVersion' in manifest.json."
+}
+$InstallDir = Join-Path $HostRoot $HostVersion
+$StageDir = Join-Path $HostRoot ".staging-$PID"
+New-Item -ItemType Directory -Force -Path $HostRoot | Out-Null
+if (Test-Path -LiteralPath $StageDir) { Remove-Item -LiteralPath $StageDir -Recurse -Force }
+New-Item -ItemType Directory -Path $StageDir | Out-Null
+$sumLines = foreach ($src in @($NativeHostPy, $McpServerPy)) {
+  $name = Split-Path -Leaf $src
+  Copy-Item -LiteralPath $src -Destination (Join-Path $StageDir $name)
+  $digest = (Get-FileHash -LiteralPath (Join-Path $StageDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+  "$digest  $name`n"
+}
+[System.IO.File]::WriteAllText((Join-Path $StageDir 'SHA256SUMS'), (-join $sumLines), [System.Text.UTF8Encoding]::new($false))
+Get-ChildItem -LiteralPath $StageDir -File | ForEach-Object { $_.IsReadOnly = $true }
+if (Test-Path -LiteralPath $InstallDir) { Remove-Item -LiteralPath $InstallDir -Recurse -Force }
+Move-Item -LiteralPath $StageDir -Destination $InstallDir
+# Only the version just installed is kept.
+Get-ChildItem -LiteralPath $HostRoot -Directory | Where-Object { $_.FullName -ne $InstallDir } |
+  ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+$InstalledHostPy = Join-Path $InstallDir 'native_host.py'
+# Loads the copy the way the browser will (python -I), which also runs the SHA256SUMS check.
+& $PythonPath -I $InstalledHostPy --help | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  throw "The installed host at $InstallDir does not start with $PythonPath."
+}
+
 New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
 
 # Windows Chrome requires a .exe / .cmd / .bat executable in the native messaging manifest
@@ -159,8 +202,9 @@ function ConvertTo-CmdLiteral([string]$Value) {
   return $Value.Replace('%', '%%')
 }
 $cmdPython = ConvertTo-CmdLiteral $PythonPath
-$cmdHostPy = ConvertTo-CmdLiteral $NativeHostPy
-$pyExecLine = "`"$cmdPython`" -u `"$cmdHostPy`" --extension-id $ExtensionId %*"
+$cmdHostPy = ConvertTo-CmdLiteral $InstalledHostPy
+# -I (isolated mode) ignores PYTHON* variables and user site-packages from the browser's environment.
+$pyExecLine = "`"$cmdPython`" -I -u `"$cmdHostPy`" --extension-id $ExtensionId %*"
 # cmd.exe parses a batch file in the console's OEM code page, so a non-ASCII user or folder
 # name in a UTF-8 file would be mis-decoded. chcp 65001 switches the (private, hidden) console
 # to UTF-8 before the line holding the paths is read; cmd reads the file line by line.
@@ -188,6 +232,7 @@ Write-Host ""
 Write-Host "Native Dark Selector Native Messaging Host installed!"
 Write-Host "  Manifest : $ManifestPath"
 Write-Host "  Launcher : $LauncherCmd"
+Write-Host "  Host     : $InstallDir (re-run this installer after updating the checkout)"
 Write-Host "  Origin   : chrome-extension://$ExtensionId/"
 Write-Host ""
 

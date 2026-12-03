@@ -52,6 +52,14 @@ CONFIG_DIR="${HOME}/.config/native-dark-selector"
 LAUNCHER_SH="${CONFIG_DIR}/native_host.sh"
 
 OS="$(uname -s)"
+# The browser runs a copy of the host from here (host/<version>/), not the git checkout.
+if [[ "$OS" == "Darwin" ]]; then
+  DATA_ROOT="${HOME}/Library/Application Support/native-dark-selector"
+else
+  DATA_ROOT="${XDG_DATA_HOME:-${HOME}/.local/share}/native-dark-selector"
+fi
+HOST_ROOT="${DATA_ROOT}/host"
+
 TARGET_DIRS=()
 if [[ "$OS" == "Darwin" ]]; then
   PRIMARY_DIR="${HOME}/Library/Application Support/Google/Chrome/NativeMessagingHosts"
@@ -90,6 +98,11 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
     rm -f "$LAUNCHER_SH"
     echo "Removed launcher: $LAUNCHER_SH"
   fi
+  if [[ -d "$HOST_ROOT" ]]; then
+    rm -rf -- "$HOST_ROOT"
+    echo "Removed installed host files: $HOST_ROOT"
+  fi
+  rmdir "$DATA_ROOT" 2>/dev/null || true
   # state.json mirrors the rule set (older versions also recorded the active tab's URL and title).
   # config.json (bridge settings and the Bearer token), the host log and audit.log are kept unless --purge.
   STATE_DIR="${NDS_STATE_DIR:-$CONFIG_DIR}"
@@ -162,13 +175,51 @@ fi
 PYTHON_BIN="$RESOLVED_PYTHON"
 echo "Using Python: $PYTHON_BIN"
 
+# Copy the host into a versioned per-user directory with SHA-256 digests, so the browser does
+# not run whatever the checkout currently holds (a pull, a branch switch, a stray file) and
+# the bridge keeps working if the clone moves. native_host.py refuses to start if a copied
+# file no longer matches SHA256SUMS. Re-run the installer after updating the checkout.
+HOST_VERSION="$("$PYTHON_BIN" -I -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$REPO_ROOT/manifest.json")"
+if [[ ! "$HOST_VERSION" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+  echo "Error: unexpected version '$HOST_VERSION' in manifest.json." >&2
+  exit 1
+fi
+INSTALL_DIR="${HOST_ROOT}/${HOST_VERSION}"
+STAGE_DIR="${HOST_ROOT}/.staging-$$"
+mkdir -p "$HOST_ROOT"
+rm -rf -- "$STAGE_DIR"
+mkdir -p "$STAGE_DIR"
+cp -- "$NATIVE_HOST_PY" "$MCP_SERVER_PY" "$STAGE_DIR/"
+"$PYTHON_BIN" -I -c '
+import hashlib, pathlib, sys
+d = pathlib.Path(sys.argv[1])
+lines = ["%s  %s\n" % (hashlib.sha256((d / n).read_bytes()).hexdigest(), n) for n in sys.argv[2:]]
+(d / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
+' "$STAGE_DIR" native_host.py native_dark_mcp.py
+chmod 0444 "$STAGE_DIR"/*
+rm -rf -- "$INSTALL_DIR"
+mv -- "$STAGE_DIR" "$INSTALL_DIR"
+# Only the version just installed is kept.
+for old in "$HOST_ROOT"/*; do
+  if [[ -d "$old" && "$old" != "$INSTALL_DIR" ]]; then
+    rm -rf -- "$old"
+  fi
+done
+INSTALLED_HOST_PY="${INSTALL_DIR}/native_host.py"
+# Loads the copy the way the browser will (python -I), which also runs the SHA256SUMS check.
+if ! "$PYTHON_BIN" -I "$INSTALLED_HOST_PY" --help >/dev/null; then
+  echo "Error: the installed host at $INSTALL_DIR does not start with $PYTHON_BIN." >&2
+  exit 1
+fi
+
 mkdir -p "$CONFIG_DIR"
 # Each value is shell-quoted with printf %q, so quotes, $, backticks or spaces in a path stay
 # literal instead of being expanded every time the browser starts the host. The launcher
-# calls the interpreter explicitly, so native_host.py needs no execute bit.
+# calls the interpreter explicitly, so native_host.py needs no execute bit. -I (isolated
+# mode) ignores PYTHON* variables and user site-packages from the browser's environment.
 {
   printf '#!/usr/bin/env bash\n'
-  printf 'exec %q -u %q --extension-id %q "$@"\n' "$PYTHON_BIN" "$NATIVE_HOST_PY" "$EXTENSION_ID"
+  printf 'exec %q -I -u %q --extension-id %q "$@"\n' "$PYTHON_BIN" "$INSTALLED_HOST_PY" "$EXTENSION_ID"
 } > "$LAUNCHER_SH"
 chmod +x "$LAUNCHER_SH"
 
@@ -199,7 +250,8 @@ done
 echo ""
 echo "Native Dark Selector Native Messaging Host installed (${INSTALLED} browser target(s))!"
 echo "  Launcher : ${LAUNCHER_SH}"
-echo "  Origin   : chrome-extension://${EXTENSION_ID}/"
+echo "  Host     : ${INSTALL_DIR} (re-run this installer after updating the checkout)"
+echo "  Origin  : chrome-extension://${EXTENSION_ID}/"
 echo ""
 
 # Generate the Bearer token (kept if config.json already has one) in an owner-only (0600)
