@@ -293,6 +293,7 @@ This project — including its native platform implementations, embedded & stdio
 - [AGENTS.md](AGENTS.md) — Developer & coding-agent workspace orientation.
 - [skills/native-dark-selector/SKILL.md](skills/native-dark-selector/SKILL.md) — Drop-in portable AI agent skill.
 - [config/config.example.json](config/config.example.json) — Complete `~/.config/native-dark-selector/config.json` schema.
+- [CHANGELOG.md](CHANGELOG.md) — Release history and notable changes.
 - [SECURITY.md](SECURITY.md) — Security architecture and vulnerability disclosure policy.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Verification checklist and PR guidelines.
 - [LICENSE](LICENSE) — MIT License.
