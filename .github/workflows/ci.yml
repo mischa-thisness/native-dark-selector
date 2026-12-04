@@ -8,8 +8,13 @@ on:
 
 jobs:
   verify:
-    name: Validate Extension, MCP Server & Hygiene
+    name: Validate Extension, MCP Server & Hygiene (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The supported floor (MIN_PYTHON in mcp/native_dark_mcp.py) and the latest release.
+        python-version: ["3.11", "3.x"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,7 +27,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: JavaScript syntax check
         run: |
@@ -31,25 +36,8 @@ jobs:
           node --check content.js
           node --check popup.js
 
-      - name: Shared rule-resolution unit tests (Node)
-        run: |
-          node -e '
-            const assert = require("assert");
-            const NDS = require("./shared.js");
-            assert.strictEqual(NDS.normalizeHost("https://Docs.Google.com/doc/1"), "docs.google.com");
-            assert.strictEqual(NDS.normalizeHost("chrome://flags"), null);
-            assert.strictEqual(NDS.normalizeHost("file:///tmp/index.html"), "local-file");
-            assert.strictEqual(NDS.isProtectedUrl("chrome://extensions"), true);
-            assert.strictEqual(NDS.isProtectedUrl("https://chromewebstore.google.com/detail/x"), true);
-            assert.strictEqual(NDS.isProtectedUrl("https://example.com"), false);
-            const cfg = { enabled: true, mode: "blocklist", rules: { "docs.google.com": "light", "example.com": "force" } };
-            assert.strictEqual(NDS.resolveEffectiveAction(cfg, "sub.docs.google.com").action, "opt-out");
-            assert.strictEqual(NDS.resolveEffectiveAction(cfg, "www.example.com").action, "force-dark");
-            assert.strictEqual(NDS.resolveEffectiveAction(cfg, "other.org").action, "native-dark");
-            const paused = { ...cfg, enabled: false };
-            assert.strictEqual(NDS.resolveEffectiveAction(paused, "other.org").action, "smart-opt-out");
-            console.log("shared.js unit tests PASSED");
-          '
+      - name: Extension and shared.js tests (node:test, mocked chrome and DOM)
+        run: node --test tests/*.test.js
 
       - name: Validate JSON manifests & check no private keys
         run: |
@@ -65,11 +53,11 @@ jobs:
           print("JSON & key hygiene checks PASSED")
           '
 
-      - name: Python syntax compile & isolated MCP/Native Host self-tests
+      - name: Python syntax compile, unittest suite (incl. both --self-tests) & docs check
         run: |
           python3 -m py_compile mcp/native_dark_mcp.py mcp/native_host.py
-          python3 mcp/native_dark_mcp.py --self-test
-          python3 mcp/native_host.py --self-test
+          python3 -m unittest discover -s tests -v
+          python3 mcp/native_dark_mcp.py --check-docs
 
       - name: Shell script syntax check
         run: |
@@ -102,3 +90,95 @@ jobs:
               sys.exit(1)
           print("Hygiene & secret scan PASSED (0 leaks)")
           '
+
+  installers:
+    # Runs each native-host installer for real on a throwaway home directory, checks what it
+    # wrote, runs the installed copy's self-test, then uninstalls with purge.
+    name: Native host installer round trip (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install, verify and uninstall (macOS / Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git ls-files -s scripts/install-native-host.sh | cut -c1-6)" = "100755"
+          export HOME="$RUNNER_TEMP/home"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          mkdir -p "$HOME"
+          ./scripts/install-native-host.sh
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, sys
+          home = pathlib.Path(os.environ["HOME"])
+          if sys.platform == "darwin":
+              mdir = home / "Library/Application Support/Google/Chrome/NativeMessagingHosts"
+              host_root = home / "Library/Application Support/native-dark-selector/host"
+          else:
+              mdir = home / ".config/google-chrome/NativeMessagingHosts"
+              host_root = home / ".local/share/native-dark-selector/host"
+          manifest = json.loads((mdir / "com.native_dark_selector.host.json").read_text(encoding="utf-8"))
+          assert manifest["allowed_origins"] == ["chrome-extension://gahpeifhefgehkjjbnjhflncnoonkhkl/"], manifest
+          launcher = pathlib.Path(manifest["path"])
+          assert launcher.is_file() and os.access(launcher, os.X_OK), launcher
+          text = launcher.read_text(encoding="utf-8")
+          assert " -I -u " in text and "native-dark-selector/host/" in text.replace("\\ ", " "), text
+          versions = [p for p in host_root.iterdir() if p.is_dir()]
+          assert len(versions) == 1, versions
+          for line in (versions[0] / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+              digest, name = line.split("  ", 1)
+              assert hashlib.sha256((versions[0] / name).read_bytes()).hexdigest() == digest, name
+          assert (home / ".config/native-dark-selector/config.json").is_file()
+          print("installed host verified:", versions[0])
+          PY
+          if [[ "$(uname -s)" == "Darwin" ]]; then
+            host_root="$HOME/Library/Application Support/native-dark-selector/host"
+          else
+            host_root="$XDG_DATA_HOME/native-dark-selector/host"
+          fi
+          host_dir="$(find "$host_root" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          python3 -I "$host_dir/native_host.py" --self-test
+          test -z "$(git status --porcelain)"
+          ./scripts/install-native-host.sh --uninstall --purge
+          test ! -e "$HOME/.config/native-dark-selector"
+          test ! -e "$XDG_DATA_HOME/native-dark-selector"
+          test ! -e "$HOME/Library/Application Support/native-dark-selector"
+          test ! -e "$HOME/.config/google-chrome/NativeMessagingHosts/com.native_dark_selector.host.json"
+          test ! -e "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.native_dark_selector.host.json"
+
+      - name: Install, verify and uninstall (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP 'home'
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'localappdata'
+          New-Item -ItemType Directory -Force -Path $env:USERPROFILE, $env:LOCALAPPDATA | Out-Null
+          ./scripts/install-native-host.ps1
+          $key = 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.native_dark_selector.host'
+          $manifestPath = (Get-Item -LiteralPath $key).GetValue('')
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if (@($manifest.allowed_origins)[0] -ne 'chrome-extension://gahpeifhefgehkjjbnjhflncnoonkhkl/') { throw "bad manifest: $manifestPath" }
+          $launcher = Get-Content -LiteralPath $manifest.path -Raw
+          if ($launcher -notmatch 'chcp 65001' -or $launcher -notmatch ' -I -u ') { throw "unexpected launcher: $launcher" }
+          $hostDirs = @(Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'native-dark-selector\host') -Directory)
+          if ($hostDirs.Count -ne 1) { throw "expected one installed host version, found $($hostDirs.Count)" }
+          if ($launcher -notlike "*$($hostDirs[0].FullName)*") { throw "launcher does not run the installed copy" }
+          python -I (Join-Path $hostDirs[0].FullName 'native_host.py') --self-test
+          if ($LASTEXITCODE -ne 0) { throw "installed host self-test failed" }
+          if (git status --porcelain) { throw "the installer changed the checkout" }
+          ./scripts/install-native-host.ps1 -Uninstall -Purge
+          if (Test-Path -LiteralPath $key) { throw "registry key left behind" }
+          if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'native-dark-selector')) { throw "installed host left behind" }
+          if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.config\native-dark-selector')) { throw "config directory left behind" }

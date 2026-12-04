@@ -458,6 +458,12 @@ html, body {
   background: rgba(34, 197, 94, 0.12);
 }
 
+.chip-btn.chip-mcp.error {
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.12);
+}
+
 .footer-tip {
   font-size: 10.5px;
   color: var(--muted);

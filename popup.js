@@ -25,24 +25,49 @@
   let activeTab = null;
   let activeHost = null;
   let activeProtected = true;
+  // Config items as last read or changed, so a storage.onChanged event (which names only the
+  // changed items) rebuilds the whole config without another read.
+  const configMirror = NDS.createConfigMirror();
 
   async function loadState() {
     const [tabs, stored] = await Promise.all([
       chrome.tabs.query({ active: true, currentWindow: true }),
-      chrome.storage.sync.get(NDS.STORAGE_KEY)
+      chrome.storage.sync.get(NDS.CONFIG_STORAGE_KEYS)
     ]);
     activeTab = tabs[0] || null;
     const url = activeTab ? activeTab.url || "" : "";
     activeProtected = NDS.isProtectedUrl(url);
     activeHost = activeProtected ? null : NDS.normalizeHost(url);
-    config = NDS.sanitizeConfig(stored && stored[NDS.STORAGE_KEY]);
+    config = configMirror.load(stored);
     render();
   }
 
-  async function saveState(next) {
-    config = NDS.sanitizeConfig(next);
-    await chrome.storage.sync.set({ [NDS.STORAGE_KEY]: config });
+  function errorText(err) {
+    return String(err && err.message ? err.message : err || "unknown error");
+  }
+
+  /* Sends one edit to the service worker, which applies it to the current config in the same
+   * queue as native (agent) commands, so neither side can overwrite the other's change.
+   * `patch` is { enabled }, { mode }, { rules: { host: rule | "auto" } } or { replace: config }.
+   * Returns true once saved. On failure (for example the sync quota) the previous config
+   * stays in place and the real error is shown instead of being dropped. */
+  async function saveState(patch) {
+    let resp;
+    try {
+      resp = await chrome.runtime.sendMessage({ type: "UPDATE_CONFIG", patch });
+    } catch (err) {
+      resp = { ok: false, error: errorText(err) };
+    }
+    // Adopt the new config only once the write succeeded, so the popup never shows unsaved state.
+    if (!resp || !resp.ok) {
+      NDS.logDebug("popup saveState", resp);
+      render();
+      siteNote.textContent = `Could not save: ${(resp && resp.error) || "no reply from the extension"}. Nothing was changed.`;
+      return false;
+    }
+    config = NDS.sanitizeConfig(resp.config);
     render();
+    return true;
   }
 
   function render() {
@@ -139,9 +164,7 @@
         del.title = `Remove rule for ${host}`;
         del.textContent = "×";
         del.addEventListener("click", () => {
-          const nextRules = { ...config.rules };
-          delete nextRules[host];
-          saveState({ ...config, rules: nextRules });
+          saveState({ rules: { [host]: "auto" } });
         });
 
         right.appendChild(tag);
@@ -154,26 +177,19 @@
   }
 
   masterToggle.addEventListener("change", () => {
-    saveState({ ...config, enabled: masterToggle.checked });
+    saveState({ enabled: masterToggle.checked });
   });
 
   for (const btn of segBtns) {
     btn.addEventListener("click", () => {
       if (!activeHost) return;
-      const rule = btn.dataset.rule;
-      const nextRules = { ...config.rules };
-      if (rule === "auto") {
-        delete nextRules[activeHost];
-      } else {
-        nextRules[activeHost] = rule;
-      }
-      saveState({ ...config, rules: nextRules });
+      saveState({ rules: { [activeHost]: btn.dataset.rule } });
     });
   }
 
   for (const btn of modeBtns) {
     btn.addEventListener("click", () => {
-      saveState({ ...config, mode: btn.dataset.mode });
+      saveState({ mode: btn.dataset.mode });
     });
   }
 
@@ -183,9 +199,8 @@
       manualHost.focus();
       return;
     }
-    const nextRules = { ...config.rules, [host]: manualRule.value };
     manualHost.value = "";
-    saveState({ ...config, rules: nextRules });
+    saveState({ rules: { [host]: manualRule.value } });
   }
 
   addRuleBtn.addEventListener("click", addManualRule);
@@ -208,10 +223,42 @@
     const file = importFile.files && importFile.files[0];
     if (!file) return;
     try {
-      const parsed = JSON.parse(await file.text());
-      await saveState(parsed);
-    } catch (_) {
-      siteNote.textContent = "Invalid JSON file.";
+      let parsed;
+      try {
+        parsed = JSON.parse(await file.text());
+      } catch (err) {
+        siteNote.textContent = `Invalid JSON file: ${errorText(err)}`;
+        return;
+      }
+      const source = NDS.extractImportConfig(parsed);
+      if (!source) {
+        siteNote.textContent = "Not a Native Dark Selector backup (no rules object). Nothing was changed.";
+        return;
+      }
+      const incoming = NDS.sanitizeConfig(source);
+      const limit = NDS.ruleLimitError(incoming);
+      if (limit) {
+        siteNote.textContent = `Import refused: ${limit} Nothing was changed.`;
+        return;
+      }
+      const currentCount = Object.keys(config.rules).length;
+      const incomingCount = Object.keys(incoming.rules).length;
+      const skipped = Object.keys(source.rules).length - incomingCount;
+      const plural = (n) => `${n} rule${n === 1 ? "" : "s"}`;
+      let question = `Replace ${plural(currentCount)} with ${plural(incomingCount)} from "${file.name}"?`;
+      if (skipped > 0) {
+        question += `\n\n${skipped} invalid or duplicate ${skipped === 1 ? "entry" : "entries"} in the file will be skipped.`;
+      }
+      question += "\n\nThis also replaces the global mode and pause state, and cannot be undone.";
+      if (!window.confirm(question)) {
+        siteNote.textContent = "Import cancelled. Nothing was changed.";
+        return;
+      }
+      if (!(await saveState({ replace: incoming }))) {
+        siteNote.textContent = `Import failed: ${siteNote.textContent}`;
+        return;
+      }
+      siteNote.textContent = `Imported ${plural(incomingCount)}.`;
     } finally {
       importFile.value = "";
     }
@@ -225,14 +272,75 @@
     chrome.runtime.sendMessage({ type: "OPEN_CHROME_URL", url: "chrome://extensions/shortcuts" });
   });
 
+  /* One line describing the bridge, built only from what the service worker reports. */
+  function describeBridge(info) {
+    const status = info && info.status;
+    const configNote =
+      info && Array.isArray(info.configErrors) && info.configErrors.length
+        ? ` Bridge config.json is invalid, agent API disabled: ${info.configErrors[0]}`
+        : "";
+    if (status === "connected" && info.httpListening && info.serverUrl) {
+      return { live: true, text: `AI/MCP bridge live at ${info.serverUrl}.${configNote}` };
+    }
+    if (status === "connected") {
+      return {
+        live: false,
+        text: `Native host connected, but ${info.lastError || "its HTTP bridge is not listening"}.${configNote}`
+      };
+    }
+    if (status === "connecting") {
+      return { live: false, text: "Native MCP host is starting…" };
+    }
+    if (status === "disabled") {
+      return {
+        live: false,
+        text: "AI/MCP bridge is off. Click MCP to allow native messaging and connect to the local host (installed with scripts/install-native-host)."
+      };
+    }
+    if (status === "error") {
+      return {
+        live: false,
+        text:
+          `Native MCP host keeps failing at startup, so the extension stopped relaunching it` +
+          `${info.lastError ? `: ${info.lastError}` : ""}. Check native-host.log in the state folder or re-run ` +
+          "scripts/install-native-host, then click MCP to retry."
+      };
+    }
+    if (status === "incompatible") {
+      return {
+        live: false,
+        text:
+          `Native MCP host is incompatible with this extension` +
+          `${info.lastError ? ` (${info.lastError})` : ""}. Reload the extension and re-run ` +
+          "scripts/install-native-host from the same release, then click MCP to retry."
+      };
+    }
+    if (status === "not_installed") {
+      return {
+        live: false,
+        text:
+          "Native MCP host not installed (run scripts/install-native-host to enable live AI bridge)." +
+          (info && info.lastError ? ` Last error: ${info.lastError}` : "")
+      };
+    }
+    return {
+      live: false,
+      text: `Native MCP host disconnected${info && info.lastError ? `: ${info.lastError}` : ""}. Click MCP to retry.`
+    };
+  }
+
   function renderBridgeStatus(info) {
     if (!bridgeStatusBtn) return;
-    const connected = Boolean(info && info.status === "connected");
-    bridgeStatusBtn.classList.toggle("connected", connected);
-    bridgeStatusBtn.textContent = connected ? "MCP Live" : "MCP";
-    bridgeStatusBtn.title = connected
-      ? `AI/MCP Bridge connected (${info.serverUrl || "http://127.0.0.1:18435/mcp"})`
-      : "Optional AI/MCP Native Host not connected (click to retry; see mcp/README.md to install)";
+    const { live, text } = describeBridge(info);
+    const syncOnly = Boolean(info && info.status === "connected" && !live);
+    const failed = Boolean(info && (info.status === "error" || info.status === "incompatible"));
+    bridgeStatusBtn.classList.toggle("connected", live);
+    bridgeStatusBtn.classList.toggle("error", failed);
+    bridgeStatusBtn.textContent = live ? "MCP Live" : syncOnly ? "MCP Sync" : failed ? "MCP Error" : "MCP";
+    bridgeStatusBtn.title =
+      live || (info && info.status === "disabled")
+        ? text
+        : `${text} (click to retry; see mcp/README.md to install)`;
   }
 
   function refreshBridgeStatus() {
@@ -242,28 +350,55 @@
         if (chrome.runtime.lastError) return;
         renderBridgeStatus(resp);
       });
-    } catch (_) {}
+    } catch (err) {
+      NDS.logDebug("popup GET_BRIDGE_STATUS", err);
+    }
   }
 
   if (bridgeStatusBtn) {
     bridgeStatusBtn.addEventListener("click", () => {
-      try {
-        chrome.runtime.sendMessage({ type: "RECONNECT_BRIDGE" }, (resp) => {
-          if (chrome.runtime.lastError) return;
-          renderBridgeStatus(resp);
-          if (resp && resp.status === "connected") {
-            siteNote.textContent = `AI/MCP bridge live at ${resp.serverUrl || "http://127.0.0.1:18435/mcp"}.`;
-          } else {
-            siteNote.textContent = "Native MCP host not installed (run scripts/install-native-host to enable live AI bridge).";
+      bridgeStatusBtn.textContent = "MCP…";
+      // The bridge is opt-in. permissions.request needs this click as its user gesture, so it
+      // runs first; it resolves at once without a prompt when the permission is already granted.
+      // If Chrome closes the popup for the prompt, the service worker connects on its own
+      // (permissions.onAdded).
+      chrome.permissions.request({ permissions: ["nativeMessaging"] }).then(
+        (granted) => {
+          if (!granted) {
+            siteNote.textContent = "Native messaging was not allowed, so the AI/MCP bridge stays off.";
+            refreshBridgeStatus();
+            return;
           }
-        });
-      } catch (_) {}
+          reconnectBridge();
+        },
+        (err) => {
+          siteNote.textContent = `Could not request the native messaging permission: ${errorText(err)}`;
+          refreshBridgeStatus();
+        }
+      );
     });
   }
 
+  function reconnectBridge() {
+    try {
+      chrome.runtime.sendMessage({ type: "RECONNECT_BRIDGE" }, (resp) => {
+        if (chrome.runtime.lastError) {
+          siteNote.textContent = `Could not reach the extension service worker: ${chrome.runtime.lastError.message}`;
+          return;
+        }
+        renderBridgeStatus(resp);
+        siteNote.textContent = describeBridge(resp).text;
+      });
+    } catch (err) {
+      siteNote.textContent = `Could not reach the extension service worker: ${errorText(err)}`;
+    }
+  }
+
   chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== "sync" || !changes[NDS.STORAGE_KEY]) return;
-    config = NDS.sanitizeConfig(changes[NDS.STORAGE_KEY].newValue);
+    if (areaName !== "sync") return;
+    const next = configMirror.update(changes);
+    if (!next) return;
+    config = next;
     render();
   });
 

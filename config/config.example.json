@@ -1,10 +1,11 @@
 {
   "agent_mcp_enabled": true,
   "agent_remote_token": "",
-  "require_token_on_loopback": false,
+  "require_token_on_loopback": "auto",
   "http_host": "127.0.0.1",
   "http_port": 18435,
+  "http_allowed_hosts": [],
+  "allow_remote": false,
   "extension_id": "gahpeifhefgehkjjbnjhflncnoonkhkl",
-  "native_host_name": "com.native_dark_selector.host",
   "auto_reload_on_bulk": false
 }
