@@ -1,8 +1,8 @@
-<!-- sovereign-studio:hero:start -->
+<!-- oled-neon:hero:start -->
 <p align="center">
   <img src="docs/assets/hero-banner.png" alt="Native Dark Selector — CHROME BLINK AUTO DARK" width="100%" />
 </p>
-<!-- sovereign-studio:hero:end -->
+<!-- oled-neon:hero:end -->
 
 # Native Dark Selector (v1.2.0)
 
@@ -11,7 +11,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-Chrome%20%7C%20Brave%20%7C%20Edge%20MV3%20%7C%20macOS%20%7C%20Win%20%7C%20Linux-222222?style=flat-square)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
-[![Zero Cloud](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Local%20Only-16A34A?style=flat-square)](#security-model)
+[![Engine](https://img.shields.io/badge/Engine-Blink_C%2B%2B_WebContentsForceDark-C084FC?style=flat-square)](#highlights)
 
 Zero-overhead per-site and global selector for Google Chrome's built-in **Auto Dark Mode for Web Contents** (`chrome://flags/#enable-force-dark` / Blink `WebContentsForceDark`), with an optional zero-dependency **Chrome Native Messaging Host** and full read/write **MCP / REST / OpenAPI 3.1 / SSE AI-agent server**.
 
@@ -21,13 +21,13 @@ Licensed under the [MIT License](LICENSE).
 
 ---
 
-<!-- sovereign-studio:showcase:start -->
+<!-- oled-neon:showcase:start -->
 ## Visual Showcase
 
 <p align="center">
   <img src="docs/assets/showcase-desktop.png" alt="Native Dark Selector Visual Showcase" width="100%" />
 </p>
-<!-- sovereign-studio:showcase:end -->
+<!-- oled-neon:showcase:end -->
 
 ---
 
@@ -181,13 +181,13 @@ See [mcp/README.md](mcp/README.md) for complete setup instructions, remote Beare
 
 ---
 
-<!-- sovereign-studio:arch:start -->
+<!-- oled-neon:arch:start -->
 ## Architecture & Signal Flow
 
 <p align="center">
   <img src="docs/assets/architecture.png" alt="Native Dark Selector Architecture & Signal Flow" width="100%" />
 </p>
-<!-- sovereign-studio:arch:end -->
+<!-- oled-neon:arch:end -->
 
 ---
 
@@ -323,7 +323,7 @@ The Chrome extension works with zero configuration. When using the optional MCP 
 
 ## Security Model
 
-- **Zero Cloud & Zero Telemetry:** Everything runs locally inside Chrome and on `127.0.0.1`; cross-device sync uses only Chrome's built-in `chrome.storage.sync`.
+- **Zero External Backends & Zero Telemetry:** Everything runs locally inside Chrome and on `127.0.0.1`; cross-device sync uses only Chrome's built-in `chrome.storage.sync`.
 - **DNS-Rebinding Defense:** Every HTTP endpoint on `:18435` rejects requests whose `Host` header is not `127.0.0.1`, `localhost` or `[::1]` with the bridge port (`421 host_not_allowed`), unless the value is listed in `http_allowed_hosts` and a valid Bearer token is sent.
 - **Browser CSRF Defense:** Every HTTP endpoint rejects any request carrying a browser `Origin:` header (`403 browser_origin_forbidden`) or a page-initiated `Sec-Fetch-Site` header, requires `Content-Type: application/json` on request bodies (`415`), closes the connection after every error reply, and returns `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **Constant-Time Auth & Secret Redaction:** The installer generates `agent_remote_token`, and once it is set every request, loopback included, needs `Authorization: Bearer <token>`, verified via `hmac.compare_digest` (other local accounts on a shared machine can reach `127.0.0.1` too). `"require_token_on_loopback": true` without a token fails closed. Remote requests are always denied unless the token is configured and matches. "Remote" means a non-loopback peer, a non-loopback `Host`, or any request carrying `Forwarded` / `X-Forwarded-*` / `X-Real-IP` headers, because a local reverse proxy or tunnel (`tailscale serve`, `ngrok`, `cloudflared`, `ssh -R`) connects from `127.0.0.1` on behalf of remote users. The server refuses to bind a non-loopback address unless `allow_remote` is enabled and a token is set, and it speaks plain HTTP only, so remote use requires TLS in front of it. `nds://config` and `GET /api/v1/config` automatically mask secret tokens as `***REDACTED***`.

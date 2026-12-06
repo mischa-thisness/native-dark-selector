@@ -2,9 +2,9 @@
 
 ## Security Model & Guardrails
 
-Native Dark Selector is designed as a **zero-cloud, local-first** Chrome MV3 extension with an optional loopback AI/MCP Native Messaging bridge:
+Native Dark Selector is a Chrome MV3 extension with an optional loopback (`127.0.0.1:18435`) stdlib Native Messaging MCP bridge:
 
-- **Zero Telemetry & Zero Cloud Backends:** The extension never sends browsing history, hostnames, or rules to any third-party server. Cross-device rule synchronization uses only Chrome's built-in `chrome.storage.sync`.
+- **Zero Telemetry & Zero External Backends:** The extension never sends browsing history, hostnames, or rules to any third-party server. Cross-device rule synchronization uses only Chrome's built-in `chrome.storage.sync`.
 - **Public Manifest Key Only:** `manifest.json` includes an RSA **public** key (`SubjectPublicKeyInfo`) so unpacked installs retain a deterministic Extension ID (`gahpeifhefgehkjjbnjhflncnoonkhkl`) for `chrome.storage.sync` and Native Messaging `allowed_origins`. Because the key is public, the ID is stable but not secret or unforgeable (see "What the Fixed ID Does Not Prove" below). No private key (`.pem`) is ever stored or distributed in this repository.
 - **Minimal DOM Footprint:** `content.js` injects only a single `<style>` / `<meta name="color-scheme">` hint and never executes remote code or reads page content/cookies/credentials. Protected Chrome pages (`chrome://`, `chrome-extension://`, Chrome Web Store) are strictly excluded. The injected elements carry no id, class or `data-*` attribute, and a site meta's original `content` is remembered in the content script's own isolated world instead of in an attribute, so pages have no stable marker to look for. Nothing is injected while a site simply uses native dark.
 - **Known Limitation (Page-Visible Override):** While a site is set to Light or Force, or the extension is paused, the injected `<style>` text and the `color-scheme` meta are still part of the page's DOM, so a script on that page can notice the override. Every frame follows the top-level site's rule, so a cross-origin iframe (for example an ad) can infer the rule you set for the site embedding it. Moving the override to extension-injected user stylesheets, which pages cannot read, is planned.

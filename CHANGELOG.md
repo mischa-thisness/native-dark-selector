@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Version Stamp Alignment (`manifest.json`, `mcp/native_dark_mcp.py`, `mcp/native_host.py`):** Aligned extension manifest and Python `SERVER_VERSION` to `1.2.0` (matching `README.md` and `CHANGELOG.md`) and added a contract test preventing future drift.
 
 ### Changed
+- **OLED × Google Neon Visual Rebrand & Technical Copy Polish (`README.md`, `docs/assets/`, `llms.txt`, `SECURITY.md`, `mcp/README.md`, `skills/`):** Regenerated hero banner, GitHub social preview, luminous vector icon, architecture blueprint, and showcase frames in true `#000000` OLED Neon styling, and refined repo descriptions, badges, and docs to focus on concrete engineering specifications and technical differentiators.
 - **Documentation Alignment (`2026-12-05`):** Updated `README.md` heading version to `v1.2.0` to match the latest release.
 
 ## [v1.2.0] — 2026-12-04
