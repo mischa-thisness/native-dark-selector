@@ -4,7 +4,7 @@
 </p>
 <!-- sovereign-studio:hero:end -->
 
-# Native Dark Selector (v1.1.0)
+# Native Dark Selector (v1.2.0)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/native-dark-selector?style=flat-square)](https://github.com/mischa-thisness/native-dark-selector/releases)
 [![CI](https://github.com/mischa-thisness/native-dark-selector/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/native-dark-selector/actions/workflows/ci.yml)

@@ -6,10 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Documentation Alignment (`2026-12-05`):** Updated `README.md` heading version to `v1.2.0` to match the latest release.
+
 ## [v1.2.0] — 2026-12-04
 
 ### Highlights
 - **Audit PRs #2–#7 Security, Sync & Test Suite (`1783061`):** Closed HTTP request smuggling & DNS rebinding (`Host`), tab-data leak, and import wipe; added fail-closed config loader, destructive-tool confirmation, sender-checked service worker, DOM fingerprint removal, mutation locking, and 124 automated tests (`22` Python `unittest` + `102` `node --test`).
+- **CI & Repo Hygiene (`5822df8`):** Upgraded CI to `@v7` Actions with concurrency/timeouts, normalized `.gitattributes`, and added Dependabot & Issue/PR templates.
 
 ### Changed
 - **Documentation & Sovereign Studio Visuals (`d06e372`, `91c1cfe`):** Added Sovereign Studio hero art, hardware icons, architecture schematics, cross-OS screenshots, and an evergreen README hero banner.
