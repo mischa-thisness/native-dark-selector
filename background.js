@@ -1171,12 +1171,45 @@ chrome.permissions.onRemoved.addListener((perms) => {
  * Chrome Extension Lifecycle & Event Listeners
  * ------------------------------------------------------------------------- */
 
+const PENDING_POPUP_PATCH_KEY = "nds_pending_popup_patch";
+const PENDING_POPUP_PATCH_MAX_AGE_MS = 15000;
+
+/* Consumes a one-shot popup edit queued just before chrome.runtime.reload() recovered a stale
+ * unpacked service worker. Expired or malformed entries are discarded. */
+async function consumePendingPopupPatch() {
+  try {
+    const res = await chrome.storage.local.get(PENDING_POPUP_PATCH_KEY);
+    const pending = res && res[PENDING_POPUP_PATCH_KEY];
+    if (!pending) return null;
+    await chrome.storage.local.remove(PENDING_POPUP_PATCH_KEY);
+    if (
+      typeof pending !== "object" ||
+      !pending.patch ||
+      typeof pending.patch !== "object" ||
+      Array.isArray(pending.patch) ||
+      typeof pending.ts !== "number" ||
+      Date.now() - pending.ts > PENDING_POPUP_PATCH_MAX_AGE_MS
+    ) {
+      return null;
+    }
+    return pending.patch;
+  } catch (err) {
+    NDS.logDebug("consumePendingPopupPatch", err);
+    return null;
+  }
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
   // Re-saving the stored config writes it in the current layout (migrating the legacy single
-  // item of versions up to 1.1); the rules themselves do not change.
+  // item of versions up to 1.1); if the popup reloaded a stale worker on a click, apply its
+  // queued edit in the same write.
+  const pendingPatch = await consumePendingPopupPatch();
   let cfg;
   try {
-    cfg = await runConfigTask(async (save) => save(await loadConfig()));
+    cfg = await runConfigTask(async (save) => {
+      const current = await loadConfig();
+      return save(pendingPatch ? applyConfigPatch(current, pendingPatch) : current);
+    });
   } catch (err) {
     // Still register styles and refresh tabs from what is stored.
     NDS.logDebug("onInstalled save", err);

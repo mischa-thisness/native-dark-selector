@@ -625,7 +625,7 @@ def run_self_test() -> int:
         # 1. Verify framed 'hello' -> 'hello_ack' + state sync
         hello = {
             "type": "hello",
-            "extensionVersion": "1.1.0",
+            "extensionVersion": SERVER_VERSION,
             "profileId": "0f0e0d0c-test-profile-main",
             "config": {"enabled": True, "mode": "blocklist", "rules": {"docs.google.com": "light"}},
             "activeTab": {

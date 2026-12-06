@@ -102,9 +102,15 @@
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => {
       if (!isLive()) return;
-      const el = getInjectedStyle();
+      const el = getInjectedStyle() || ownedStyle;
       if (el && document.documentElement && document.documentElement.lastElementChild !== el) {
         document.documentElement.appendChild(el);
+      }
+      if (
+        (currentAction === "opt-out" || (currentAction === "smart-opt-out" && !smartDarkFound)) &&
+        !findOwned(COLOR_SCHEME_META)
+      ) {
+        ensureOptOutMeta();
       }
     }, { once: true });
   }
@@ -389,6 +395,25 @@
     applyIfChanged(action);
   }
 
+  /* Clean up any DOM elements left behind by a pre-1.2 copy of this script on an already-open
+   * tab after an extension update/reload (pre-1.2 tagged elements with id / data-nds-* attributes). */
+  function cleanupLegacyDomMarkers() {
+    const legacyStyle = typeof document.getElementById === "function"
+      ? document.getElementById("__nds_color_scheme_style__")
+      : null;
+    if (legacyStyle && !legacyStyle[OWNED]) legacyStyle.remove();
+    for (const m of document.querySelectorAll("meta")) {
+      if (m[OWNED]) continue;
+      if (m.getAttribute("data-nds-injected") === "1") {
+        m.remove();
+      } else if (m.hasAttribute("data-nds-orig-content")) {
+        const orig = m.getAttribute("data-nds-orig-content");
+        m.removeAttribute("data-nds-orig-content");
+        if (orig !== null) m.setAttribute("content", orig);
+      }
+    }
+  }
+
   // 0. Become the live copy in this world and retire any earlier one right away, so its force
   //    observer cannot keep rewriting site metas behind this copy's back.
   instanceToken.retire = () => retire(false);
@@ -401,6 +426,7 @@
       NDS.logDebug("content: retire previous copy", err);
     }
   }
+  cleanupLegacyDomMarkers();
 
   // 1. Initial load from chrome.storage.sync (fast path at document_start). The mirror keeps
   //    the config items so a later onChanged, which names only the changed items, needs no read.

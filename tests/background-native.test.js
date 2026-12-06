@@ -338,3 +338,27 @@ test("a legacy-item write from an older extension on another device is adopted a
   assert.deepStrictEqual(storedConfig(bg).rules, { "a.example": "dark", "b.example": "light", "old-device.example": "force" });
   assert.strictEqual(bg.stored.sync[STORAGE_KEY], undefined, "the legacy item is removed again");
 });
+
+test("onInstalled applies a fresh pending popup patch after stale-worker reload and clears it", async () => {
+  const bg = loadBackground({ tabs: [{ id: 1, url: "https://news.ycombinator.com/", active: true }] });
+  bg.stored.sync[STORAGE_KEY] = { enabled: true, mode: "blocklist", rules: { "keep.example": "light" } };
+  bg.stored.local.nds_pending_popup_patch = { patch: { enabled: false }, ts: Date.now() };
+  await Promise.all(bg.events.onInstalled.listeners.map((fn) => fn({ reason: "update" })));
+  assert.strictEqual(bg.stored.local.nds_pending_popup_patch, undefined, "pending patch was consumed");
+  assert.deepStrictEqual(storedConfig(bg), {
+    enabled: false,
+    mode: "blocklist",
+    rules: { "keep.example": "light" }
+  });
+  const sent = bg.tabMessages.find((m) => m.tabId === 1);
+  assert.strictEqual(sent && sent.msg.action, "smart-opt-out");
+});
+
+test("onInstalled discards an expired pending popup patch", async () => {
+  const bg = loadBackground();
+  bg.stored.sync[STORAGE_KEY] = { enabled: true, mode: "blocklist", rules: {} };
+  bg.stored.local.nds_pending_popup_patch = { patch: { enabled: false }, ts: Date.now() - 60000 };
+  await Promise.all(bg.events.onInstalled.listeners.map((fn) => fn({ reason: "update" })));
+  assert.strictEqual(bg.stored.local.nds_pending_popup_patch, undefined, "expired patch was removed");
+  assert.strictEqual(storedConfig(bg).enabled, true, "expired patch was not applied");
+});

@@ -39,3 +39,10 @@ test("the Python server only sends documented commands", () => {
   const documented = documentedCommands();
   for (const name of sent) assert.ok(documented.has(name), `${name} is sent but not documented`);
 });
+
+test("manifest.json and Python SERVER_VERSION stay aligned", () => {
+  const manifest = JSON.parse(read("manifest.json"));
+  const pyVer = /^SERVER_VERSION = "([^"]+)"$/m.exec(server);
+  assert.ok(pyVer, "SERVER_VERSION constant missing in mcp/native_dark_mcp.py");
+  assert.strictEqual(manifest.version, pyVer[1]);
+});

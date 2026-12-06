@@ -458,3 +458,32 @@ test("smart-opt-out re-checks on window load and stops when the action changes",
   assert.strictEqual(dom2.document.listenerCount("load", true), 0);
   assert.strictEqual(ctx2.context.listenerCount("load"), 0);
 });
+
+test("cleans up legacy pre-1.2 style and meta attributes left on already-open tabs", () => {
+  const dom = makeDom();
+  const legacyStyle = new FakeElement("style");
+  legacyStyle.id = "__nds_color_scheme_style__";
+  legacyStyle.setAttribute("data-nds", "1");
+  legacyStyle.textContent = ":root { color-scheme: only light !important; }";
+  dom.html.appendChild(legacyStyle);
+
+  const legacyMeta = new FakeElement("meta");
+  legacyMeta.setAttribute("name", "color-scheme");
+  legacyMeta.setAttribute("content", "only light");
+  legacyMeta.setAttribute("data-nds-injected", "1");
+  dom.head.appendChild(legacyMeta);
+
+  const site = new FakeElement("meta");
+  site.setAttribute("name", "color-scheme");
+  site.setAttribute("content", "light");
+  site.setAttribute("data-nds-orig-content", "only light");
+  dom.head.appendChild(site);
+
+  const ctx = makeContext(dom, AUTO_CFG, "https://example.com/");
+  ctx.inject();
+  assert.strictEqual(dom.document.querySelectorAll("style").length, 0, "legacy style removed");
+  assert.deepStrictEqual(dom.document.querySelectorAll("meta"), [site], "legacy injected meta removed");
+  assert.strictEqual(site.getAttribute("content"), "only light", "site meta restored");
+  assert.strictEqual(site.hasAttribute("data-nds-orig-content"), false, "legacy attr stripped");
+  assertNoMarkers(dom.html);
+});

@@ -42,8 +42,38 @@
     render();
   }
 
+  const PENDING_POPUP_PATCH_KEY = "nds_pending_popup_patch";
+  const SW_RELOAD_AT_KEY = "nds_sw_reload_at";
+  const SW_RELOAD_COOLDOWN_MS = 10000;
+
   function errorText(err) {
     return String(err && err.message ? err.message : err || "unknown error");
+  }
+
+  function isNoWorkerReplyError(err) {
+    return /receiving end does not exist|could not establish connection|message port closed/i.test(errorText(err));
+  }
+
+  /* If Chrome is still running a cached pre-update service worker (common after `git pull` on an
+   * unpacked checkout), UPDATE_CONFIG gets no reply. Queue the edit briefly in chrome.storage.local
+   * and reload the extension once so the updated worker boots and applies it immediately. */
+  async function recoverStaleWorker(patch) {
+    if (typeof chrome.runtime.reload !== "function") return false;
+    try {
+      const now = Date.now();
+      const stored = await chrome.storage.local.get(SW_RELOAD_AT_KEY);
+      const lastReload = Number(stored && stored[SW_RELOAD_AT_KEY]) || 0;
+      if (now - lastReload < SW_RELOAD_COOLDOWN_MS) return false;
+      await chrome.storage.local.set({
+        [SW_RELOAD_AT_KEY]: now,
+        [PENDING_POPUP_PATCH_KEY]: { patch, ts: now }
+      });
+      chrome.runtime.reload();
+      return true;
+    } catch (err) {
+      NDS.logDebug("popup recoverStaleWorker", err);
+      return false;
+    }
   }
 
   /* Sends one edit to the service worker, which applies it to the current config in the same
@@ -53,16 +83,24 @@
    * stays in place and the real error is shown instead of being dropped. */
   async function saveState(patch) {
     let resp;
+    let noReply = false;
     try {
       resp = await chrome.runtime.sendMessage({ type: "UPDATE_CONFIG", patch });
+      if (resp === undefined) noReply = true;
     } catch (err) {
+      noReply = isNoWorkerReplyError(err);
       resp = { ok: false, error: errorText(err) };
+    }
+    if (noReply && (await recoverStaleWorker(patch))) {
+      return false;
     }
     // Adopt the new config only once the write succeeded, so the popup never shows unsaved state.
     if (!resp || !resp.ok) {
       NDS.logDebug("popup saveState", resp);
       render();
-      siteNote.textContent = `Could not save: ${(resp && resp.error) || "no reply from the extension"}. Nothing was changed.`;
+      siteNote.textContent = noReply
+        ? "Could not save: extension service worker did not reply. Reload Native Dark Selector at chrome://extensions."
+        : `Could not save: ${(resp && resp.error) || "no reply from the extension"}. Nothing was changed.`;
       return false;
     }
     config = NDS.sanitizeConfig(resp.config);

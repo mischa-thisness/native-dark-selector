@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Self-Healing Stale Unpacked Service Worker Recovery (`popup.js`, `background.js`, `content.js`):** When an unpacked checkout is updated via `git pull` without manually reloading in `chrome://extensions`, Chrome keeps serving the cached pre-update service worker while loading the new `popup.js` from disk—causing `UPDATE_CONFIG` popup toggles to fail with no reply. `popup.js` now detects an unresponsive/stale worker, queues the user's edit in `chrome.storage.local` (15 s TTL, 10 s reload cooldown), and reloads the extension via `chrome.runtime.reload()` so the updated worker boots, migrates storage, applies the pending toggle/rule, and refreshes all open tabs on the very first click.
+- **Pre-1.2 Legacy DOM Cleanup & Early-Load Guard (`content.js`):** Cleans up orphaned pre-1.2 `__nds_color_scheme_style__` / `data-nds-injected` / `data-nds-orig-content` markers on already-open tabs after reloading and ensures early `document_start` styles/metas attach on `DOMContentLoaded`.
+- **Version Stamp Alignment (`manifest.json`, `mcp/native_dark_mcp.py`, `mcp/native_host.py`):** Aligned extension manifest and Python `SERVER_VERSION` to `1.2.0` (matching `README.md` and `CHANGELOG.md`) and added a contract test preventing future drift.
+
 ### Changed
 - **Documentation Alignment (`2026-12-05`):** Updated `README.md` heading version to `v1.2.0` to match the latest release.
 
