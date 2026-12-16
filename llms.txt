@@ -1,6 +1,6 @@
-# Native Dark Selector (v1.1.0)
+# Native Dark Selector (v1.2.1)
 
-> Zero-overhead Chrome MV3 per-site and global selector for Chrome's built-in Blink Auto Dark Mode (`chrome://flags/#enable-force-dark` / `WebContentsForceDark`), with an optional zero-dependency Chrome Native Messaging Host and full read/write MCP, REST API v1, OpenAPI 3.1, and SSE AI-agent server.
+> Zero-overhead Chrome MV3 per-site and global selector for Chrome's built-in Blink Auto Dark Mode (`chrome://flags/#enable-force-dark` / `WebContentsForceDark`), with an optional zero-dependency Chrome Native Messaging Host, 32-shard `chrome.storage.sync` persistence, unpacked service-worker self-heal (`dcc0d70`), and full read/write MCP, REST API v1, OpenAPI 3.1, and SSE AI-agent server.
 
 ## Quick AI Agent Connection
 
@@ -33,6 +33,12 @@
 - `configure-dark-mode`
 - `fix-broken-site` (`site`, optional `symptom`)
 - `audit-rules`
+
+## Security, Sync & Reliability (v1.2.0–v1.2.1)
+- **HTTP & Auth Hardening (Audit PRs #2–#7):** Strict `Host:` allowlist against localhost DNS rebinding (`421`) and HTTP request-smuggling checks, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, installer-generated constant-time Bearer token required on loopback too (`require_token_on_loopback: "auto"`, `--init-token`), fail-closed `config.json` loader (`503` on malformed auth config), destructive-tool `confirm: true` gates, sender-checked service worker, DOM fingerprint removal, and mutation locking.
+- **32-Shard `chrome.storage.sync`:** Stores metadata (`nds_meta_v2`) plus 32 hashed rule shards (`nds_rules_v2_00`..`1f`) with 300 ms write coalescing (up to 2,000 rules inside Chrome's 100 KB sync quota) and automatic migration from legacy `nds_config_v1`.
+- **Unpacked Service-Worker Self-Heal (`dcc0d70`):** `popup.js` detects stale unpacked service workers after `git pull`, queues pending edits in `chrome.storage.local` (15 s TTL, 10 s cooldown), and calls `chrome.runtime.reload()` so the updated worker boots, cleans pre-1.2 legacy DOM markers, and applies edits on the first click.
+- **Automated Test Suite:** 124+ stdlib tests (`node --test tests/*.test.js` + `python3 -m unittest discover -s tests -v`), `--self-test` on both Python scripts, and `--check-docs` table drift verification.
 
 ## Key Documentation
 - [README.md](README.md): Overview, quickstart, shortcuts, MCP/REST/SSE setup, and security model

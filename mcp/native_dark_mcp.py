@@ -65,7 +65,7 @@ LOG.addHandler(logging.NullHandler())
 
 SERVER_NAME = "native-dark-selector"
 SERVER_TITLE = "Native Dark Selector — Chrome Native Auto Dark Mode Control"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.2.1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18435
 DEFAULT_EXTENSION_ID = "gahpeifhefgehkjjbnjhflncnoonkhkl"

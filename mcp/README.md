@@ -1,4 +1,4 @@
-# MCP & AI Agent Integration (`native-dark-selector` v1.1.0)
+# MCP & AI Agent Integration (`native-dark-selector` v1.2.1)
 
 `native-dark-selector` ships with a loopback **Streamable HTTP MCP, REST v1, OpenAPI 3.1, and SSE Native Messaging bridge** (`127.0.0.1:18435`) using zero third-party packages (pure Python 3.11+ standard library).
 
