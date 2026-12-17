@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import queue
+import socket
 import struct
 import sys
 import tempfile
@@ -1123,10 +1124,15 @@ def _serve_http(http_server: NdsHttpServer) -> None:
 def close_http_bridge(http_server: NdsHttpServer) -> None:
     """Release the port at once: end SSE streams and close the listening socket.
 
-    shutdown() would wait up to HTTP_POLL_INTERVAL first. Closing the socket under the running
-    select() ends the serving thread with an error that _serve_http swallows.
+    shutdown() would wait up to HTTP_POLL_INTERVAL first. Calling socket.shutdown(SHUT_RDWR)
+    before close() wakes a Linux poll()/epoll() thread immediately and transitions the listening
+    socket out of TCP_LISTEN so an immediate rebind never hits EADDRINUSE.
     """
     http_server.stop_event.set()
+    try:
+        http_server.socket.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
     try:
         http_server.socket.close()
     except OSError:

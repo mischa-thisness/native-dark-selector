@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Linux Immediate Port Release on HTTP Bridge Stop (`mcp/native_host.py`, `close_http_bridge`):** Call `socket.shutdown(SHUT_RDWR)` prior to `socket.close()` so a thread blocked in Linux `poll()`/`epoll()` wakes immediately and releases the listening socket without `OSError: [Errno 98] Address already in use` on immediate rebind.
+- **CI Node 24 LTS Alignment (`.github/workflows/ci.yml`):** Upgraded CI Node runner from `22` to `24` LTS so WHATWG/Ada URL punycode parsing matches Chrome and Python parity fixtures (`rule_engine_cases.json`).
+
 ## [v1.2.1] — 2026-12-16
 
 ### Fixed
